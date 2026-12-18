@@ -31,8 +31,8 @@ pub enum ExitReason {
     FaultBadJumpTarget = 3,
     /// A host helper reported an error (e.g. device access violation).
     FaultHelper = 4,
-    /// Record mode ran out of observation slots (the record pass emitted more
-    /// rows than the fast pass counted, i.e. the two diverged).
+    /// An observing body ran out of observation slots, which are sized from
+    /// a row count an earlier execution established, so the two diverged.
     FaultObservationOverflow = 5,
     /// Paused at a group boundary having reached `row_limit`; `pc` holds the
     /// resume point, so calling the body again continues the execution.
@@ -43,6 +43,8 @@ pub enum ExitReason {
     HaltedPanic = 8,
     /// Sequential execution reached `pc`, an address with no bytecode row.
     FaultMissingRow = 9,
+    /// Log overflow, underflow, or a replay that would need a host helper.
+    FaultSeedLog = 10,
 }
 
 /// Where a run stopped.
@@ -93,17 +95,23 @@ pub struct GuestState {
     /// Per-program advice-job table (borrowed from the compiled artifact);
     /// generated code passes a job index, helpers dereference it.
     pub advice_jobs: *const AdviceJob,
-    /// Pause once `trace_len` reaches this, at the next group boundary (the
-    /// only place a resumable PC is statically known). `u64::MAX` disables
-    /// pausing, which is what the eager paths use.
+    /// Pausable bodies read this on entry and pause once `trace_len` reaches
+    /// it, at the next group boundary (the only place a resumable PC is
+    /// statically known). The non-pausable fast body ignores it.
     pub row_limit: u64,
-    /// Record mode: next observation slot, bumped per emitted row.
+    /// Record and replay bodies: next observation slot, bumped per emitted row.
     pub obs_cursor: *mut Observation,
-    /// Record mode: one past the last writable slot.
+    /// Record and replay bodies: one past the last writable slot.
     pub obs_end: *mut Observation,
     /// Offset of the stack canary from the start of the RAM plane. Generated
     /// stores preserve every doubleword overlapping the canary byte range.
     pub canary_offset: u64,
+    /// Seed and replay bodies: the next seed-log entry. Generated code keeps
+    /// it in a pinned register while it runs and publishes it here on exit.
+    /// Null for the other bodies, which never read it.
+    pub seed_cursor: *mut u64,
+    /// Seed and replay bodies: one past the last usable seed-log entry.
+    pub seed_end: *mut u64,
 }
 
 /// Granularity of a raise of [`GuestState::high_water`]: a guest reaching
@@ -169,6 +177,9 @@ impl GuestState {
             e if e == ExitReason::FaultObservationOverflow as u64 => Err(TraceError::Backend(
                 "record pass overflowed the observation buffer (row-count divergence)",
             )),
+            e if e == ExitReason::FaultSeedLog as u64 => Err(TraceError::Backend(
+                "seed pass overflowed its log window (row-count divergence)",
+            )),
             _ => {
                 if let Some(message) = host.helper_error.take() {
                     eprintln!("jolt-tracer-x86 helper error: {message}");
@@ -205,7 +216,7 @@ fn first_row_sequence_position(word: u32, address: u64) -> Option<u16> {
     JoltInstructionRow::from(*rows.first()?).virtual_sequence_remaining
 }
 
-/// One row's dynamic values, written by generated code in record mode.
+/// One row's dynamic values, written by the record and replay bodies.
 /// Rust adds static bytecode fields and validates the final `JoltTraceRow`.
 /// The 64-byte size keeps cursor bumps cheap.
 #[derive(Debug, Clone, Copy, Default)]
@@ -286,6 +297,8 @@ pub const OFF_ROW_LIMIT: i32 = OFF_ADVICE_JOBS + 8;
 pub const OFF_OBS_CURSOR: i32 = OFF_ROW_LIMIT + 8;
 pub const OFF_OBS_END: i32 = OFF_OBS_CURSOR + 8;
 pub const OFF_CANARY_OFFSET: i32 = OFF_OBS_END + 8;
+pub const OFF_SEED_CURSOR: i32 = OFF_CANARY_OFFSET + 8;
+pub const OFF_SEED_END: i32 = OFF_SEED_CURSOR + 8;
 
 const _: () = {
     assert!(core::mem::offset_of!(GuestState, x) == OFF_X as usize);
@@ -303,6 +316,8 @@ const _: () = {
     assert!(core::mem::offset_of!(GuestState, obs_cursor) == OFF_OBS_CURSOR as usize);
     assert!(core::mem::offset_of!(GuestState, obs_end) == OFF_OBS_END as usize);
     assert!(core::mem::offset_of!(GuestState, canary_offset) == OFF_CANARY_OFFSET as usize);
+    assert!(core::mem::offset_of!(GuestState, seed_cursor) == OFF_SEED_CURSOR as usize);
+    assert!(core::mem::offset_of!(GuestState, seed_end) == OFF_SEED_END as usize);
 };
 
 #[inline]

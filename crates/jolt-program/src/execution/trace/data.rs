@@ -63,6 +63,12 @@ impl TraceData {
         Ok(data)
     }
 
+    /// Recover all execution rows, including padding, for buffer reuse.
+    /// Any field-event sidecar is discarded.
+    pub fn into_rows(self) -> Vec<JoltTraceRow> {
+        self.rows
+    }
+
     pub fn rows(&self) -> &[JoltTraceRow] {
         &self.rows
     }
