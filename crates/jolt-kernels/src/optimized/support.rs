@@ -75,11 +75,11 @@ pub(crate) trait RoundCount {
 
 impl RoundCount for RoundProgress {
     fn bound(&self) -> usize {
-        self.bound
+        RoundProgress::bound(self)
     }
 
     fn total(&self) -> usize {
-        self.total
+        RoundProgress::total(self)
     }
 }
 
@@ -734,13 +734,13 @@ impl<F: JoltField> RoundChallenges<F> {
     }
 }
 
-impl<F> RoundCount for RoundChallenges<F> {
+impl<F: JoltField> RoundCount for RoundChallenges<F> {
     fn bound(&self) -> usize {
-        self.challenges.len()
+        RoundChallenges::bound(self)
     }
 
     fn total(&self) -> usize {
-        self.total
+        RoundChallenges::total(self)
     }
 }
 
