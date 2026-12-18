@@ -279,8 +279,11 @@ impl RaWorker {
                 }
                 tables.prefix.copy_in(stream, 0, &prefix)?;
                 let height = tables.folded.len();
-                // SAFETY: Q wrote the complete map and marked only valid words
-                // present. One block owns each high index of the same partition.
+                // SAFETY: the cold Q scan or rw_trace packed every live map
+                // entry through ram_word, which marks only words below `words`
+                // present, so each lookup stays in the weights Q checked.
+                // take_mapped matched a cached map's base, domain and length.
+                // One block owns each high index.
                 unsafe {
                     kernels.ram_ra_fold.launch(
                         stream,
