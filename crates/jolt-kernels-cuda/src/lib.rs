@@ -10,13 +10,13 @@
 pub mod abi;
 
 mod claim_reduction;
+mod input;
 mod instruction;
 #[cfg(not(feature = "field-inline"))]
 mod outer;
 mod prefix;
 mod registers;
 mod resident;
-#[cfg(not(feature = "field-inline"))]
 mod rounds;
 mod shift;
 mod slot;
@@ -41,6 +41,7 @@ use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
 use claim_reduction::IMAGE;
+use input::Input;
 use instruction::Instruction;
 #[cfg(not(feature = "field-inline"))]
 use outer::CudaOuter;
@@ -122,6 +123,7 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.instruction_input = self.slot(Input, backend.instruction_input);
         backend.instruction_claim_reduction =
             self.slot(Instruction, backend.instruction_claim_reduction);
         #[cfg(not(feature = "field-inline"))]

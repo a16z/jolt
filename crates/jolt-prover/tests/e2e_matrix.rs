@@ -668,6 +668,7 @@ mod matrix {
                 let (cpu, mut expected) = prove(&case, Backend::optimized());
                 let registers = "RegistersClaimReduction::prepare";
                 let instruction = "InstructionClaimReduction::prepare";
+                let input = "InstructionInput::prepare";
                 let kernel = expected
                     .get_mut(&(registers, "kernel"))
                     .expect("CPU registers");
@@ -712,6 +713,18 @@ mod matrix {
                         type_name::<Scalar>()
                     );
                 }
+                let kernel = expected
+                    .get_mut(&(input, "kernel"))
+                    .expect("CPU instruction input");
+                assert!(
+                    kernel.contains("OptimizedInstructionInputKernel"),
+                    "{kernel}"
+                );
+                *kernel = format!(
+                    "jolt_kernels::optimized::instruction_input::streaming::StreamingInstructionInputKernel<{}, jolt_kernels_cuda::input::CudaInputScanner>",
+                    type_name::<Scalar>(),
+                );
+
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
                         devices: devices.to_vec(),
@@ -724,6 +737,7 @@ mod matrix {
                         registers,
                         instruction,
                         "SpartanShift::prepare",
+                        input,
                         #[cfg(not(feature = "field-inline"))]
                         "SpartanOuterUniskip::prepare",
                         #[cfg(not(feature = "field-inline"))]
