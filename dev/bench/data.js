@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797610853519,
+  "lastUpdate": 1797618094561,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -291610,6 +291610,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 906148,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4a01c6475a6adf05347d0bfa59718a534c7672c5",
+          "message": "feat(cuda): port RAM read-address virtualization (#2623)\n\n* Share checked RAM virtualization rounds with the selector scanner\n\nBuild the committed chunk tables and split equality in the optimized host kernel. Validate the device RAM map domain, release any eager host address carry and resume the canonical CPU loop at a dense selector handoff.\n\n* Share reference claim extraction across CUDA parity tests\n\n* Exercise RAM RA virtualization at 1, 2, 4 and 8 factors\n\nCover partial and empty CUDA shards, an unaligned address prefix, a vanished Gruen endpoint and a malformed upstream RAM domain.\n\n* Run RAM selector products over the cached packed address map\n\nShare the scan schedule and four-factor grid with the instruction slot. Give RAM its own per-proof tables and support one through eight committed chunks, including cold rows and a short leading chunk.\n\n* Exercise RAM read-address virtualization under Strict policy\n\n* Compile the default trace test fixture only with its CUDA callers\n\n* fix(cuda): bound RAM virtualization reads by the word column\n\nThe ram_virtual launch passed the PC column length as the live row\ncount for reads of the packed RAM word column. Both columns hold the\nshard's live rows today, but nothing at the launch tied the bound to\nthe buffer it reads. The launch now passes the word column's own\nlength, and the SAFETY comment names that bound and the chunk shift\nlimit that Shape::plan pins.\n\nThe cap of eight RAM factors was an unnamed literal in the plan, the\nworker's Start check and its error payload, and the device kernel's\nfixed partial array depends on it. MAX_RAM_FACTORS now names it, and\nra.cu points at it from the array it sizes.\n\n* refactor(cuda): take the RA virtualization degree from the family\n\nfactors() inferred the product degree from a zero RAM column count, so\na shape that set neither family's columns would silently take the\ninstruction family's quartic degree. The degree now comes from the\ntyped family: Family::factors returns QUARTIC for instruction rows and\nthe RAM column count for RAM rows. admit, the scanner and the worker's\nStart take it from the family type or the matching VirtualRows\nvariant. The computed degrees are unchanged.\n\n* docs(jolt-kernels): state the RAM RA scanner contract and device selectors\n\nwith_scanner skips the address range check that both CPU factories run,\nand an inline comment said only that \"the device map\" was validated.\nA doc comment on the seam now states the caller's obligation, names\nwhere jolt-kernels-cuda meets it (ResidentTrace::ensure_hot), and says\nthat the constructor itself checks only the relation's address width.\n\nThe folded_ra field doc still described only the lazy host selectors\nafter the field became Selectors with a Device variant. It now covers\nboth: lazy off the shared address column, or bound by the scanner until\nit returns dense columns.\n\n* test(cuda): vanish the equality endpoint at every RAM degree\n\nThe RAM virtualization GPU test set the last cycle coordinate to one\nonly in the four-column case, which reuses the instruction kernel's\nquartic code that its own test already covers this way. The host reads\nthe device's q(0) partial for two or more factors only when the first\nround's linear factor vanishes, so the generic template's q(0) went\nunchecked. Every case now vanishes that endpoint. Later rounds still\nrecover q(0) from the claim.\n\nThe default trace fixture helper was gated on the cuda feature at the\ntop of tests.rs because only GPU tests call it. It now lives in the gpu\nmodule, which needs no extra gate, and RAM_K names the default RAM size\nthat both fixture helpers share.\n\n* docs(cuda): list the stage 6b slots in the book summary\n\nThe CUDA page's opening summary stopped at stage 6a, although this\nstack now serves the bytecode and Booleanity cycle phases and both\nread-address virtualization families on the device in stage 6b.\n\n* docs(cuda): record the device-only RAM RA virtualization seam\n\nRAM read-address virtualization now runs on the device through the same\nRaScanner seam as instruction read-address virtualization, and it has no\nCPU scanner either: the eager and streaming optimized CPU selections build\nRamRaVirtualizationKernel over lazily folded selectors and name the seam\nonly through the kernel's default Infallible scanner parameter. List it\nwith the device-only seams in spec invariants 4 and 14(a), the hybrid\nkernels section and the CUDA book page. Describe what with_scanner checks\nand passes to RaScanner::start, what the CUDA scanner returns before and\nat the 32-pair gather, and that the kernel keeps the round polynomials,\ndense rounds, output claims and derived-table pin. Name the GPU test and\nStrict e2e arms that cover it. The seam count stays fourteen because both\nfamilies share RaScanner.\n\n* fix(jolt-kernels): hide the RAM RA virtualization kernel from the docs\n\nThis PR made RamRaVirtualizationKernel pub in the public\noptimized::ram_ra_virtualization module only so jolt-kernels-cuda can\nreach its hidden with_scanner constructor through __device, which left\nthe kernel documented API outside the hidden __device boundary. Spec 2585\nexports device helpers only through that hidden module, and the parent\nstack's review fixes give the device helpers in public modules, such as\nBytecodeCycleInput, claim_byte and RamRafScanner, #[doc(hidden)] at their\ndefinition. Add the attribute to the kernel too.\n\n* docs(cuda): name every source of the RAM virtualization's addresses\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T08:59:52-08:00",
+          "tree_id": "059e175e5e4b5b45decc775176d39359a0d4262a",
+          "url": "https://github.com/a16z/jolt/commit/4a01c6475a6adf05347d0bfa59718a534c7672c5"
+        },
+        "date": 1797618083259,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.7296,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888940,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4833,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463884,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463776,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463272,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8064,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463716,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 887640,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7798,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463600,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.7302,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463636,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.7558,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 128540,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9567,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888720,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6234,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463256,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4587,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463860,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.71,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463736,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.423,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463368,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 35.93,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 746896,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.947,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 621992,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 73.6114,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629360,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8404,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463624,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.116,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464256,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.3437,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888756,
             "unit": "KB",
             "extra": ""
           }
