@@ -44,8 +44,7 @@ impl DeviceKernel<Relation> for Raf {
         if local < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
-        let outer = 1usize << (log_t / 2);
-        if local > u32::MAX as usize || outer < cx.workers || log_k >= 32 {
+        if local > u32::MAX as usize || log_k >= 32 {
             return Err(Decline::UnsupportedShape("RAM RAF grid does not fit"));
         }
         let words = 1usize << log_k;
@@ -92,10 +91,10 @@ impl RamRafScanner<Scalar> for CudaRafScanner {
         let workers = self.trace.workers();
         let bits = low_bits(tau_low.len(), self.trace.cycles / workers);
         let (high, low) = tau_low.split_at(tau_low.len() - 2 * bits);
-        let outer = EqPolynomial::<Scalar>::evals(high, None);
+        let high_eq = EqPolynomial::<Scalar>::evals(high, None);
         let eq = TensorEqTable::new(low);
-        let height = outer.len() / workers;
-        let requests = outer.chunks_exact(height).map(|shard| RafRequest {
+        let height = high_eq.len() / workers;
+        let requests = high_eq.chunks_exact(height).map(|shard| RafRequest {
             weights: eq
                 .e_in()
                 .iter()
