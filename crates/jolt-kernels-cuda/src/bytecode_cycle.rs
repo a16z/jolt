@@ -225,12 +225,18 @@ impl Factors {
     ) -> Result<(), CudaError> {
         let count = self.terms + self.fused;
         let len = count * (self.width / 2 + self.height);
-        if self.width < 2
-            || self.span * 2 > self.weights.len()
-            || self.eq.len() < count * (self.width + self.height)
-            || self.spare.len() < len
-        {
-            return Err(invalid());
+        if self.width < 2 {
+            return Err(size_error(self.width, 2));
+        }
+        if self.span * 2 > self.weights.len() {
+            return Err(size_error(self.span * 2, self.weights.len()));
+        }
+        let factors = count * (self.width + self.height);
+        if self.eq.len() < factors {
+            return Err(size_error(self.eq.len(), factors));
+        }
+        if self.spare.len() < len {
+            return Err(size_error(self.spare.len(), len));
         }
         // SAFETY: each factor covers the full shard and the two arrays
         // alternate as the low axis halves. The weights double in place.
@@ -264,10 +270,17 @@ impl Factors {
     }
 }
 
-fn invalid() -> CudaError {
+fn missing() -> CudaError {
     CudaError::Contract {
         operation: "bytecode cycle tables",
         violation: Violation::MissingAllocation,
+    }
+}
+
+fn size_error(from: usize, to: usize) -> CudaError {
+    CudaError::Contract {
+        operation: "bytecode cycle dimensions",
+        violation: Violation::LengthMismatch { from, to },
     }
 }
 
@@ -306,22 +319,49 @@ impl BytecodeWorker {
             } => {
                 let local = layout.local();
                 let dense = layout.coefficient_rows();
-                if layout.shape().instruction != 0
-                    || layout.shape().ram != 0
-                    || hot.len() > local
-                    || hot.len() != rows.len()
-                    || !(1..=BYTECODE_MAX_DEGREE).contains(&degree)
-                    || !width.is_power_of_two()
-                    || width > local
-                    || dense <= 2 * GATHER_PAIRS
-                    || local / dense > width
-                    || !local.is_power_of_two()
-                    || (fused != 0) != cfg!(feature = "akita")
-                    || !(1..=STAGES).contains(&terms)
-                    || fused > STAGES - terms
-                    || eq.len() != (terms + fused) * (width + local / width)
-                {
-                    return Err(invalid());
+                let shape = layout.shape();
+                if shape.instruction != 0 {
+                    return Err(size_error(shape.instruction, 0));
+                }
+                if shape.ram != 0 {
+                    return Err(size_error(shape.ram, 0));
+                }
+                if hot.len() > local {
+                    return Err(size_error(hot.len(), local));
+                }
+                if hot.len() != rows.len() {
+                    return Err(size_error(rows.len(), hot.len()));
+                }
+                if !(1..=BYTECODE_MAX_DEGREE).contains(&degree) {
+                    return Err(size_error(degree, degree.clamp(1, BYTECODE_MAX_DEGREE)));
+                }
+                if !width.is_power_of_two() {
+                    return Err(size_error(width, width.next_power_of_two()));
+                }
+                if width > local {
+                    return Err(size_error(width, local));
+                }
+                if dense <= 2 * GATHER_PAIRS {
+                    return Err(size_error(dense, 2 * GATHER_PAIRS + 1));
+                }
+                if local / dense > width {
+                    return Err(size_error(local / dense, width));
+                }
+                if !local.is_power_of_two() {
+                    return Err(size_error(local, local.next_power_of_two()));
+                }
+                if (fused != 0) != cfg!(feature = "akita") {
+                    return Err(size_error(fused, usize::from(cfg!(feature = "akita"))));
+                }
+                if !(1..=STAGES).contains(&terms) {
+                    return Err(size_error(terms, terms.clamp(1, STAGES)));
+                }
+                if fused > STAGES - terms {
+                    return Err(size_error(fused, STAGES - terms));
+                }
+                let factors = (terms + fused) * (width + local / width);
+                if eq.len() != factors {
+                    return Err(size_error(eq.len(), factors));
                 }
                 let selectors = Tables::new(stream, layout, &chunks)?;
                 let mut weights = Buffer::alloc(stream, local / dense)?;
@@ -340,7 +380,7 @@ impl BytecodeWorker {
                         cached_inc: false,
                     }),
                     selectors,
-                    shape: layout.shape(),
+                    shape,
                     coefficients: Buffer::alloc(stream, EXTRA * dense)?,
                     bound: Buffer::alloc(stream, EXTRA * (dense / 2))?,
                     partials: Buffer::alloc(
@@ -357,7 +397,7 @@ impl BytecodeWorker {
                 bind,
                 gather,
             } => {
-                let state = self.cycles.get_mut(&id).ok_or_else(invalid)?;
+                let state = self.cycles.get_mut(&id).ok_or_else(missing)?;
                 let ra = &mut state.selectors;
                 let step = ra.step(kernels, stream, pairs, bind)?;
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
@@ -373,8 +413,11 @@ impl BytecodeWorker {
                     }
                     let dense = state.coefficients.len() / EXTRA;
                     let materialize = len == dense;
-                    if gather || factors.width * factors.height != len {
-                        return Err(invalid());
+                    if gather {
+                        return Err(missing());
+                    }
+                    if factors.width * factors.height != len {
+                        return Err(size_error(factors.width * factors.height, len));
                     }
                     // Until selector materialization both dense buffers are idle.
                     // Cache the 4*dense increments in dst, then 2*dense in src,
@@ -389,12 +432,13 @@ impl BytecodeWorker {
                         && step.mode == SelectorMode::Lazy as u32
                         && (reverse || len == 4 * dense)
                         && len <= dst.len();
-                    if factors.cached_inc
-                        && (src.len() < 2 * len
-                            || step.mode == SelectorMode::Dense as u32
-                            || !(reverse || materialize))
-                    {
-                        return Err(invalid());
+                    if factors.cached_inc {
+                        if src.len() < 2 * len {
+                            return Err(size_error(src.len(), 2 * len));
+                        }
+                        if step.mode == SelectorMode::Dense as u32 || !(reverse || materialize) {
+                            return Err(missing());
+                        }
                     }
                     let writes = u32::from(materialize)
                         | (u32::from(cache) << 1)
