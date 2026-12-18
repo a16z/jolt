@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797582971805,
+  "lastUpdate": 1797584722043,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -288970,6 +288970,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888324,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ac1ba45d0d422a6d137b86822f20b839f394f960",
+          "message": "feat(cuda): fold resident rows for RAM RAF evaluation (#2613)\n\n* Fold RAM RAF equality weights into address buckets on resident CUDA shards\n\nScatter only live mapped rows, accumulate 32-bit limb halves without overflow, then reduce and merge the address table before the existing affine host rounds. Forward scanner provenance through inactive cycle rounds.\n\n* Factor RAM RAF cycle weights into three small tables\n\nKeep the two low factors equally sized and split the high one across workers. Compute their product only for mapped accesses. This cuts the 2^22 upload to 512 field elements and keeps all three factor builds below the parallel threshold at campaign sizes.\n\n* refactor(cuda): drop the unreachable RAM RAF grid decline\n\nRaf::plan declined when 2^(log_t/2) was smaller than the gang. RAF does\nnot shard that table: the fold shards the high equality factor of\n2^(log_t - 2 * low_bits) entries, and low_bits already keeps it at least\nas long as the gang. The check was left from the two-way split and could\nnot fire, since local >= MIN_CYCLES and gangs hold at most eight workers.\n\nThe fold's high factor is renamed from outer to high_eq so the name no\nlonger suggests the middle TensorEqTable factor.\n\n* fix(cuda): report RAM RAF weight contract faults accurately\n\nRafKernels::scan reported a short equality table, a non-power-of-two\nwidth and a width of 2^16 or more as a launch dimension of `live` that\ndid not fit in 32 bits, which named neither the fault nor the offending\nvalue. A short table now reports LengthMismatch with the table length\nand the length the launch needs, and the width faults report the width\nunder their own operation name.\n\n* fix(jolt-kernels): hide the RAM RAF scanner seam from the docs\n\nRamRafScanner sits in the public optimized::ram_raf_evaluation module,\nso without doc(hidden) it was documented API outside the hidden\n__device boundary. Every other scanner seam in a public module carries\nthe attribute at its definition, as specs/2585 requires of device seams.\n\n* test(cuda): cover an empty worker shard in the RAM RAF GPU test\n\nThe RAF reference comparison now also runs with 1003 physical rows on\ngang [0, 0], which leaves the second worker without live rows. That\nexercises the skipped scatter launch and the clear and reduce of an\nempty shard, a case gangs of four or eight reach in production.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T23:46:17-08:00",
+          "tree_id": "f7c7781489edc9b7fcd86a1f854fcc317323ecdd",
+          "url": "https://github.com/a16z/jolt/commit/ac1ba45d0d422a6d137b86822f20b839f394f960"
+        },
+        "date": 1797584710047,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.328,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888852,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4825,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463996,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464100,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463276,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8107,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464044,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888108,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7752,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464120,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.195,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463820,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.7372,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131272,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.963,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888480,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6294,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463884,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.458,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463852,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.6956,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463456,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.4176,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 464048,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 35.5616,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 747732,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.9492,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 611800,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 72.6135,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629348,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8273,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463632,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1049,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463264,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 17.4534,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888548,
             "unit": "KB",
             "extra": ""
           }
