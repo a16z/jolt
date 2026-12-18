@@ -209,8 +209,9 @@ pub enum Violation {
         len: usize,
         capacity: usize,
     },
-    /// A copy between buffers of different lengths, in elements.
-    #[error("the source holds {from} elements and the destination {to}")]
+    /// A length or dimension `from` where its use expects `to`, exactly or as
+    /// a bound, such as a copy's source length against its destination's.
+    #[error("held {from}, expected {to}")]
     LengthMismatch { from: usize, to: usize },
     /// `len` elements of `element_bytes` bytes overflow `usize`.
     #[error("{len} elements of {element_bytes} bytes overflow usize")]
