@@ -292,6 +292,9 @@ kernels! {
     }
 }
 
+pub const READ_RAF_RUN: u32 = 512;
+pub const READ_RAF_SLOTS: usize = 5;
+
 kernels! {
     pub struct ReadRafKernels<F: CudaField> {
         /// Cover the larger of words sum slots and 65536 histogram entries.
@@ -302,14 +305,17 @@ kernels! {
         /// otherwise 256 previous-digit weights. Hist has 65536 cleared counts.
         fn read_count(bits: DevicePtr<u64>, flags: DevicePtr<u8>, n: u32, shift: u32, eq: DevicePtr<F>, log_width: u32, u: DevicePtrMut<F>, rank: DevicePtrMut<u32>, hist: DevicePtrMut<u32>);
         /// One 256-thread block. Convert counts to offsets in place, write
-        /// the 65537 job boundaries. Each job handles up to 512 rows.
+        /// the 65537 job boundaries. Each job handles up to READ_RAF_RUN rows.
         fn read_offsets(hist: DevicePtrMut<u32>, jobs: DevicePtrMut<u32>);
         /// Same rows, shift, ranks and scanned counts as read_count and
         /// read_offsets. Cover n entries and write their permutation.
         fn read_sort(bits: DevicePtr<u64>, flags: DevicePtr<u8>, n: u32, shift: u32, hist: DevicePtr<u32>, rank: DevicePtr<u32>, order: DevicePtrMut<u32>);
         /// One 128-thread block per job. Same permutation, rows, weights and
-        /// offsets as above. Layout has 128 entries, each selected table's
-        /// suffix range lies inside lanes. Clear 2*LIMBS*256*lanes sum slots.
+        /// offsets as above. Layout has 128 entries. Entry 1+t holds table t's
+        /// suffix count (at most READ_RAF_SLOTS) in bits 0-2, its first lane in
+        /// bits 3-15 and its suffix opcodes in the bytes from bit 16. Each
+        /// selected table's suffix range lies inside lanes. Clear
+        /// 2*LIMBS*256*lanes sum slots.
         fn read_bins(bits: DevicePtr<u64>, n: u32, shift: u32, canonical: u32, hist: DevicePtr<u32>, jobs: DevicePtr<u32>, order: DevicePtr<u32>, u: DevicePtr<F>, layout: DevicePtr<u64>, sums: DevicePtrMut<u64>);
         /// Read 2*LIMBS halves per output, each summed over at most 2^32 rows.
         fn read_finish(sums: DevicePtr<u64>, n: u32, out: DevicePtrMut<F>);

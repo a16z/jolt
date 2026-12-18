@@ -5,7 +5,7 @@
 #include <jolt/field/accum.cuh>
 
 namespace read_raf {
-constexpr unsigned KEYS = 65536, RUN = 512;
+constexpr unsigned KEYS = 65536;
 __device__ unsigned tid() { return blockIdx.x * blockDim.x + threadIdx.x; }
 __device__ unsigned key(const uint64_t *bits, const uint8_t *flags, unsigned t, unsigned shift) {
     return unsigned(flags[t])*256 + uint8_t(jolt::lookup_index(bits,t) >> shift);
@@ -110,7 +110,7 @@ __device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned can
     const unsigned start=hist[k]+RUN*(job-jobs[k]);
     const unsigned end=min(start+RUN,k+1<KEYS?hist[k+1]:n);
     if (threadIdx.x/32*32+start>=end) return;
-    jolt::SmallScalarAccumulator<F> left{},right{},suffix[5]{};
+    jolt::SmallScalarAccumulator<F> left{},right{},suffix[SLOTS]{};
     F mass{},upper{};
 #pragma unroll 1
     for (unsigned i=start+threadIdx.x;i<end;i+=blockDim.x) {
@@ -129,7 +129,7 @@ __device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned can
             right.add_product(w,uint64_t(y.bits));
         }
 #pragma unroll
-        for (unsigned s=0;s<5;++s) if (s<slots) {
+        for (unsigned s=0;s<SLOTS;++s) if (s<slots) {
             unsigned op=uint8_t(spec>>(16+8*s));
             suffix[s].add_product(w,sfx_eval(op,b));
         }
@@ -146,7 +146,7 @@ __device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned can
         emit(right.reduce(),512+digit,sums);
     }
 #pragma unroll
-    for (unsigned s=0;s<5;++s) if (s<slots) emit(suffix[s].reduce(),(base+s)*256+digit,sums);
+    for (unsigned s=0;s<SLOTS;++s) if (s<slots) emit(suffix[s].reduce(),(base+s)*256+digit,sums);
 }
 
 template<class F>

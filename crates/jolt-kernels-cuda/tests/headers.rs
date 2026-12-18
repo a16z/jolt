@@ -3,8 +3,9 @@ use jolt_field::Fr;
 use jolt_kernels_cuda::abi::{
     ClaimReductionKernels, InitialKernels, InputKernels, LookupKernels, OutputKernels,
     ProductKernels, RafKernels, RamCell, RamRwKernels, ReadRafKernels, RegRwKernels, ShiftKernels,
-    ValueKernels,
+    ValueKernels, READ_RAF_RUN, READ_RAF_SLOTS,
 };
+use jolt_lookup_tables::tables::suffixes::ALL_SUFFIXES;
 use jolt_riscv::trace_row::layout::{
     instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, INTEGER_MASKS, LOAD, SIZE, STORE, VALUES,
     VIRTUAL,
@@ -60,6 +61,17 @@ pub fn headers() -> [(&'static str, String); 14] {
     let mut read_raf = includes.clone();
     read_raf.push_str(&ReadRafKernels::<Fr>::prototypes());
     read_raf.push_str(&ReadRafKernels::<Fp128>::prototypes());
+    let _ = writeln!(
+        read_raf,
+        "namespace read_raf {{
+constexpr unsigned RUN = {READ_RAF_RUN}, SLOTS = {READ_RAF_SLOTS}, SUFFIXES = {};
+enum class Suffix : uint8_t {{",
+        ALL_SUFFIXES.len()
+    );
+    for &suffix in ALL_SUFFIXES {
+        let _ = writeln!(read_raf, "    {suffix:?} = {},", suffix as u8);
+    }
+    read_raf.push_str("};\n}\n");
     let mut reg_rw = includes.clone();
     reg_rw.push_str(&RegRwKernels::<Fr>::prototypes());
     reg_rw.push_str(&RegRwKernels::<Fp128>::prototypes());
