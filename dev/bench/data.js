@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797576188336,
+  "lastUpdate": 1797576708951,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -288442,6 +288442,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889176,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "58c39f08a89548a8a3d07d76eb4fc9a86e7893bb",
+          "message": "feat(cuda): prove sparse RAM read/write checks on resident shards (#2611)\n\n* Move resident RAM decoding into jolt/ram.cuh and carry the checked final image\n\n* Size the RAM gather separately on its receiving worker\n\n* Port cycle-first RAM read/write checking to CUDA\n\nFold sparse cycle rows on each worker, gather one bound row per shard and finish the address rounds on the first worker. Share the checked final image and the derived claims with the optimized host implementation.\n\n* Keep the CUDA gang active after rejecting an invalid RAM address\n\nReport the witness error on the host after processing all shard replies. Exercise this path before the valid parity proof to ensure a caller can reuse the gang.\n\n* Make the write-protection validation explicit\n\n* Include pending product scratch in RAM admission\n\n* Discard consumed RAM worker state explicitly\n\n* Size stage 2 folds across profiles and normalize zero coefficients in RAM tests\n\n* fix(cuda): store the final RAM image without unreachable re-upload arms\n\nRamFinal::upload had two Entry::Occupied arms: a length-mismatch error and\na silent keep of the stored image. Its only caller is the first RAM\nread/write Start on worker zero, which runs once per session id, and the\nentry is removed at the final cycle bind and on release, so neither arm\ncould run. The silent keep would also have hidden a stale image had a\nsecond upload become reachable. Upload now inserts the buffer, as the trace\nupload does.\n\nThe doc claimed the image serves both stage 2 RAM checks. At this point\nonly RAM read/write checking reads it; the output check still takes the\nhost carry. The doc now names that single reader.\n\n* docs(jolt-kernels): describe the RAM scanner's residency without a single worker\n\nThe RamReadWriteScanner doc said \"the worker keeps the entire sparse\nmatrix\". The trait is backend-neutral, and the CUDA scanner shards the\ncycle matrix across workers until the last log2(workers) cycle variables,\nso one worker never holds all of it from the first round. The doc now\nstates the contract the kernel relies on: the scanner holds the sparse\ncycle matrix and then the dense address tables, and no table returns to\nthe kernel.\n\n* refactor(cuda): return the RAM cycle round's q(1) as an Option\n\nRamReadWriteScanner::cycle took a need_one flag and returned [F; 3], whose\nthird element meant q(1) only when the flag was set; the CUDA worker\npadded it with zero otherwise. A value placeholder beside a flag that can\ndisagree with it is the sentinel encoding CLAUDE.md rules out: had the two\ndiverged at a singular-hint round, gruen_poly_deg_3 would have used the\nzero as q(1) and produced a wrong round polynomial with no error.\n\nThe scanner now returns q(0) and the quadratic coefficient with q(1) as an\nOption. DeviceRamReadWrite rejects a result whose q(1) presence differs\nfrom the singular-hint flag with an InvariantViolation before building the\ncubic. The CUDA worker returns two or three reduced terms without padding,\nand CudaRamReadWrite maps the length it receives, checked against the\nflag, to the Option. Round polynomials and proof bytes are unchanged.\n\n* test(cuda): name the rounds whose trailing zeros check_rounds trims\n\nThe comment said \"inactive\" RAM rounds omit the reference's trailing zero\ncoefficients. The mismatch comes from the address rounds, which are\nactive: the device kernel builds them as quadratics from two evaluations,\nwhile the naive reference samples every round at the relation degree and\nso emits a zero leading coefficient. \"Inactive\" also has a specific\nmeaning in batched sumcheck (dummy rounds), so the old wording pointed a\nreader at the wrong rounds.\n\n* test(cuda): check that RAM read/write planning declines address-first binding\n\nDeviceRamReadWrite supports only cycle-first binding, and RamRw::plan\ndeclines any other order so the slot falls back to the CPU kernel before\ndevice work. After admission, prepare returns Unsupported with no\nfallback, so a lost decline would fail a proof configured for\naddress-first binding under the Fallback policy. Neither the GPU test nor\nthe Strict e2e matrix uses that order, so nothing covered the decline.\n\nThe new host-only test plans the same relation with cycle-first and\naddress-first phase splits and checks that only the address-first plan\ndeclines with UnsupportedShape. It needs no GPU.\n\n* ci(cuda): retry a sanitized test once after a Compute Sanitizer crash\n\nsanitize() failed the report on any non-zero exit, including a test\nprocess that NVIDIA's sanitizer killed from inside its own library without\nreporting an error. The sparse RAM read/write test added here crashed that\nway under racecheck in several isolated runs, and the hosted T4 lane has\nseen a sanitizer crash pass on retry, so the lane could go red on a\ncorrect commit.\n\nEach sanitized nextest run now retries a failed test once. A hazard or\nerror that the sanitizer reports still makes it exit 86 and fails the\nreport. The report prints the TRY and FLAKY lines, so a crash that passed\non retry stays visible.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T21:23:27-08:00",
+          "tree_id": "bf2ff9002317f893d0dfc8b27f6cc22a7f555ea9",
+          "url": "https://github.com/a16z/jolt/commit/58c39f08a89548a8a3d07d76eb4fc9a86e7893bb"
+        },
+        "date": 1797576695484,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.4039,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888788,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.5727,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464644,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464208,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463840,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8338,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463632,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888188,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.9295,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463460,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.075,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463620,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.7706,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 124012,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 2.1284,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 887152,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6625,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463928,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4789,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463920,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 27.0664,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463880,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.7864,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463500,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 37.679,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 746196,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 18.7858,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 619012,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 77.1943,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629804,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.9699,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463600,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.2437,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463856,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 18.6088,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888732,
             "unit": "KB",
             "extra": ""
           }
