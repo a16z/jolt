@@ -444,10 +444,11 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
                 .collect(),
         };
         if !round.gather {
-            return self
-                .sum(requests.into_iter(), count + 1)
-                .map(ReadRafStep::Samples)
-                .map_err(round_error);
+            let mut samples = self
+                .sum(requests.into_iter(), count + usize::from(need_zero))
+                .map_err(round_error)?;
+            let zero = need_zero.then(|| samples.remove(0));
+            return Ok(ReadRafStep::Samples(zero, samples));
         }
         let mut columns: Vec<_> = (0..count).map(|_| Vec::with_capacity(2 * pairs)).collect();
         for shard in self
@@ -903,8 +904,8 @@ impl Cycle {
             }
             download(stream, &self.scratch.out, count)?
         };
-        if compact {
-            samples.insert(0, Scalar::zero());
+        if !need_zero && !compact {
+            let _ = samples.remove(0);
         }
         Ok(samples)
     }

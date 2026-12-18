@@ -24,8 +24,9 @@ pub enum ReadRafCycle<'a, F: JoltField> {
 }
 
 pub enum ReadRafStep<F> {
-    /// q(0), ..., q(number of factors - 1), and the leading coefficient.
-    Samples(Vec<F>),
+    /// q(0) exactly when `need_zero` requests it, then q(1), ...,
+    /// q(number of factors - 1) and the leading coefficient.
+    Samples(Option<F>, Vec<F>),
     /// Combined value followed by the virtual RAs, one column per factor.
     Columns(Vec<Vec<F>>),
 }
@@ -41,7 +42,7 @@ pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static
         suffix_bits: usize,
         previous: &[F],
     ) -> Result<ReadRafPhase<F>, SumcheckKernelError<F>>;
-    /// q(0) is required only when `need_zero` is set.
+    /// Samples carry q(0) exactly when `need_zero` is set.
     fn cycle(
         &self,
         step: ReadRafCycle<'_, F>,
@@ -246,24 +247,28 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
                         digits: &h.v_tables,
                     }
                 };
-                match self
-                    .scanner
-                    .cycle(step, pairs, gruen.linear_evals().0.is_zero())?
-                {
-                    ReadRafStep::Samples(mut samples) if samples.len() == tail.len() + 1 => {
+                let need_zero = gruen.linear_evals().0.is_zero();
+                match self.scanner.cycle(step, pairs, need_zero)? {
+                    ReadRafStep::Samples(zero, mut samples) if samples.len() == tail.len() => {
+                        if zero.is_some() != need_zero {
+                            return Err(SumcheckKernelError::InvariantViolation {
+                                reason:
+                                    "read-RAF scanner must return q(0) exactly for a singular hint",
+                            });
+                        }
                         let prefix_pairs =
                             self.live.div_ceil(1usize << (h.cycle_challenges.len() + 1));
                         let mass =
                             eq.suffix_weight(prefix_pairs) * tail.iter().copied().product::<F>();
-                        for v in &mut samples[..tail.len()] {
-                            *v += mass;
+                        let zero = zero.map(|v| v + mass);
+                        if let Some((_, finite)) = samples.split_last_mut() {
+                            for v in finite {
+                                *v += mass;
+                            }
                         }
-                        return Ok(gruen.checked_toom(
-                            &samples[1..],
-                            previous_claim,
-                            round,
-                            || samples[0],
-                        )?);
+                        return Ok(gruen.checked_toom(&samples, previous_claim, round, || {
+                            zero.unwrap_or_else(F::zero)
+                        })?);
                     }
                     ReadRafStep::Columns(mut columns)
                         if columns.len() == tail.len()
