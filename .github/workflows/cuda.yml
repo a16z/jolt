@@ -157,7 +157,7 @@ jobs:
       !cancelled() && github.repository == 'a16z/jolt' &&
       (github.event_name == 'push' || (needs.admit.result == 'success' && needs.admit.outputs.sha != ''))
     runs-on: jolt-gpu-t4
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions: {}
     container:
       image: *cuda-image
