@@ -19,7 +19,7 @@ use crate::hot::{Domain, HotWorker};
 use crate::initial::InitialRequest;
 use crate::input::{InputRequest, InputWorker};
 use crate::lookup::LookupWorker;
-use crate::one_hot::{self, Kernels as OneHot};
+use crate::one_hot::Kernels as OneHot;
 use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
@@ -74,7 +74,7 @@ impl ServiceFactory for Factory {
             hot: HotWorker::default(),
             booleanity: BooleanityWorker::load(context)?,
             lookup: LookupWorker::load(context)?,
-            one_hot: one_hot::load(context)?,
+            one_hot: OneHot::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
             ram_ra: RaWorker::default(),
