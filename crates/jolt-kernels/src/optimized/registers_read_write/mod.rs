@@ -190,7 +190,7 @@ pub struct RegisterGroup<F> {
 
 #[doc(hidden)]
 pub enum RegisterScan<F> {
-    Endpoints([F; 3]),
+    Endpoints([F; 2], Option<F>),
     Groups(Vec<RegisterGroup<F>>),
 }
 
@@ -204,8 +204,8 @@ pub trait RegisterDestinations<F: JoltField>: Send + MaybeAllocative + 'static {
 #[doc(hidden)]
 pub trait RegisterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Bind the last challenge and return q(0), its leading coefficient
-    /// and (for a singular hint) q(1), or hand over every remaining row in
-    /// cycle order.
+    /// and, exactly when `need_one` is set, q(1), or hand over every
+    /// remaining row in cycle order.
     fn scan(
         &self,
         challenges: &[F],
@@ -333,9 +333,17 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
         if let CycleSource::Scanner { scanner, gamma } = &self.cycle {
             let pairs = e_in.len() * e_out.len();
             let eq = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
-            match scanner.scan(r, pairs, eq.linear_evals().1.is_zero())? {
-                RegisterScan::Endpoints([zero, leading, one]) => {
-                    return Ok(eq.checked_cubic(zero, leading, previous_claim, round, || one)?);
+            let need_one = eq.linear_evals().1.is_zero();
+            match scanner.scan(r, pairs, need_one)? {
+                RegisterScan::Endpoints([zero, leading], one) => {
+                    if one.is_some() != need_one {
+                        return Err(SumcheckKernelError::InvariantViolation {
+                            reason: "register scanner must return q(1) exactly for a singular hint",
+                        });
+                    }
+                    return Ok(eq.checked_cubic(zero, leading, previous_claim, round, || {
+                        one.unwrap_or_else(F::zero)
+                    })?);
                 }
                 RegisterScan::Groups(groups) => {
                     if groups.len() != pairs * 2

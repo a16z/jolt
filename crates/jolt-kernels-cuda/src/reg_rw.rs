@@ -231,12 +231,18 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
             low,
         };
         let requests = (0..workers).map(|_| RegRequest::Round(round.clone()));
-        let mut endpoints = [Scalar::zero(); TERMS];
+        let mut endpoints = [Scalar::zero(); 2];
+        let mut one = need_one.then(Scalar::zero);
         let mut groups = Vec::new();
         for reply in self.0.reg_rw(requests).map_err(round_error)? {
             match reply {
-                RegReply::Scan(RegisterScan::Endpoints(terms)) if pairs > 1 => {
+                RegReply::Scan(RegisterScan::Endpoints(terms, at_one))
+                    if pairs > 1 && at_one.is_some() == need_one =>
+                {
                     for (sum, x) in endpoints.iter_mut().zip(terms) {
+                        *sum += x;
+                    }
+                    for (sum, x) in one.iter_mut().zip(at_one) {
                         *sum += x;
                     }
                 }
@@ -251,7 +257,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
         if pairs == 1 {
             Ok(RegisterScan::Groups(groups))
         } else {
-            Ok(RegisterScan::Endpoints(endpoints))
+            Ok(RegisterScan::Endpoints(endpoints, one))
         }
     }
 }
@@ -513,7 +519,10 @@ impl State {
             return if pairs == 1 {
                 self.data.gather(stream, 0, 1, &self.columns)
             } else {
-                Ok(RegisterScan::Endpoints([Scalar::zero(); 3]))
+                Ok(RegisterScan::Endpoints(
+                    [Scalar::zero(); 2],
+                    need_one.then(Scalar::zero),
+                ))
             };
         }
         let n = dimension(live)?;
@@ -698,19 +707,18 @@ impl State {
                 &mut scratch.out,
             )?;
         }
-        let mut values = download(stream, &scratch.out, count)?;
-        if !need_one {
-            values.push(Scalar::zero());
-        }
-        let terms = values
-            .try_into()
-            .map_err(|values: Vec<Scalar>| CudaError::Contract {
+        match (download(stream, &scratch.out, count)?.as_slice(), need_one) {
+            (&[zero, leading], false) => Ok(RegisterScan::Endpoints([zero, leading], None)),
+            (&[zero, leading, one], true) => {
+                Ok(RegisterScan::Endpoints([zero, leading], Some(one)))
+            }
+            (values, _) => Err(CudaError::Contract {
                 operation: "register endpoints",
                 violation: Violation::LengthMismatch {
                     from: values.len(),
-                    to: TERMS,
+                    to: count,
                 },
-            })?;
-        Ok(RegisterScan::Endpoints(terms))
+            }),
+        }
     }
 }
