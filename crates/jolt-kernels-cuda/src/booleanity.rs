@@ -2,15 +2,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::booleanity::BooleanityDimensions;
+use jolt_claims::protocols::jolt::geometry::committed_openings;
+use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
+use jolt_claims::protocols::jolt::{JoltCommittedPolynomial, JoltPolynomialId};
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::{
-    BooleanityCycleScan, BooleanityCycleScanner, BooleanityScanner, OptimizedBooleanityCycle,
+    BooleanityCycleScan, BooleanityCycleScanner, OneHotScanner, OptimizedBooleanityAddress,
+    OptimizedBooleanityCycle, OptimizedHammingWeightClaimReduction,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::TensorEqTable;
 use jolt_verifier::stages::stage6a::booleanity::BooleanityAddressPhase;
 use jolt_verifier::stages::stage6b::booleanity::Booleanity;
+use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::BooleanityKernels;
@@ -27,6 +32,8 @@ use crate::Scalar;
 
 pub(crate) struct BooleanityAddress;
 pub(crate) struct BooleanityCycle;
+pub(crate) struct CudaHamming;
+type Hamming = HammingWeightClaimReduction<Scalar>;
 type Cycle = Booleanity<Scalar>;
 type Relation = BooleanityAddressPhase<Scalar>;
 const FIELD: usize = size_of::<<Scalar as AbiType>::Device>();
@@ -39,18 +46,23 @@ struct Histogram {
 
 impl From<BooleanityDimensions> for Shape {
     fn from(dims: BooleanityDimensions) -> Self {
+        Self::ra(dims.layout, dims.log_k_chunk)
+    }
+}
+
+impl Shape {
+    fn ra(layout: JoltRaPolynomialLayout, bits: usize) -> Self {
         Self {
-            instruction: dims.layout.instruction(),
-            bytecode: dims.layout.bytecode(),
-            ram: dims.layout.ram(),
-            bits: dims.log_k_chunk,
+            instruction: layout.instruction(),
+            bytecode: layout.bytecode(),
+            ram: layout.ram(),
+            bits,
         }
     }
 }
 
 impl Histogram {
-    fn new(dims: BooleanityDimensions, live: usize) -> Option<Self> {
-        let shape = Shape::from(dims);
+    fn new(shape: Shape, live: usize) -> Option<Self> {
         if !shape.valid() {
             return None;
         }
@@ -58,6 +70,29 @@ impl Histogram {
         Some(Self {
             buckets,
             stripes: live.div_ceil(128).clamp(1, 128).next_power_of_two(),
+        })
+    }
+
+    fn plan(cx: PlanContext, log_t: usize, shape: Shape) -> Result<Plan, Decline> {
+        let cycles = cx.rows.cycles();
+        if log_t > 31 || cycles != 1usize << log_t {
+            return Err(Decline::UnsupportedShape("one-hot trace domain"));
+        }
+        let local = cycles / cx.workers;
+        let high = 1usize << (log_t / 2);
+        if local < MIN_CYCLES || high < cx.workers {
+            return Err(Decline::BelowMinimumSize);
+        }
+        let physical = cx.rows.physical_cycles();
+        let hist = Histogram::new(shape, local.min(physical))
+            .ok_or(Decline::UnsupportedShape("one-hot chunk dimensions"))?;
+        let fields = cycles / high + high / cx.workers + hist.buckets;
+        cx.trace_with(|i| {
+            let live = physical.saturating_sub(i * local).min(local);
+            Hot::bytes(live)
+                + Lookup::bytes_without_pc(live)
+                + fields * FIELD
+                + hist.slots() * size_of::<u64>()
         })
     }
 
@@ -80,26 +115,7 @@ impl DeviceKernel<Relation> for BooleanityAddress {
         inputs: &ProverInputs<'_, Scalar, Relation>,
     ) -> Result<Plan, Decline> {
         let dims = inputs.relation.dimensions();
-        let cycles = cx.rows.cycles();
-        if dims.log_t > 31 || cycles != 1usize << dims.log_t {
-            return Err(Decline::UnsupportedShape("booleanity trace domain"));
-        }
-        let local = cycles / cx.workers;
-        let high = 1usize << (dims.log_t / 2);
-        if local < MIN_CYCLES || high < cx.workers {
-            return Err(Decline::BelowMinimumSize);
-        }
-        let physical = cx.rows.physical_cycles();
-        let hist = Histogram::new(dims, local.min(physical))
-            .ok_or(Decline::UnsupportedShape("booleanity chunk dimensions"))?;
-        let fields = cycles / high + high / cx.workers + hist.buckets;
-        cx.trace_with(|i| {
-            let live = physical.saturating_sub(i * local).min(local);
-            Hot::bytes(live)
-                + Lookup::bytes_without_pc(live)
-                + fields * FIELD
-                + hist.slots() * size_of::<u64>()
-        })
+        Histogram::plan(cx, dims.log_t, Shape::from(dims))
     }
 
     fn prepare(
@@ -110,20 +126,57 @@ impl DeviceKernel<Relation> for BooleanityAddress {
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, Relation>,
     ) -> Kernel<Relation> {
-        CudaBooleanity {
-            trace: ResidentTrace::acquire(runtime, session, plan)?,
-        }
-        .prepare(witness, inputs)
+        let trace = ResidentTrace::acquire(runtime, session, plan)?;
+        OptimizedBooleanityAddress::with_scanner(CudaHistogram { trace }, witness, inputs)
     }
 }
 
-struct CudaBooleanity {
+impl DeviceKernel<Hamming> for CudaHamming {
+    fn preflight(
+        &self,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+    ) -> Result<Option<Decline>, KernelError<Scalar>> {
+        Hot::preflight(witness)
+    }
+
+    fn plan(
+        &self,
+        cx: PlanContext,
+        inputs: &ProverInputs<'_, Scalar, Hamming>,
+    ) -> Result<Plan, Decline> {
+        let dims = inputs.relation.dimensions();
+        Histogram::plan(
+            cx,
+            inputs.relation.r_cycle().len(),
+            Shape::ra(dims.layout, dims.log_k_chunk),
+        )
+    }
+
+    fn prepare(
+        &self,
+        runtime: &Arc<Runtime>,
+        plan: Plan,
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+        inputs: ProverInputs<'_, Scalar, Hamming>,
+    ) -> Kernel<Hamming> {
+        let trace = ResidentTrace::acquire(runtime, session, plan)?;
+        OptimizedHammingWeightClaimReduction::with_scanner(
+            CudaHistogram { trace },
+            session,
+            witness,
+            inputs,
+        )
+    }
+}
+
+struct CudaHistogram {
     trace: Arc<ResidentTrace>,
 }
 
 pub(crate) enum BooleanityRequest {
     Address {
-        dims: BooleanityDimensions,
+        shape: Shape,
         weights: Vec<Scalar>,
         width: usize,
     },
@@ -143,13 +196,43 @@ pub(crate) struct CycleRound {
     need_one: bool,
 }
 
-impl BooleanityScanner<Scalar> for CudaBooleanity {
+impl OneHotScanner<Scalar> for CudaHistogram {
     fn masses(
         self,
         witness: &dyn JoltWitnessPlane<Scalar>,
         point: &[Scalar],
-        dims: BooleanityDimensions,
+        layout: JoltRaPolynomialLayout,
+        chunk_bits: usize,
     ) -> Result<Vec<Vec<Scalar>>, KernelError<Scalar>> {
+        // The number of digits fixes the significance of each column. Even
+        // omitting a valid trailing column would change the selector shifts.
+        let is_ra = |id: &JoltCommittedPolynomial| {
+            matches!(
+                id,
+                JoltCommittedPolynomial::InstructionRa(_)
+                    | JoltCommittedPolynomial::BytecodeRa(_)
+                    | JoltCommittedPolynomial::RamRa(_)
+            )
+        };
+        let expected = committed_openings::proof_commitment_order(layout);
+        if witness
+            .committed_order()?
+            .into_iter()
+            .filter(is_ra)
+            .ne(expected.into_iter().filter(is_ra))
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "one-hot histogram layout disagrees with the witness",
+            });
+        }
+        for id in layout.committed_polynomials() {
+            if witness.shape(JoltPolynomialId::Committed(id))?.log_rows != point.len() + chunk_bits
+            {
+                return Err(KernelError::InvariantViolation {
+                    reason: "one-hot histogram dimensions disagree with the witness",
+                });
+            }
+        }
         let _ = self.trace.ensure_lookup().map_err(device_error)?;
         self.trace.ensure_hot(witness)?;
         let eq = TensorEqTable::new(point);
@@ -158,13 +241,13 @@ impl BooleanityScanner<Scalar> for CudaBooleanity {
             .e_out()
             .chunks_exact(height)
             .map(|outer| BooleanityRequest::Address {
-                dims,
+                shape: Shape::ra(layout, chunk_bits),
                 width: eq.e_in().len(),
                 weights: [eq.e_in(), outer].concat(),
             });
-        let k = 1 << dims.log_k_chunk;
+        let k = 1 << chunk_bits;
         let shards = self.trace.booleanity(requests).map_err(device_error)?;
-        let masses = one_hot::sum(shards, dims.layout.total() * k).map_err(device_error)?;
+        let masses = one_hot::sum(shards, layout.total() * k).map_err(device_error)?;
         Ok(masses.chunks_exact(k).map(<[_]>::to_vec).collect())
     }
 }
@@ -183,16 +266,16 @@ impl BooleanityKernels<Scalar> {
         context: &Context,
         hot: &Hot,
         lookup: &Lookup,
-        dims: BooleanityDimensions,
+        shape: Shape,
         weights: &[Scalar],
         width: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
         let live = hot.len();
         let invalid = || CudaError::Contract {
-            operation: "booleanity histogram shape",
+            operation: "one-hot histogram shape",
             violation: Violation::LaunchDimension { len: live },
         };
-        let hist = Histogram::new(dims, live).ok_or_else(invalid)?;
+        let hist = Histogram::new(shape, live).ok_or_else(invalid)?;
         if hot.ram.len() != live
             || lookup.bits.len() != 2 * live
             || !width.is_power_of_two()
@@ -213,7 +296,6 @@ impl BooleanityKernels<Scalar> {
         let stripes = dimension(hist.stripes)?;
         let buckets = dimension(hist.buckets)?;
         let slots = dimension(hist.slots())?;
-        let layout = dims.layout;
         // SAFETY: the columns and split equality table cover every physical
         // row. Histogram bounds the shifts and allocates all striped limbs.
         unsafe {
@@ -226,10 +308,10 @@ impl BooleanityKernels<Scalar> {
                 &hot.pc,
                 &hot.ram,
                 live,
-                dimension(layout.instruction())?,
-                dimension(layout.bytecode())?,
-                dimension(layout.ram())?,
-                dimension(dims.log_k_chunk)?,
+                dimension(shape.instruction)?,
+                dimension(shape.bytecode)?,
+                dimension(shape.ram)?,
+                dimension(shape.bits)?,
                 &eq,
                 width.ilog2(),
                 stripes,
@@ -392,12 +474,12 @@ impl BooleanityWorker {
         let stream = context.stream(Lane::Compute);
         match request {
             BooleanityRequest::Address {
-                dims,
+                shape,
                 weights,
                 width,
             } => self
                 .kernels
-                .address(context, hot, lookup, dims, &weights, width),
+                .address(context, hot, lookup, shape, &weights, width),
             BooleanityRequest::Start {
                 tables,
                 gamma,

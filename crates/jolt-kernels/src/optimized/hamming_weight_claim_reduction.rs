@@ -19,6 +19,8 @@
 //! - **Eval-at-1 recovery** and **rayon walks** (module docs on
 //!   [`crate::optimized`]).
 
+use std::marker::PhantomData;
+
 #[cfg(not(feature = "akita"))]
 use jolt_claims::protocols::jolt::geometry::claim_reductions::hamming_weight::has_hamming_weight_leg;
 #[cfg(feature = "akita")]
@@ -35,7 +37,9 @@ use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeight
 use jolt_witness::JoltWitnessPlane;
 
 use super::instruction_read_raf::InstructionCycleRow;
-use super::one_hot_histograms::{pushforward_access, pushforwards, FamilySelectors, HistogramRow};
+use super::one_hot_histograms::{
+    checked_masses, pushforward_access, pushforwards, FamilySelectors, HistogramRow, OneHotScanner,
+};
 use super::support::{
     bind_all, eq_table, gamma_powers, pair, par_sum_pair_groups, round_poly_from_skipped_evals,
     BundleAccess, RoundProgress,
@@ -62,15 +66,7 @@ impl<F: JoltField> PrepareKernel<F, HammingWeightClaimReduction<F>>
         let dimensions = relation.dimensions();
         let layout = dimensions.layout;
         let r_cycle = relation.r_cycle();
-        let r_address = relation.r_address();
-        let virtualization_points = relation.virtualization_points();
-        if r_address.len() != dimensions.log_k_chunk
-            || virtualization_points.len() != layout.total()
-        {
-            return Err(KernelError::InvariantViolation {
-                reason: "hamming reduction reference point shapes disagree with the layout",
-            });
-        }
+        Self::validate(relation)?;
         let k_chunk = 1usize << dimensions.log_k_chunk;
         let cycles = 1usize << r_cycle.len();
 
@@ -98,20 +94,68 @@ impl<F: JoltField> PrepareKernel<F, HammingWeightClaimReduction<F>>
             let rows = InstructionCycleRow::shared(session, witness, cycles)?;
             pushforwards(&rows, r_cycle, &selectors, k_chunk, cfg!(feature = "akita"))?
         };
-        Self::kernel_from_pushforwards(relation, inputs.challenges, g_evals)
+        Ok(Self::kernel_from_pushforwards::<F, ()>(
+            relation,
+            inputs.challenges,
+            g_evals,
+        ))
     }
 }
 
 impl OptimizedHammingWeightClaimReduction {
-    /// Builds the round kernel from the pushforwards `G_i`, one table of
-    /// `2^log_k_chunk` values per RA polynomial in canonical layout order.
-    /// Callers validate the relation's point shapes first.
-    pub(crate) fn kernel_from_pushforwards<F: JoltField>(
+    fn validate<F: JoltField>(
+        relation: &HammingWeightClaimReduction<F>,
+    ) -> Result<(), KernelError<F>> {
+        let dimensions = relation.dimensions();
+        let points = relation.virtualization_points();
+        if relation.r_cycle().len() >= usize::BITS as usize
+            || dimensions.log_k_chunk >= usize::BITS as usize
+            || relation.r_address().len() != dimensions.log_k_chunk
+            || points.len() != dimensions.layout.total()
+            || points
+                .iter()
+                .any(|point| point.len() != dimensions.log_k_chunk)
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "hamming reduction reference point shapes disagree with the layout",
+            });
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: OneHotScanner<F>>(
+        scanner: S,
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, HammingWeightClaimReduction<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = HammingWeightClaimReduction<F>>>, KernelError<F>>
+    {
+        let relation = inputs.relation;
+        Self::validate(relation)?;
+        InstructionCycleRow::release_carry(session);
+        let dims = relation.dimensions();
+        let masses = scanner.masses(witness, relation.r_cycle(), dims.layout, dims.log_k_chunk)?;
+        let tables = checked_masses(
+            dims.layout,
+            1 << dims.log_k_chunk,
+            masses,
+            cfg!(feature = "akita"),
+        )?;
+        Ok(Self::kernel_from_pushforwards::<F, S>(
+            relation,
+            inputs.challenges,
+            tables,
+        ))
+    }
+
+    /// Callers run [`Self::validate`] first: the weight tables pair the layout's
+    /// polynomials with the virtualization points without rechecking their shapes.
+    fn kernel_from_pushforwards<F: JoltField, S: 'static>(
         relation: &HammingWeightClaimReduction<F>,
         challenges: &ConcreteSumcheckChallenges<F, HammingWeightClaimReduction<F>>,
         g_evals: Vec<Vec<F>>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = HammingWeightClaimReduction<F>>>, KernelError<F>>
-    {
+    ) -> Box<dyn SumcheckKernel<F, Relation = HammingWeightClaimReduction<F>>> {
         let dimensions = relation.dimensions();
         let layout = dimensions.layout;
         let r_address = relation.r_address();
@@ -128,18 +172,13 @@ impl OptimizedHammingWeightClaimReduction {
             .zip(virtualization_points)
             .enumerate()
             .map(|(i, (polynomial, point))| {
-                if point.len() != dimensions.log_k_chunk {
-                    return Err(KernelError::InvariantViolation {
-                        reason: "hamming virtualization point has the wrong variable count",
-                    });
-                }
                 let hamming_weight = if has_hamming_weight_leg(polynomial) {
                     gamma_powers[3 * i]
                 } else {
                     F::zero()
                 };
                 let eq_virt = eq_table(point);
-                Ok(Polynomial::new(
+                Polynomial::new(
                     (0..k_chunk)
                         .map(|k| {
                             hamming_weight
@@ -147,9 +186,9 @@ impl OptimizedHammingWeightClaimReduction {
                                 + gamma_powers[3 * i + 2] * eq_virt[k]
                         })
                         .collect(),
-                ))
+                )
             })
-            .collect::<Result<_, _>>()?;
+            .collect();
 
         // Instruction and bytecode use the paper's digit-zero recentering; RAM
         // commits its digit-zero row and takes unrecentered legs.
@@ -165,11 +204,6 @@ impl OptimizedHammingWeightClaimReduction {
             let mut weights = Vec::with_capacity(layout.total());
             for (i, polynomial) in layout.polynomials().enumerate() {
                 let point = &virtualization_points[i];
-                if point.len() != dimensions.log_k_chunk {
-                    return Err(KernelError::InvariantViolation {
-                        reason: "hamming virtualization point has the wrong variable count",
-                    });
-                }
                 let eq_virt = eq_table(point);
                 match polynomial {
                     JoltRaPolynomial::Instruction(_) | JoltRaPolynomial::Bytecode(_) => {
@@ -202,17 +236,23 @@ impl OptimizedHammingWeightClaimReduction {
         let output_openings: Vec<JoltOpeningId> = layout
             .openings(JoltRelationId::HammingWeightClaimReduction)
             .collect();
-        Ok(Box::new(HammingWeightKernel {
+        Box::new(HammingWeightKernel::<F, S> {
+            scanner: PhantomData,
             progress: RoundProgress::new(relation.rounds()),
             g_tables,
             weight_tables,
             output_openings,
-        }))
+        })
     }
 }
 
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct HammingWeightKernel<F: JoltField> {
+#[cfg_attr(
+    feature = "allocative",
+    derive(allocative::Allocative),
+    allocative(bound = "F: JoltField, S")
+)]
+struct HammingWeightKernel<F: JoltField, S> {
+    scanner: PhantomData<fn() -> S>,
     progress: RoundProgress,
     /// Pushforwards `G_i`, canonical layout order.
     g_tables: Vec<Polynomial<F>>,
@@ -221,7 +261,7 @@ struct HammingWeightKernel<F: JoltField> {
     #[cfg_attr(feature = "allocative", allocative(visit = crate::backend::visit_heap_free_elements))]
     output_openings: Vec<JoltOpeningId>,
 }
-impl<F: JoltField> HammingWeightKernel<F> {
+impl<F: JoltField, S> HammingWeightKernel<F, S> {
     fn bind(&mut self, challenge: F) {
         bind_all(
             self.g_tables
@@ -245,7 +285,7 @@ impl<F: JoltField> HammingWeightKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for HammingWeightKernel<F> {
+impl<F: JoltField, S> ProveRounds<F, SumcheckKernelError<F>> for HammingWeightKernel<F, S> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -276,7 +316,7 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for HammingWeightKerne
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for HammingWeightKernel<F> {
+impl<F: JoltField, S: 'static> SumcheckKernel<F> for HammingWeightKernel<F, S> {
     type Relation = HammingWeightClaimReduction<F>;
 
     fn output_claims(

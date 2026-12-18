@@ -1,7 +1,8 @@
+use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{EqPolynomial, TensorEqTable};
 use jolt_witness::witnesses::{BytecodePc, LookupIndex, RaChunkSelector, RemappedRamAddress};
-use jolt_witness::{WitnessBundle, WitnessError};
+use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::ops::Range;
@@ -9,6 +10,41 @@ use std::ops::Range;
 use super::constant_suffix::ConstantSuffix;
 use super::instruction_read_raf::InstructionCycleRow;
 use crate::KernelError;
+
+/// Equality masses in canonical RA order. Instruction and bytecode omit
+/// digit zero. RAM includes mapped address zero and skips cold cycles.
+pub trait OneHotScanner<F: JoltField>: Sized + 'static {
+    fn masses(
+        self,
+        witness: &dyn JoltWitnessPlane<F>,
+        point: &[F],
+        layout: JoltRaPolynomialLayout,
+        chunk_bits: usize,
+    ) -> Result<Vec<Vec<F>>, KernelError<F>>;
+}
+
+pub(super) fn checked_masses<F: JoltField>(
+    layout: JoltRaPolynomialLayout,
+    k_chunk: usize,
+    mut masses: Vec<Vec<F>>,
+    omit_digit_zero: bool,
+) -> Result<Vec<Vec<F>>, KernelError<F>> {
+    if masses.len() != layout.total() || masses.iter().any(|mass| mass.len() != k_chunk) {
+        return Err(KernelError::InvariantViolation {
+            reason: "one-hot pushforward shape",
+        });
+    }
+    // Instruction and bytecode select exactly one digit even in padding.
+    // Akita's final openings omit digit zero for these two families.
+    for mass in &mut masses[..layout.instruction() + layout.bytecode()] {
+        mass[0] = if omit_digit_zero {
+            F::zero()
+        } else {
+            F::one() - mass[1..].iter().copied().sum::<F>()
+        };
+    }
+    Ok(masses)
+}
 
 /// Per-family chunk selectors in canonical layout order.
 pub(crate) struct FamilySelectors {

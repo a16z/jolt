@@ -87,7 +87,7 @@ use rayon::prelude::*;
 use super::constant_suffix::ConstantSuffix;
 use super::instruction_read_raf::InstructionCycleRow;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
-use super::one_hot_histograms::{pushforwards, FamilySelectors};
+use super::one_hot_histograms::{checked_masses, pushforwards, FamilySelectors, OneHotScanner};
 use super::streaming::StreamedFoldedRa;
 use super::support::{gamma_powers, pin_derived_term_if_derived, GruenRoundMessage, RoundProgress};
 use crate::reference::views::eq_table;
@@ -208,16 +208,7 @@ fn cycle_pushforward<F: JoltField>(
         (layout.instruction(), layout.bytecode(), layout.ram()),
         k_chunk.trailing_zeros() as usize,
     )?;
-    let mut masses = pushforward(&families)?;
-    if masses.len() != layout.total() || masses.iter().any(|mass| mass.len() != k_chunk) {
-        return Err(KernelError::InvariantViolation {
-            reason: "booleanity pushforward shape",
-        });
-    }
-    for mass in &mut masses[..layout.instruction() + layout.bytecode()] {
-        mass[0] = F::one() - mass[1..].iter().copied().sum::<F>();
-    }
-    Ok(masses)
+    checked_masses(layout, k_chunk, pushforward(&families)?, false)
 }
 
 pub struct OptimizedBooleanityAddress;
@@ -243,31 +234,20 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBool
     }
 }
 
-/// Per-column equality masses in committed RA order. The host recovers
-/// digit zero of each always-hot column before batching.
-#[doc(hidden)]
-pub trait BooleanityScanner<F: JoltField>: Sized + 'static {
-    fn masses(
-        self,
-        witness: &dyn JoltWitnessPlane<F>,
-        point: &[F],
-        dimensions: BooleanityDimensions,
-    ) -> Result<Vec<Vec<F>>, KernelError<F>>;
-
-    fn prepare(
-        self,
+impl OptimizedBooleanityAddress {
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: OneHotScanner<F>>(
+        scanner: S,
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, BooleanityAddressPhase<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = BooleanityAddressPhase<F>>>, KernelError<F>>
     {
-        let dimensions = inputs.relation.dimensions();
-        Ok(Box::new(
-            OptimizedBooleanityAddressKernel::<F, Self>::prepare(
-                witness,
-                &inputs,
-                |_, point, _| self.masses(witness, point, dimensions),
-            )?,
-        ))
+        let dims = inputs.relation.dimensions();
+        Ok(Box::new(OptimizedBooleanityAddressKernel::<F, S>::prepare(
+            witness,
+            &inputs,
+            |_, point, _| scanner.masses(witness, point, dims.layout, dims.log_k_chunk),
+        )?))
     }
 }
 

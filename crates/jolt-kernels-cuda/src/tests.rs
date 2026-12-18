@@ -294,6 +294,7 @@ fn invalid_gang_size_fails_before_opening_devices() {
 mod gpu {
     mod booleanity;
     mod bytecode;
+    mod hamming;
     mod inc;
     mod initial;
     mod lookup;

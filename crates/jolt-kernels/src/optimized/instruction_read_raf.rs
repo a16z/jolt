@@ -286,13 +286,16 @@ impl InstructionCycleRow {
 /// booleanity and bytecode read-RAF kernels, and the stage-7 Hamming-weight
 /// reduction.
 ///
-/// Streaming witnesses keep this carry for the whole proof, since collecting
-/// again would replay execution. For random-access witnesses, stage 5 and the
-/// stage-6a address preparations park it so the rows outlive their kernels,
-/// and the first [`InstructionCycleRow::shared`] call (any optimized stage-6b
-/// cycle consumer, else the stage-7 Hamming-weight reduction) replaces it
-/// with [`SharedInstructionRowsWeak`]. A registry with none of those
-/// consumers optimized keeps the rows alive until
+/// Streaming witnesses keep this carry through its last consumer, since
+/// collecting again would replay execution. For random-access witnesses,
+/// stage 5 and the stage-6a address preparations park it so the rows outlive
+/// their kernels, and the first [`InstructionCycleRow::shared`] call (any
+/// optimized stage-6b cycle consumer, else the stage-7 Hamming-weight
+/// reduction) replaces it with [`SharedInstructionRowsWeak`]. A stage-7
+/// reduction served by a [`OneHotScanner`](super::one_hot_histograms::OneHotScanner)
+/// reads no host rows and, as the last consumer, drops the carry for every
+/// witness kind through [`InstructionCycleRow::release_carry`]. A registry
+/// with none of those consumers optimized keeps the rows alive until
 /// [`KernelContext::finish`](crate::KernelContext::finish).
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct SharedInstructionRows(pub(crate) Arc<ConstantSuffix<InstructionCycleRow>>);
@@ -356,6 +359,12 @@ impl InstructionCycleRow {
             session.park(SharedInstructionRows(Arc::clone(&rows)));
         }
         Ok(rows)
+    }
+
+    /// Only the last consumer may call this: a later collection from a
+    /// streaming witness would replay execution.
+    pub(crate) fn release_carry(session: &mut ProofSession) {
+        drop(session.take::<SharedInstructionRows>());
     }
 }
 
