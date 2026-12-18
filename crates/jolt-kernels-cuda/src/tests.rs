@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
-use jolt_claims::protocols::jolt::JoltOneHotConfig;
+use jolt_claims::protocols::jolt::{JoltOneHotConfig, ReadWriteDimensions};
 use jolt_cuda::AbiType;
 use jolt_field::Ring;
 use jolt_kernels::ProverInputs;
@@ -12,6 +12,9 @@ use jolt_program::preprocess::{BytecodePreprocessing, JoltProgramPreprocessing};
 use jolt_riscv::{
     JoltInstructionKind as Kind, JoltInstructionRow, JoltTraceRow, NormalizedOperands, RamRead,
     RamWrite, RegisterRead, RegisterState, RegisterWrite, RV64IMAC_JOLT,
+};
+use jolt_verifier::stages::stage2::ram_read_write_checking::{
+    RamReadWriteChallenges, RamReadWriteChecking,
 };
 use jolt_verifier::stages::stage3::instruction_input::{
     InstructionInput, InstructionInputChallenges,
@@ -23,7 +26,7 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBac
 
 use crate::rounds::RoundScratch;
 use crate::slot::{Decline, DeviceKernel, PlanContext};
-use crate::{CudaBackend, CudaConfig, CudaError, Input, Registers, Scalar};
+use crate::{CudaBackend, CudaConfig, CudaError, Input, RamRw, Registers, Scalar};
 
 fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     fixture_with_addresses(log_t, physical, |i| 0x1000 + (i as u64 / 3) * 8)
@@ -210,6 +213,38 @@ fn registers_decline_shards_below_the_minimum() {
 }
 
 #[test]
+fn ram_read_write_declines_address_first_binding() {
+    let log_t = 10;
+    let log_k = 6;
+    let witness = fixture(log_t, 1000);
+    let zero = Scalar::from_u64(0);
+    let challenges = RamReadWriteChallenges { gamma: zero };
+    let plan = |phase1_num_rounds| {
+        let relation = RamReadWriteChecking::new(
+            ReadWriteDimensions::new(log_t, log_k, phase1_num_rounds, log_k),
+            log_k,
+            vec![zero; log_t],
+            Vec::new(),
+        );
+        RamRw.plan(
+            PlanContext {
+                workers: 1,
+                rows: witness.random_access().unwrap(),
+                resident: false,
+            },
+            &ProverInputs {
+                relation: &relation,
+                claims: &Default::default(),
+                challenges: &challenges,
+                points: &Default::default(),
+            },
+        )
+    };
+    assert!(plan(log_t).is_ok());
+    assert!(matches!(plan(0), Err(Decline::UnsupportedShape(_))));
+}
+
+#[test]
 fn input_plan_covers_shift_fold_before_gather() {
     let log_t = 16;
     let zero = Scalar::from_u64(0);
@@ -355,7 +390,7 @@ mod gpu {
         for round in 0..expected.num_rounds() {
             let mut poly = expected.prove_round(bind, round, claim).unwrap();
             let mut got = actual.prove_round(bind, round, claim).unwrap();
-            // Inactive RAM rounds may omit the reference's trailing zero coefficients.
+            // The reference samples RAM's quadratic address rounds at the relation degree.
             poly.trim_trailing_zeros();
             got.trim_trailing_zeros();
             assert_eq!(got, poly, "round {round}");

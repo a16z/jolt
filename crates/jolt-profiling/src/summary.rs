@@ -131,8 +131,9 @@ pub struct ProfileSummary {
     pub heap: BTreeMap<String, HeapSnapshot>,
     /// The kernels and evaluators that served the run: the distinct records,
     /// in trace order, over spans whose tracing target starts with `jolt_` and
-    /// that carry a `kernel` field. Batch members' `<Relation>::prepare` spans
-    /// carry it, and so does stage 4's `RamInitialOpeningEvaluation::evaluate`.
+    /// that carry a `kernel` field. Batch members' `<Relation>::prepare` spans,
+    /// the uni-skip fronts' prepare spans and stage 4's
+    /// `RamInitialOpeningEvaluation::evaluate` carry it.
     #[serde(default)]
     pub kernels: Vec<KernelRecord>,
     /// One descriptor per worker, in gang order.
@@ -181,8 +182,9 @@ pub struct TransferStats {
 pub struct KernelRecord {
     pub span: String,
     /// The type that served the span: the kernel a `<Relation>::prepare`
-    /// built, or the `RamInitialOpeningEvaluation` that evaluated stage 4's
-    /// initial RAM openings.
+    /// built, a uni-skip front's implementation, or the
+    /// `RamInitialOpeningEvaluation` that evaluated stage 4's initial RAM
+    /// openings.
     pub kernel: String,
     /// Why a device slot declined the request and left it to its fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]

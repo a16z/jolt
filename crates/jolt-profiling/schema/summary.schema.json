@@ -39,7 +39,7 @@
       "default": {}
     },
     "kernels": {
-      "description": "The kernels and evaluators that served the run: the distinct records,\nin trace order, over spans whose tracing target starts with `jolt_` and\nthat carry a `kernel` field. Batch members' `<Relation>::prepare` spans\ncarry it, and so does stage 4's `RamInitialOpeningEvaluation::evaluate`.",
+      "description": "The kernels and evaluators that served the run: the distinct records,\nin trace order, over spans whose tracing target starts with `jolt_` and\nthat carry a `kernel` field. Batch members' `<Relation>::prepare` spans,\nthe uni-skip fronts' prepare spans and stage 4's\n`RamInitialOpeningEvaluation::evaluate` carry it.",
       "type": "array",
       "default": [],
       "items": {
@@ -300,7 +300,7 @@
           "minimum": 0
         },
         "kernel": {
-          "description": "The type that served the span: the kernel a `<Relation>::prepare`\nbuilt, or the `RamInitialOpeningEvaluation` that evaluated stage 4's\ninitial RAM openings.",
+          "description": "The type that served the span: the kernel a `<Relation>::prepare`\nbuilt, a uni-skip front's implementation, or the\n`RamInitialOpeningEvaluation` that evaluated stage 4's initial RAM\nopenings.",
           "type": "string"
         },
         "plan_bytes": {
