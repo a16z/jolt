@@ -15,8 +15,9 @@ use jolt_witness::JoltWitnessOracle;
 
 #[test]
 fn increment_rounds_match_reference_with_signed_deltas_and_shard_padding() {
-    let log_t = 13;
-    let witness = fixture(log_t, 4361);
+    // Two workers at 2^15 give each Q tile two rows.
+    let log_t = 15;
+    let witness = fixture(log_t, 17333);
     let point = |seed| {
         (0..log_t)
             .map(|i| Scalar::from_u64((i as u64 + 1) * seed))
