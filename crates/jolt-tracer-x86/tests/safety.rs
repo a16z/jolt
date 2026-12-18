@@ -10,7 +10,7 @@ use jolt_program::execution::{
     ChunkedExecutionBackend, ExecutionBackend, JoltProgram, TraceError, TraceInputs,
 };
 use jolt_program::expand::{expand_instruction, ExpansionAllocator};
-use jolt_riscv::instructions::VirtualHostIO;
+use jolt_riscv::instructions::{VirtualAdviceLoad, VirtualHostIO};
 use jolt_riscv::{
     JoltInstructionKind as Kind, JoltInstructionRow, NormalizedOperands, RamAccess, RamWrite,
     RV64IMAC_JOLT,
@@ -720,6 +720,43 @@ fn tracing_rejects_a_stall() {
         backend.execute(&program, inputs, 1),
         Err(TraceError::EndedWithoutHalt { pc: TEST_ADDR })
     ));
+}
+
+/// Eager tracing answers advice-tape reads from the seed log: each load's
+/// destination holds the tape's next little-endian bytes.
+#[test]
+fn tracing_replays_advice_tape_reads() {
+    let mut rows = Vec::new();
+    for (i, bytes) in [1, 2, 4, 8].into_iter().enumerate() {
+        let mut load = row(
+            Kind::VirtualAdviceLoad(VirtualAdviceLoad(())),
+            None,
+            Some(5 + i as u8),
+            bytes,
+        );
+        load.address += 4 * i;
+        rows.push(load);
+    }
+    rows.push(terminal_row(TEST_ADDR + 16));
+    let program = JoltProgram::from_parts(
+        minimal_elf(TEST_ADDR),
+        rows,
+        Vec::new(),
+        RAM_START_ADDRESS + 1024,
+        TEST_ADDR,
+    );
+    let tape: Vec<u8> = (1..=15).collect();
+    let inputs = TraceInputs::new(Vec::new(), Vec::new(), Vec::new(), memory_config())
+        .with_advice_tape(Some(tape.clone()));
+    let output = X86TracerBackend::new()
+        .trace(&program, inputs)
+        .expect("trace advice reads");
+    let loaded: Vec<u64> = output.trace.rows()[..4]
+        .iter()
+        .map(|load| load.registers().rd.expect("advice load result").post_value)
+        .collect();
+    assert_eq!(loaded, [0x01, 0x0302, 0x0706_0504, 0x0f0e_0d0c_0b0a_0908]);
+    assert_eq!(output.advice_tape, Some(tape));
 }
 
 fn minimal_elf(entry: u64) -> Vec<u8> {
