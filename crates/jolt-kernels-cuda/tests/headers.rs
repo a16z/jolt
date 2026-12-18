@@ -137,6 +137,7 @@ enum class Tag : uint16_t {{
 struct TraceRow {{
     const uint8_t *slots, *tail;
     static constexpr unsigned half = {};
+    static constexpr uint32_t noop_pc = {NOOP_PC};
 ",
         SIZE / 2
     );
@@ -162,7 +163,7 @@ struct TraceRow {{
     __device__ Tag tag() const {{ return read<Tag, jolt_tag>(); }}
     __device__ uint32_t pc() const {{ return read<uint32_t, bytecode_pc>(); }}
     __device__ uint64_t upc() const {{ return read<uint64_t, unexpanded_pc>(); }}
-    __device__ bool is_noop() const {{ return pc() == {NOOP_PC}; }}
+    __device__ bool is_noop() const {{ return pc() == noop_pc; }}
     __device__ bool is_virtual() const {{ return read<uint32_t, meta>() & {:#x}u; }}
     __device__ bool is_first_in_sequence() const {{ return read<uint32_t, meta>() & {:#x}u; }}
     __device__ bool writes_lookup_output() const {{ return read<uint32_t, meta>() & {:#x}u; }}

@@ -1,6 +1,7 @@
 #pragma once
 #include "../one_hot.cuh"
 #include "lookup.cuh"
+#include "trace_row.cuh"
 
 namespace jolt {
 struct Chunks {
@@ -15,7 +16,7 @@ struct Digit {
 };
 
 // JoltRaPolynomialLayout orders families and RaChunkSelector takes the high chunk first.
-// Padded rows select digit zero for lookup and PC, and no RAM word.
+// Padded rows select lookup index zero, the no-op PC and no RAM word.
 struct HotRows {
     const uint64_t *lookup;
     const uint32_t *pc;
@@ -32,7 +33,7 @@ struct HotRows {
         const unsigned end = chunks.instruction + chunks.bytecode;
         if (col < end) {
             const unsigned shift = (end - 1 - col) * chunks.bits;
-            const unsigned index = row < live ? pc[row] : 0;
+            const unsigned index = row < live ? pc[row] : TraceRow::noop_pc;
             return {(index >> shift) & mask, true};
         }
         const unsigned shift = (chunks.columns() - 1 - col) * chunks.bits;

@@ -52,12 +52,12 @@ __device__ void terms(const uint32_t *pc, unsigned live, unsigned words,
     const unsigned k = j % words;
     F left, right;
     if (s == stages) {
-        left = first && k == (live ? pc[0] : 0) ? weight : F{};
+        left = first && k == (live ? pc[0] : jolt::TraceRow::noop_pc) ? weight : F{};
         right = F::from_u64(k == entry);
     } else {
         const auto *col = inputs + uint64_t(s) * (words+3);
         F x = jolt::bucket_sum<F>(sums + j, stages*words);
-        if (first && !k) x = x + col[2];
+        if (first && k == jolt::TraceRow::noop_pc) x = x + col[2];
         left = x * col[0];
         right = col[k+3] + col[1] * F::from_u64(k);
     }
