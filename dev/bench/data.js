@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797585769469,
+  "lastUpdate": 1797587558744,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -289498,6 +289498,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889176,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "55038aaca011207fedfe23d550a05a30a360b2ee",
+          "message": "feat(cuda): bind RAM value-check columns on device (#2615)\n\n* Port RAM value checking to the resident CUDA workers\n\nSample the native trace before materializing the first bound increment and selector rows. Bind the physical prefix and sample the next cubic in one pass. Keep split LT factors resident until their axis is bound and return the last 32 pairs per worker to the optimized host kernel.\n\n* Build and bind RAM value less-than weights on device\n\nUpload the cycle point beside the address factors. Each worker evaluates its split table and binds disjoint pairs in place, then folds the last low pair into the high table. Gather all three columns at 32 pairs per worker to avoid host binds and transfers during the dense transition. Exercise that transition in the two-shard reference test.\n\n* refactor(cuda): name the RAM value kernels' log parameters after the ABI\n\nval_native, val_first and val_bind called their log2 arguments `width`\nand `low`, while val_lt_bind in the same file uses `low` for the\nlow-table length and the Rust ABI declares them `log_width` and\n`log_low`. The generated prototypes are positional uint32_t, so nothing\ncaught a reader taking one meaning for the other. The parameters now\ncarry the ABI names; the kernels and the generated header are\nunchanged.\n\n* refactor(cuda): size RAM value buffers from one helper in plan and start\n\nThe admission plan restated the sizes the worker's Start arm allocates:\nthe split LT table, the bound data and spare tables, and the address\nequality weights. If either side changed alone, admission would reserve\nless memory than the worker then allocates, and an admitted slot could\nfail with a device OOM mid-proof instead of declining. lt_fields and\ntable_fields now size both sides, and address_eq_fields names the\nbalanced TensorEqTable split in ram.rs, where the next stack PR also\nshares it with the RAM RA slot. Sizes are unchanged.\n\n* fix(cuda): report RAM value shape faults as dimension mismatches\n\nEvery RAM value worker check returned MissingAllocation, which jolt-cuda\ndocuments as an allocation absent from the worker. Only the Bind lookup\nof an unknown id means that. The Start checks on the address factors,\nweight count, live rows and LT shard, and the Bind check that a bind\nhalves the stored rows, now report LengthMismatch with the observed and\nexpected values under \"RAM value dimensions\", as the RAM read-write\nworker does. Accepted requests take the same path as before.\n\n* docs(cuda): name the bounds in the RAM value launch SAFETY comments\n\nThe val_lt comment described the computation rather than the write\nrange, and the val_native comment left out the address-table and\npartials bounds. Each launcher's SAFETY comment now names its kernel's\ndocumented contract: the weight count, the 2*high + low LT write range,\nthe high-domain and shift checks for val_lt; complete rows, the\naddress-factor sizes behind ram_word's word bound, the even LT domain\nand four partials per block for val_native. The bind comment adds that\nval_first reads addresses through the same ram_word bound.\n\n* docs(jolt-kernels): state the RAM value scanner's column contract\n\nThe RamValScanner doc said the scanner returns LT, but the wrapper\ninstalls the third column as the dense split-LT table, whose final\nvalue is pinned against LtCyclePlusGamma, so it must hold\nLT(·, r_cycle) + γ. The doc also did not say when the columns must\narrive: finish_rounds fails unless the wrapper reached its host tail by\nthe bind that leaves two rows. The doc now states both.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T00:47:17-08:00",
+          "tree_id": "b6d05d1af4a49bffef053eb932ec1c4fcbcbba41",
+          "url": "https://github.com/a16z/jolt/commit/55038aaca011207fedfe23d550a05a30a360b2ee"
+        },
+        "date": 1797587548363,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.8711,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 890892,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2011,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464004,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464520,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463992,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6618,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464196,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888884,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.4649,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464320,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.9106,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464364,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 3.8761,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131500,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.5977,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 889112,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.5177,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464072,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3786,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464432,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 20.7399,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463412,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.4164,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463640,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 28.9656,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 745956,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.1792,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 612904,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 58.6876,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629584,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.5058,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464032,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7294,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463576,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 15.6396,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888848,
             "unit": "KB",
             "extra": ""
           }
