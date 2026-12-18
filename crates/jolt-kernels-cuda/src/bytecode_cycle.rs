@@ -229,7 +229,7 @@ impl Factors {
             return Err(size_error(self.width, 2));
         }
         if self.span * 2 > self.weights.len() {
-            return Err(size_error(self.span * 2, self.weights.len()));
+            return Err(size_error(self.weights.len(), self.span * 2));
         }
         let factors = count * (self.width + self.height);
         if self.eq.len() < factors {

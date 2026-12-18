@@ -651,14 +651,14 @@ impl Address {
         let keys = self.table_bins * BUCKETS;
         let rows = live.min(WINDOW);
         if rows > self.data.len() {
-            return Err(size_error(rows, self.data.len()));
+            return Err(size_error(self.data.len(), rows));
         }
         if rows * 16 > self.spare.len() * FIELD {
-            return Err(size_error(rows * 16, self.spare.len() * FIELD));
+            return Err(size_error(self.spare.len() * FIELD, rows * 16));
         }
         let counters = live.div_ceil(WINDOW) * keys;
         if counters != self.bins.hist.len() {
-            return Err(size_error(counters, self.bins.hist.len()));
+            return Err(size_error(self.bins.hist.len(), counters));
         }
         if lookup.bits.len() != 2 * live {
             return Err(size_error(lookup.bits.len(), 2 * live));
@@ -770,7 +770,7 @@ impl Address {
         {
             let digit = waiting
                 .get(phase)
-                .ok_or_else(|| size_error(phase + 1, DIGITS))?;
+                .ok_or_else(|| size_error(DIGITS, phase + 1))?;
             *first += *digit * self.zero_prefix;
         }
         Ok(values)
