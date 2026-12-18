@@ -18,8 +18,8 @@ use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, dense_rows, download, reduction_chunks, BindPrefix, Buffer, RoundPlan, RoundScratch,
-    HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+    combine_endpoints, dense_rows, download, reduction_chunks, BindPrefix, Buffer, RoundPlan,
+    RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -157,25 +157,26 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
         }
         .map_err(round_error)?;
         let dense = if gather {
+            let count = if need_one { TERMS } else { TERMS - 1 };
             let mut columns = std::array::from_fn(|_| Vec::with_capacity(2 * pairs * workers));
             for shard in &mut shards {
-                let rows = shard.len().saturating_sub(TERMS) / COLUMNS;
+                let rows = shard.len().saturating_sub(count) / COLUMNS;
                 if rows == 0
                     || !rows.is_multiple_of(2)
                     || rows > 2 * pairs
-                    || shard.len() != TERMS + COLUMNS * rows
+                    || shard.len() != count + COLUMNS * rows
                 {
                     return Err(SumcheckKernelError::InvariantViolation {
                         reason: "wrong instruction input table length",
                     });
                 }
-                let (_, tables) = shard.split_at(TERMS);
+                let (_, tables) = shard.split_at(count);
                 for (column, values) in columns.iter_mut().zip(tables.chunks_exact(rows)) {
                     let end = column.len() + 2 * pairs;
                     column.extend_from_slice(values);
                     column.resize(end, Scalar::zero());
                 }
-                shard.truncate(TERMS);
+                shard.truncate(count);
             }
             Some(InstructionInputTables {
                 columns,
@@ -184,8 +185,8 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
         } else {
             None
         };
-        let terms = combine(shards).map_err(round_error)?;
-        Ok(InstructionInputScan { terms, dense })
+        let (terms, one) = combine_endpoints(shards, need_one).map_err(round_error)?;
+        Ok(InstructionInputScan { terms, one, dense })
     }
 }
 
@@ -394,7 +395,6 @@ impl InputWorker {
             }
             download(stream, &scratch.out, terms as usize)?
         };
-        values.resize(TERMS, Scalar::zero());
         if gather {
             let tables = self
                 .tables
