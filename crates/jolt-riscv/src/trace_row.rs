@@ -47,8 +47,8 @@ const REGISTER_NONE: u8 = u8::MAX;
 /// The meta word holds the circuit flags in its low `NUM_CIRCUIT_FLAGS` bits (16
 /// in base builds, 26 with field-inline), then the instruction flags without
 /// `IsNoop`: the flags below `IsNoop` keep their bit and the ones above it move
-/// down one. `IsNoop` is derived from `bytecode_pc == 0`, and the immediate's
-/// sign is control bit 7.
+/// down one. `IsNoop` is derived from `bytecode_pc == NOOP_PC`, and the
+/// immediate's sign is control bit 7.
 const META_INSTRUCTION_FLAGS_SHIFT: u32 = NUM_CIRCUIT_FLAGS as u32;
 const META_CIRCUIT_FLAGS_MASK: u32 = (1 << META_INSTRUCTION_FLAGS_SHIFT) - 1;
 const IS_NOOP_BIT: u32 = InstructionFlags::IsNoop as u32;
