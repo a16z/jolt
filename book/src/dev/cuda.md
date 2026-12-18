@@ -4,10 +4,16 @@ The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
-stage 2, plus Spartan shift, registers claim reduction and instruction
-input in stage 3 and register read/write and RAM value checking in stage 4.
-Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
-run on the host.
+stage 2, Spartan shift, registers claim reduction and instruction input
+in stage 3, and the initial RAM advice evaluation, register read/write and
+RAM value checking in stage 4. Dory uses BN254 Fr and Akita uses Fp128.
+PCS commitments and openings run on the host.
+
+Each claim reduction runs two scans over the same resident trace, and the
+optimized host kernel owns its rounds, output claims and derived-table
+checks. For instruction, that host kernel is the prefix–suffix kernel that
+registers also uses, while CPU instruction proofs run an eager
+combined-table kernel.
 
 Each Spartan family admits its uni-skip front and remainder together. The
 scanner evaluates the extension nodes, builds the two factor columns, and
@@ -62,6 +68,22 @@ the live register set. Workers pack these columns in warp multiples and
 bind in place, doubling the distance between surviving rows. The eager
 stage 5 host kernel requests destination bytes only when it needs them.
 
+Seven scanner seams are device-only. The optimized CPU kernels of the
+instruction reduction, Spartan outer, Spartan product, RAM read/write
+checking, RAM output check, RAM RAF evaluation and RAM value checking keep
+their own passes, so no CPU scanner implements the five-column
+`ClaimReductionScanner`, `OuterScanner`, `ProductScanner`,
+`RamReadWriteScanner`, `RamOutputScanner`, `RamRafScanner` or
+`RamValScanner`. Only the GPU tests
+`instruction_rounds_and_claims_match_reference_for_all_tags`,
+`outer_front_rounds_and_openings_match_reference`,
+`product_uniskip_rounds_and_openings_match_reference`,
+`sparse_ram_binds_and_gather_match_reference`,
+`output_rounds_and_opening_match_reference_without_trace_upload`,
+`ram_raf_matches_reference_with_collisions_across_shards` and
+`ram_value_binds_odd_prefixes_across_shards`, which compare them with the
+reference tier, and the Strict end-to-end proofs check them.
+
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
 The worker overwrites the bytes it will send before each transfer. The
@@ -103,15 +125,17 @@ The end-to-end script builds the checkout's Jolt CLI and needs the guest
 toolchain. It proves two entries of the memory-ops guest with the optimized
 CPU backend and Strict CUDA: one whose run fills its 4,096-row domain, and
 one whose run ends past the midpoint of its domain, so two workers both get
-rows and padding rows follow. It compares proof bytes in Dory clear and
+rows and padding rows follow. The second carries trusted and untrusted
+advice, so stage 4's advice evaluation runs on the device. It compares proof bytes in Dory clear and
 Akita, verifies Dory ZK proofs, and checks which kernel served every batch
-member.
+member. Its field-inline build proves the `field_ops` guest the same way in
+Dory clear.
 The default run uses one GPU with one worker and then two workers, then
 runs the profiler's GPU tests: one admitted run and one capacity decline.
-Use `--two-devices` for one worker on each of GPUs 0 and 1. Neither mode
-runs the Strict CUDA proofs in field-inline builds; CI only lints those.
+Use `--two-devices` for one worker on each of GPUs 0 and 1.
 
 The report runs the script's default mode, the GPU tests and Compute Sanitizer.
+It repeats the kernel GPU tests in ZK, Akita and field-inline builds.
 The campaign runs the two-card matrix on the candidate before timing,
 and saves its output in `strict-e2e.log`. It needs two idle RTX
 5090s and the guest toolchain. Use CUDA 13.1 for this comparison. With

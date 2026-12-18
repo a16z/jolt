@@ -13,9 +13,10 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RamValKernels;
 use crate::prefix::dimension;
+use crate::ram::address_eq_fields;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, download, round_error, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, download, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RamVal;
@@ -31,6 +32,14 @@ fn partial_fields(live: usize) -> usize {
 
 fn blocks(live: usize) -> usize {
     live.div_ceil(2 * THREADS as usize).max(1)
+}
+
+fn lt_fields(high: usize, low: usize) -> usize {
+    2 * high + low
+}
+
+fn table_fields(live: usize) -> [usize; 2] {
+    [2 * live.div_ceil(2), 2 * live.div_ceil(4)]
 }
 
 impl DeviceKernel<Relation> for RamVal {
@@ -54,14 +63,14 @@ impl DeviceKernel<Relation> for RamVal {
         if high < cx.workers || local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("RAM value LT shard"));
         }
-        let lt = low + 2 * (high / cx.workers);
-        let address = (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2));
+        let lt = lt_fields(high / cx.workers, low);
+        let address = address_eq_fields(log_k);
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|worker| {
             let live = physical.saturating_sub(worker * local).min(local);
-            let tables = 2 * (live.div_ceil(2) + live.div_ceil(4));
+            let [data, spare] = table_fields(live);
             let reduction = partial_fields(live) + FIRST_TERMS;
-            (tables + reduction + lt + address + log_t) * size_of::<Device>()
+            (data + spare + reduction + lt + address + log_t) * size_of::<Device>()
         })
     }
 
@@ -206,10 +215,17 @@ struct Tables {
     out: Buffer,
 }
 
-fn invalid() -> CudaError {
+fn missing() -> CudaError {
     CudaError::Contract {
         operation: "RAM value tables",
         violation: Violation::MissingAllocation,
+    }
+}
+
+fn size_error(from: usize, to: usize) -> CudaError {
+    CudaError::Contract {
+        operation: "RAM value dimensions",
+        violation: Violation::LengthMismatch { from, to },
     }
 }
 
@@ -252,22 +268,28 @@ impl ValWorker {
                 gamma,
             } => {
                 let live = trace.len() / size_of::<JoltTraceRow>();
-                if !width.is_power_of_two()
-                    || !words.is_power_of_two()
-                    || width > words
-                    || !high.is_power_of_two()
+                if let Some(n) = [width, words, high]
+                    .into_iter()
+                    .find(|n| !n.is_power_of_two())
                 {
-                    return Err(invalid());
+                    return Err(size_error(n, n.next_power_of_two()));
+                }
+                if width > words {
+                    return Err(size_error(width, words));
                 }
                 let offset = width + words / width;
-                let log_t = weights.len().checked_sub(offset).ok_or_else(invalid)?;
+                let log_t = weights.len().saturating_sub(offset);
                 if !(2..=32).contains(&log_t) {
-                    return Err(invalid());
+                    return Err(size_error(weights.len(), offset + log_t.clamp(2, 32)));
                 }
                 let low = 1usize << CudaRamValScanner::low_vars(log_t);
                 let rows = high * low;
-                if live > rows || first + high > (1usize << log_t) / low {
-                    return Err(invalid());
+                let domain = (1usize << log_t) / low;
+                if live > rows {
+                    return Err(size_error(live, rows));
+                }
+                if first + high > domain {
+                    return Err(size_error(first + high, domain));
                 }
                 let native = Native {
                     address: upload(stream, &weights)?,
@@ -275,13 +297,14 @@ impl ValWorker {
                     words: dimension(words)?,
                     log_width: width.ilog2(),
                 };
-                let mut lt = Buffer::alloc(stream, 2 * high + low)?;
+                let mut lt = Buffer::alloc(stream, lt_fields(high, low))?;
                 let n = blocks(live);
                 let mut partials = Buffer::alloc(stream, partial_fields(live))?;
                 let high = dimension(high)?;
                 let low = dimension(low)?;
-                // SAFETY: the cycle point follows the two address factors.
-                // Each shard covers a contiguous range of high indices.
+                // SAFETY: address holds offset + log_t fields and lt the
+                // 2*high + low fields the kernel writes. The checks above keep
+                // first + high inside the high domain and both shifts below 32.
                 unsafe {
                     self.kernels.val_lt.launch(
                         stream,
@@ -296,8 +319,11 @@ impl ValWorker {
                         &mut lt,
                     )?;
                 }
-                // SAFETY: the validated factors cover both rows in each live
-                // pair, including an odd prefix's implicit zero partner.
+                // SAFETY: trace holds live complete rows. address holds
+                // width + words/width weights for power-of-two width <= words,
+                // and ram_word maps only indices below words. live <= high*low,
+                // an even count, keeps every LT read in the table, including an
+                // odd prefix's zero partner. partials holds four fields per block.
                 unsafe {
                     self.kernels.val_native.launch(
                         stream,
@@ -314,6 +340,7 @@ impl ValWorker {
                         &mut partials,
                     )?;
                 }
+                let [data, spare] = table_fields(live);
                 let mut tables = Tables {
                     native: Some(native),
                     live,
@@ -322,8 +349,8 @@ impl ValWorker {
                     high,
                     low,
                     partials,
-                    data: Buffer::alloc(stream, 2 * live.div_ceil(2))?,
-                    spare: Buffer::alloc(stream, 2 * live.div_ceil(4))?,
+                    data: Buffer::alloc(stream, data)?,
+                    spare: Buffer::alloc(stream, spare)?,
                     out: Buffer::alloc(stream, FIRST_TERMS)?,
                 };
                 let values = tables.reduce(&self.kernels, stream, n, FIRST_TERMS)?;
@@ -331,7 +358,7 @@ impl ValWorker {
                 Ok(values)
             }
             ValRequest::Bind { r, rows } => {
-                let tables = self.tables.get_mut(&id).ok_or_else(invalid)?;
+                let tables = self.tables.get_mut(&id).ok_or_else(missing)?;
                 let result = tables.bind(&self.kernels, stream, trace, r, rows)?;
                 if rows <= GATHER_ROWS {
                     self.release(id);
@@ -352,8 +379,11 @@ impl Tables {
         r: Scalar,
         rows: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
-        if rows < 2 || self.rows != 2 * rows {
-            return Err(invalid());
+        if rows < 2 {
+            return Err(size_error(rows, 2));
+        }
+        if self.rows != 2 * rows {
+            return Err(size_error(2 * rows, self.rows));
         }
         let gather = if rows <= GATHER_ROWS { rows } else { 0 };
         let size = dimension(rows)?;
@@ -385,8 +415,9 @@ impl Tables {
         let live = dimension(self.live)?;
         // SAFETY: each bind writes ceil(live/2) rows in a separate buffer
         // and the rows shrink monotonically. The first pass validated every
-        // address. Gather writes three fields per row, including padding,
-        // in the reserved partials buffer.
+        // address, and val_first reads them through the same ram_word bound.
+        // Gather writes three fields per row, including padding, in the
+        // reserved partials buffer.
         unsafe {
             if let Some(native) = self.native.take() {
                 kernels.val_first.launch(

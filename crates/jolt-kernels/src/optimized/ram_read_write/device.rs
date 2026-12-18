@@ -15,16 +15,18 @@ pub enum RamAddressBind<F> {
     Address(F),
 }
 
-/// Cycle-first device implementation. The worker keeps the entire sparse
-/// matrix and the dense address tables through the last bind.
+/// Cycle-first device implementation. The scanner holds the sparse cycle
+/// matrix and then the dense address tables through the last bind; no table
+/// returns to this kernel.
 pub trait RamReadWriteScanner<F: JoltField>: Send + MaybeAllocative + 'static {
-    /// Returns q(0), the quadratic coefficient and q(1) for a singular hint.
+    /// Returns q(0) and the quadratic coefficient, and q(1) exactly when
+    /// `need_one` marks a singular hint.
     fn cycle(
         &self,
         bind: Option<F>,
         gruen: &GruenSplitEqPolynomial<F>,
         need_one: bool,
-    ) -> Result<[F; 3], SumcheckKernelError<F>>;
+    ) -> Result<([F; 2], Option<F>), SumcheckKernelError<F>>;
 
     /// Address polynomial at zero and two, before the bound cycle-eq scale.
     fn address(&self, bind: RamAddressBind<F>) -> Result<[F; 2], SumcheckKernelError<F>>;
@@ -125,10 +127,16 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> ProveRounds<F, SumcheckKernelError
                     .bind(r);
             }
             let eq = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
-            let [zero, leading, one] =
-                self.scanner
-                    .cycle(bind, &self.gruen, eq.linear_evals().1.is_zero())?;
-            let poly = eq.checked_cubic(zero, leading, previous_claim, round, || one)?;
+            let need_one = eq.linear_evals().1.is_zero();
+            let ([zero, leading], one) = self.scanner.cycle(bind, &self.gruen, need_one)?;
+            if one.is_some() != need_one {
+                return Err(SumcheckKernelError::InvariantViolation {
+                    reason: "RAM scanner must return q(1) exactly for a singular hint",
+                });
+            }
+            let poly = eq.checked_cubic(zero, leading, previous_claim, round, || {
+                one.unwrap_or_else(F::zero)
+            })?;
             self.next_round += 1;
             return Ok(poly);
         }

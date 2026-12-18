@@ -17,10 +17,8 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RegRwKernels;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{
-    download, download_at, round_error, Buffer, RoundPlan, RoundScratch, TERMS, THREADS,
-};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{download, download_at, Buffer, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RegRw;
