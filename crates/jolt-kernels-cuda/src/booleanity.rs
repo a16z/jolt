@@ -81,8 +81,12 @@ impl Histogram {
             return Err(Decline::UnsupportedShape("one-hot trace domain"));
         }
         let local = cycles / cx.workers;
+        if local < MIN_CYCLES {
+            return Err(Decline::BelowMinimumSize);
+        }
         let high = 1usize << split_eq_vars(log_t).0;
-        if local < MIN_CYCLES || high < cx.workers {
+        // Unreachable past MIN_CYCLES with at most 8 workers; guards masses' chunks_exact.
+        if high < cx.workers {
             return Err(Decline::BelowMinimumSize);
         }
         let physical = cx.rows.physical_cycles();
@@ -358,7 +362,7 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
             return Err(Decline::UnsupportedShape("booleanity cycle domain"));
         }
         let local = cycles / cx.workers;
-        if local < MIN_CYCLES || 1usize << split_eq_vars(dims.log_t).0 < cx.workers {
+        if local < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
         let fields = cycle_fields(Shape::from(dims), dims.log_t, cx.workers)?;
