@@ -44,7 +44,8 @@ impl Paired for CudaOuter {
         let blocks = local.div_ceil(THREADS as usize);
         let partials = INPUTS * (1 + blocks.max(outer));
         // Two [Az,Bz] buffers, the second at half size, plus either the
-        // linear forms or the largest reduction and split equality factors.
+        // linear forms with the round scratch, or the uni-skip and opening
+        // partials with their split equality factors.
         let rounds = RoundScratch::fields(log_t + 1, cx.workers);
         let fields = 6 * local + (coefficients + rounds).max(partials + 5 * inner + outer);
         cx.trace(fields * size_of::<<Scalar as AbiType>::Device>())

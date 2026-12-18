@@ -272,8 +272,10 @@ impl SpartanWorker {
             Scan::ProductUniskip { next, eq, weights } => {
                 let coefficients = upload(stream, weights.as_flattened())?;
                 let factors = upload(stream, &eq.values)?;
-                // SAFETY: the two weight rows are fixed size. The split
-                // factors cover all n cycles and each block writes two sums.
+                // SAFETY: live bounds every row read, including the
+                // successor. The two weight rows are fixed size.
+                // Factors::shards supplies width inner and n/width outer
+                // weights, and each block writes two sums.
                 unsafe {
                     self.product.product_uniskip.launch(
                         stream,
@@ -357,7 +359,10 @@ impl SpartanWorker {
                 let eq = scratch.next(terms, bind.is_some())?;
                 // SAFETY: the pair count check bounds the reads and each
                 // bind halves it, so spare fits 4*terms. The buffers are
-                // disjoint. Each block emits three partials.
+                // disjoint. RoundPlan stored this level's 2^log_width inner
+                // and terms >> log_width outer weights at eq.inner and
+                // eq.outer. Each block emits three partials, and partials
+                // was sized for the first and largest round.
                 unsafe {
                     self.outer.outer_round.launch(
                         stream,

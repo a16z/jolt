@@ -54,7 +54,8 @@ impl Paired for CudaProduct {
         let high = height / cx.workers;
         let partials = 3 * (1 + local.div_ceil(THREADS as usize));
         // Factor table and half-sized bind destination plus the largest
-        // concurrent scratch, including both batches' folded columns.
+        // concurrent scratch, including the ten-column stage 2 fold shared
+        // with instruction claim reduction.
         let rounds = RoundScratch::fields(log_t, cx.workers);
         let scratch = (width + high + partials + 10).max(rounds + width + 10 * high);
         cx.trace((3 * local + scratch) * size_of::<<Scalar as AbiType>::Device>())
