@@ -197,9 +197,8 @@ impl OuterScanner<Scalar> for CudaOuter {
         }
     }
 
-    fn openings(&self, cycle: &[Scalar]) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {
-        self.rows::<INPUTS>(cycle, &[Scalar::one(), Scalar::from_u128(1 << 64)])
-            .map(Vec::from)
+    fn openings(&self, cycle: &[Scalar]) -> Result<[Scalar; INPUTS], SumcheckKernelError<Scalar>> {
+        self.rows(cycle, &[Scalar::one(), Scalar::from_u128(1 << 64)])
             .map_err(round_error)
     }
 }
