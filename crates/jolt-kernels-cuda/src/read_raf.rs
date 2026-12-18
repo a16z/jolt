@@ -13,16 +13,16 @@ use jolt_poly::{GruenSplitEqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage5::InstructionReadRaf;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::{ReadRafKernels, READ_RAF_RUN};
+use crate::abi::{ReadRafKernels, READ_RAF_RUN, READ_RAF_SLOTS};
 use crate::hot::HotSource;
 use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    dense_rows, download, round_error, upload, BindPrefix, Buffer, RoundPlan, RoundScratch,
+    dense_rows, download, upload, BindPrefix, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS,
     HOST_PAIRS, THREADS,
 };
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Relation = InstructionReadRaf<Scalar>;
@@ -35,6 +35,7 @@ const RAF: usize = 6;
 const DIGITS: usize = 16;
 const CHUNK: usize = READ_RAF_CHUNK;
 const _: () = assert!(CHUNK == 256 && Table::COUNT <= 64 && THREADS == 128);
+const _: () = assert!(16 + 8 * READ_RAF_SLOTS <= 64);
 
 const WINDOW: usize = 1 << 24;
 const _: () = assert!(WINDOW <= 1 << 24);
@@ -88,10 +89,7 @@ impl DeviceKernel<Relation> for ReadRaf {
             || cycles != 1usize << log
             || dims.instruction_address_bits() != 128
             || !DIGITS.is_multiple_of(virtuals)
-            || Table::iter().any(|t| {
-                let ops = t.suffixes();
-                ops.len() > 5 || ops.iter().any(|op| *op as u8 >= 66)
-            })
+            || Table::iter().any(|t| t.suffixes().len() > READ_RAF_SLOTS)
         {
             return Err(Decline::UnsupportedShape("instruction read-RAF geometry"));
         }
@@ -353,7 +351,7 @@ impl Bins {
     fn new(stream: Stream<'_>, count: usize) -> Result<Self, CudaError> {
         Ok(Self {
             hist: DeviceBuffer::alloc(stream, KEYS)?,
-            sums: DeviceBuffer::alloc(stream, count * (FIELD / 4))?,
+            sums: DeviceBuffer::alloc(stream, count * BUCKET_SLOTS)?,
             out: Buffer::alloc(stream, count)?,
         })
     }

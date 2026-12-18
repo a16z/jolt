@@ -10,8 +10,8 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RamCell;
 use crate::output::Output;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, round_error, RoundPlan, RoundScratch, TERMS, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 mod worker;
@@ -216,38 +216,53 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
         bind: Option<Scalar>,
         gruen: &GruenSplitEqPolynomial<Scalar>,
         need_one: bool,
-    ) -> Result<[Scalar; 3], SumcheckKernelError<Scalar>> {
+    ) -> Result<([Scalar; 2], Option<Scalar>), SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let rounds = gruen.remaining_rounds();
         let shared = workers.ilog2() as usize;
-        if rounds > shared {
+        let terms = if rounds > shared {
             let scans = (0..workers).map(|_| RamRequest::Cycle { bind, need_one });
-            return combine(self.trace.ram(scans).map_err(round_error)?).map_err(round_error);
-        }
-        let bind = if rounds == shared {
-            let r = bind.ok_or(SumcheckKernelError::InvariantViolation {
-                reason: "missing RAM worker-boundary bind",
-            })?;
-            let rows = self.trace.gather_ram(r).map_err(round_error)?;
-            let plan = RoundPlan::through(gruen, 1, 1)
-                .map_err(round_error)?
-                .pop()
-                .ok_or_else(|| {
-                    round_error(CudaError::Contract {
-                        operation: "RAM worker-boundary equality",
-                        violation: Violation::MissingAllocation,
-                    })
-                })?;
-            let _ = self.first::<0>(RamRequest::Start {
-                params: self.params.clone(),
-                plan,
-                source: Source::Shards(rows),
-            })?;
-            None
+            let shards = self.trace.ram(scans).map_err(round_error)?;
+            if need_one {
+                Vec::from(combine::<3>(shards).map_err(round_error)?)
+            } else {
+                Vec::from(combine::<2>(shards).map_err(round_error)?)
+            }
         } else {
-            bind
+            let bind = if rounds == shared {
+                let r = bind.ok_or(SumcheckKernelError::InvariantViolation {
+                    reason: "missing RAM worker-boundary bind",
+                })?;
+                let rows = self.trace.gather_ram(r).map_err(round_error)?;
+                let plan = RoundPlan::through(gruen, 1, 1)
+                    .map_err(round_error)?
+                    .pop()
+                    .ok_or_else(|| {
+                        round_error(CudaError::Contract {
+                            operation: "RAM worker-boundary equality",
+                            violation: Violation::MissingAllocation,
+                        })
+                    })?;
+                let _ = self.first::<0>(RamRequest::Start {
+                    params: self.params.clone(),
+                    plan,
+                    source: Source::Shards(rows),
+                })?;
+                None
+            } else {
+                bind
+            };
+            self.trace
+                .ram_first(RamRequest::Cycle { bind, need_one })
+                .map_err(round_error)?
         };
-        self.first(RamRequest::Cycle { bind, need_one })
+        match (terms.as_slice(), need_one) {
+            (&[zero, leading], false) => Ok(([zero, leading], None)),
+            (&[zero, leading, one], true) => Ok(([zero, leading], Some(one))),
+            _ => Err(SumcheckKernelError::InvariantViolation {
+                reason: "wrong RAM round result length",
+            }),
+        }
     }
 
     fn address(

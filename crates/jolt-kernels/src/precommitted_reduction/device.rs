@@ -6,10 +6,7 @@ use jolt_verifier::stages::relations::{
 };
 use jolt_witness::JoltWitnessPlane;
 
-use super::{
-    is_active, AddressReductionKernel, CycleReductionKernel, PrecommittedReductionCarry,
-    PrecommittedTables,
-};
+use super::{is_active, CycleReductionKernel};
 use crate::optimized::precommitted_reduction::PrecommittedCycle;
 use crate::{KernelError, MaybeAllocative, ProofSession, SumcheckKernel, SumcheckKernelError};
 
@@ -49,67 +46,15 @@ pub trait PrecommittedScanner<F: JoltField>: MaybeAllocative + Send + Sized + 's
             relation.build(witness)?,
         )?))
     }
-
-    fn address<R>(
-        self,
-        session: &mut ProofSession,
-        relation: &R,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = R>>, KernelError<F>>
-    where
-        R: ConcreteSumcheck<F> + 'static,
-        AddressReductionKernel<F, R>: SumcheckKernel<F, Relation = R>,
-    {
-        let carry = session.take::<PrecommittedReductionCarry<F, R>>().ok_or(
-            KernelError::InvariantViolation {
-                reason: "missing precommitted cycle-phase carry",
-            },
-        )?;
-        let schedule = &carry.reduction;
-        if carry.tables.value.num_vars() != schedule.num_address_phase_rounds()
-            || relation.rounds() != schedule.address_phase_total_rounds()
-            || !relation
-                .round_degrees()
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, d)| (d != 0).then_some(i))
-                .eq(schedule.address_phase_rounds().iter().copied())
-        {
-            return Err(KernelError::InvariantViolation {
-                reason: "precommitted address schedule disagrees with cycle carry",
-            });
-        }
-        Ok(Box::new(DeviceReduction::new(
-            self,
-            AddressReductionKernel::new(carry),
-        )?))
-    }
 }
 
-trait Phase<F: JoltField>: SumcheckKernel<F> {
-    fn parts(&mut self) -> (&[usize], &mut PrecommittedTables<F>);
-}
-
-impl<F: JoltField, R> Phase<F> for CycleReductionKernel<F, R>
-where
-    Self: SumcheckKernel<F>,
-{
-    fn parts(&mut self) -> (&[usize], &mut PrecommittedTables<F>) {
-        (self.reduction.cycle_phase_rounds(), &mut self.tables)
-    }
-}
-
-impl<F: JoltField, R> Phase<F> for AddressReductionKernel<F, R>
-where
-    Self: SumcheckKernel<F>,
-{
-    fn parts(&mut self) -> (&[usize], &mut PrecommittedTables<F>) {
-        (self.reduction.address_phase_rounds(), &mut self.tables)
-    }
-}
-
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct DeviceReduction<F: JoltField, K, S> {
-    phase: K,
+#[cfg_attr(
+    feature = "allocative",
+    derive(allocative::Allocative),
+    allocative(bound = "F: JoltField, R, S: allocative::Allocative")
+)]
+struct DeviceReduction<F: JoltField, R, S> {
+    phase: CycleReductionKernel<F, R>,
     scanner: S,
     next: usize,
     pairs: usize,
@@ -117,9 +62,10 @@ struct DeviceReduction<F: JoltField, K, S> {
     last: usize,
 }
 
-impl<F: JoltField, K: Phase<F>, S: PrecommittedScanner<F>> DeviceReduction<F, K, S> {
-    fn new(scanner: S, mut phase: K) -> Result<Self, KernelError<F>> {
-        let (active, tables) = phase.parts();
+impl<F: JoltField, R, S: PrecommittedScanner<F>> DeviceReduction<F, R, S> {
+    fn new(scanner: S, mut phase: CycleReductionKernel<F, R>) -> Result<Self, KernelError<F>> {
+        let active = phase.reduction.cycle_phase_rounds();
+        let tables = &mut phase.tables;
         let pairs = tables.value.len() / 2;
         if active.is_empty() || active.len() > tables.value.num_vars() {
             return Err(KernelError::InvariantViolation {
@@ -150,7 +96,8 @@ impl<F: JoltField, K: Phase<F>, S: PrecommittedScanner<F>> DeviceReduction<F, K,
     }
 
     fn bind(&mut self, challenge: F, round: usize) -> Result<(), SumcheckKernelError<F>> {
-        let (active, tables) = self.phase.parts();
+        let active = self.phase.reduction.cycle_phase_rounds();
+        let tables = &mut self.phase.tables;
         let Ok(index) = active.binary_search(&round) else {
             tables.bind_round(false, challenge);
             return Ok(());
@@ -176,8 +123,8 @@ impl<F: JoltField, K: Phase<F>, S: PrecommittedScanner<F>> DeviceReduction<F, K,
     }
 }
 
-impl<F: JoltField, K: Phase<F>, S: PrecommittedScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
-    for DeviceReduction<F, K, S>
+impl<F: JoltField, R, S: PrecommittedScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for DeviceReduction<F, R, S>
 {
     fn num_rounds(&self) -> usize {
         self.phase.num_rounds()
@@ -200,8 +147,8 @@ impl<F: JoltField, K: Phase<F>, S: PrecommittedScanner<F>> ProveRounds<F, Sumche
             if let Some(challenge) = bind {
                 self.bind(challenge, round - 1)?;
             }
-            let (active, tables) = self.phase.parts();
-            if is_active(active, round) {
+            let tables = &self.phase.tables;
+            if is_active(self.phase.reduction.cycle_phase_rounds(), round) {
                 tables.interpolate(self.samples, previous_claim)
             } else {
                 tables.round_message(false, previous_claim)
@@ -223,10 +170,14 @@ impl<F: JoltField, K: Phase<F>, S: PrecommittedScanner<F>> ProveRounds<F, Sumche
     }
 }
 
-impl<F: JoltField, K: Phase<F> + 'static, S: PrecommittedScanner<F>> SumcheckKernel<F>
-    for DeviceReduction<F, K, S>
+impl<F, R, S> SumcheckKernel<F> for DeviceReduction<F, R, S>
+where
+    F: JoltField,
+    R: ConcreteSumcheck<F> + 'static,
+    S: PrecommittedScanner<F>,
+    CycleReductionKernel<F, R>: SumcheckKernel<F, Relation = R>,
 {
-    type Relation = K::Relation;
+    type Relation = R;
     fn output_claims(
         &mut self,
         inputs: &SumcheckInputClaims<F, Self::Relation>,

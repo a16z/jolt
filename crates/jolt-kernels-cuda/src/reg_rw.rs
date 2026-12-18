@@ -17,10 +17,8 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RegRwKernels;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{
-    download, download_at, round_error, Buffer, RoundPlan, RoundScratch, TERMS, THREADS,
-};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{download, download_at, Buffer, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RegRw;
@@ -171,7 +169,7 @@ pub(crate) struct RegRound {
     pairs: usize,
     bind: Option<Scalar>,
     need_one: bool,
-    low: Arc<[Scalar]>,
+    low: Option<Arc<[Scalar]>>,
 }
 
 pub(crate) enum RegReply {
@@ -190,7 +188,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
     ) -> Result<RegisterScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.0.workers();
         let pairs = pairs / workers;
-        let low: Arc<[Scalar]> =
+        let low: Option<Arc<[Scalar]>> =
             if challenges.len() <= window(self.0.cycles / workers).ilog2() as usize {
                 let point: Vec<_> = challenges.iter().rev().copied().collect();
                 let mut values = EqPolynomial::<Scalar>::evals(&point, None);
@@ -202,9 +200,9 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
                     *y = sum;
                     sum += x;
                 }
-                values.into()
+                Some(values.into())
             } else {
-                Arc::from([])
+                None
             };
         let round = RegRound {
             pairs,
@@ -484,16 +482,18 @@ impl State {
         let n = dimension(live)?;
         let width = self.width;
         self.width *= 2;
-        if width <= self.window {
-            if low.len() != 2 * width {
-                return Err(CudaError::Contract {
-                    operation: "register window weights",
-                    violation: Violation::LengthMismatch {
-                        from: low.len(),
-                        to: 2 * width,
-                    },
-                });
-            }
+        let low = low.as_deref();
+        let expected = (width <= self.window).then_some(2 * width);
+        if low.map(<[Scalar]>::len) != expected {
+            return Err(CudaError::Contract {
+                operation: "register window weights",
+                violation: Violation::LengthMismatch {
+                    from: low.map_or(0, <[Scalar]>::len),
+                    to: expected.unwrap_or(0),
+                },
+            });
+        }
+        if let Some(low) = low {
             let mut bits = Vec::with_capacity(2 * low.len());
             bits.extend(low.iter().copied().map(AbiType::to_device));
             // Before materialization 4*width fits the same buffer as the

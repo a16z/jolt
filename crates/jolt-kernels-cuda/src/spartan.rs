@@ -5,21 +5,23 @@ use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, S
 use jolt_field::Ring;
 use jolt_kernels::__device::SpartanRound;
 use jolt_kernels::SumcheckKernelError;
+use jolt_riscv::trace_row::layout::NOOP_PC;
 use jolt_riscv::JoltTraceRow;
 
 use crate::abi::{OuterKernels, ProductKernels};
-use crate::outer::{INPUTS, NODES};
+use crate::outer::RowKernel;
 use crate::resident::ResidentTrace;
 use crate::rounds::{
-    combine, dense_rows, download, round_error, upload, BindPrefix, Buffer, Factors, RoundPlan,
-    RoundScratch, HOST_PAIRS, THREADS,
+    combine, dense_rows, download, upload, BindPrefix, Buffer, Factors, RoundPlan, RoundScratch,
+    HOST_PAIRS, THREADS,
 };
+use crate::slot::round_error;
 use crate::uniskip::Next;
 use crate::Scalar;
 
 impl Next {
     fn noop(self) -> u32 {
-        u32::from(self.bits as u32 == 0)
+        u32::from(self.bits as u32 == NOOP_PC)
     }
 }
 
@@ -93,7 +95,7 @@ pub(crate) enum Scan {
     OuterRows {
         next: Next,
         eq: Factors,
-        uniskip: bool,
+        kernel: RowKernel,
     },
     Prepare {
         next: Next,
@@ -201,8 +203,9 @@ impl SpartanWorker {
         let stream = context.stream(Lane::Compute);
         let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
         let (terms, columns) = match &scan {
-            Scan::OuterRows { eq, uniskip, .. } => {
-                (eq.terms, if *uniskip { NODES } else { INPUTS })
+            Scan::OuterRows { eq, kernel, .. } => {
+                kernel.check(eq)?;
+                (eq.terms, kernel.columns())
             }
             Scan::Round { pairs, .. } => (*pairs, 0),
             Scan::Prepare { local, .. } => (*local, 0),
@@ -216,7 +219,9 @@ impl SpartanWorker {
         const GROUPS: u32 = OuterKernels::<Scalar>::OPENING_GROUPS;
         let (blocks, groups) = match &scan {
             Scan::OuterRows {
-                eq, uniskip: false, ..
+                eq,
+                kernel: RowKernel::Openings(_),
+                ..
             } if GROUPS > 1 => (n / eq.width as u32, GROUPS),
             _ => (n.div_ceil(THREADS), 1),
         };
@@ -235,21 +240,26 @@ impl SpartanWorker {
         };
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
         let reserve = match &scan {
-            Scan::OuterRows { uniskip: true, .. } => Some(dense_cycles(terms)),
+            Scan::OuterRows {
+                kernel: RowKernel::Uniskip(_),
+                ..
+            } => Some(dense_cycles(terms)),
             Scan::ProductUniskip { .. } => Some(dense_cycles(terms) / 2),
             _ => None,
         };
         match scan {
-            Scan::OuterRows { next, eq, uniskip } => {
+            Scan::OuterRows { next, eq, kernel } => {
                 let weights = upload(stream, &eq.values)?;
                 let width = eq.width as u32;
-                // SAFETY: live bounds all row reads. Factors::shards supplies
-                // one width per scale and terms/width high weights. Each
-                // block emits one partial per column in its group. Grouped
-                // openings have one block per outer weight in each group.
+                // SAFETY: live bounds all row reads. RowKernel::check gave eq
+                // the five (uni-skip) or two (openings) width-sized factors
+                // the launched kernel reads, then terms/width high weights.
+                // Each block emits one partial per column in its group.
+                // Grouped openings have one block per outer weight in each
+                // group.
                 unsafe {
-                    if uniskip {
-                        self.outer.outer_uniskip.launch(
+                    match kernel {
+                        RowKernel::Uniskip(_) => self.outer.outer_uniskip.launch(
                             stream,
                             grid,
                             rows,
@@ -260,9 +270,8 @@ impl SpartanWorker {
                             &weights,
                             width,
                             &mut partials,
-                        )?;
-                    } else {
-                        self.outer.outer_openings.launch(
+                        )?,
+                        RowKernel::Openings(_) => self.outer.outer_openings.launch(
                             stream,
                             grid,
                             rows,
@@ -273,7 +282,7 @@ impl SpartanWorker {
                             &weights,
                             width,
                             &mut partials,
-                        )?;
+                        )?,
                     }
                 }
             }
@@ -318,8 +327,10 @@ impl SpartanWorker {
             Scan::ProductUniskip { next, eq, weights } => {
                 let coefficients = upload(stream, weights.as_flattened())?;
                 let factors = upload(stream, &eq.values)?;
-                // SAFETY: the two weight rows are fixed size. The split
-                // factors cover all n cycles and each block writes two sums.
+                // SAFETY: live bounds every row read, including the
+                // successor. The two weight rows are fixed size.
+                // Factors::shards supplies width inner and n/width outer
+                // weights, and each block writes two sums.
                 unsafe {
                     self.product.product_uniskip.launch(
                         stream,
@@ -426,6 +437,10 @@ impl SpartanWorker {
                     })?;
                     // SAFETY: each bind halves the previous pair count.
                     // The prefix initialized data and spare fits 4*terms.
+                    // RoundPlan stored this level's 2^log_width inner and
+                    // terms >> log_width outer weights at eq.inner and
+                    // eq.outer. Each block emits three partials, and partials
+                    // was sized for the first and largest round.
                     unsafe {
                         self.outer.outer_round.launch(
                             stream,

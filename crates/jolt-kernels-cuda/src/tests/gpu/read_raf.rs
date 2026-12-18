@@ -38,30 +38,30 @@ fn check_read_raf(log_t: usize, cases: &[(usize, usize)]) {
     .unwrap();
     let slot = backend.slot(ReadRaf, Box::new(ReferenceBackend));
     for &(columns, live) in cases {
-        let rows = [
-            Kind::ADD,
-            Kind::SUB,
-            Kind::AND,
-            Kind::XOR,
-            Kind::SLTU,
-            Kind::VirtualXORROTW7,
-            Kind::VirtualXORROT63,
-            Kind::VirtualROTRIW,
-            Kind::VirtualPext,
-            Kind::VirtualSRAI,
-            Kind::VirtualSRLIW,
-            Kind::NoOp,
-        ]
-        .into_iter()
-        .cycle()
-        .take(live)
-        .enumerate()
-        .map(|(i, kind)| {
-            let right = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            // Virtual shifts and rotations take a thermometer mask.
-            instruction_row(kind, right, -1i128 << 4)
-        })
-        .collect();
+        let rows = Kind::ALL
+            .iter()
+            .cycle()
+            .take(live)
+            .enumerate()
+            .map(|(i, &kind)| {
+                let right = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                // The shift and rotation tables decompose only on thermometer masks, and the
+                // W shifts only on word-sized ones.
+                let mask = u64::MAX << (i % 64);
+                let word = u64::from(u32::MAX << (i % 32));
+                let (right, imm) = match kind {
+                    Kind::VirtualSRA | Kind::VirtualSRL => (mask, 0),
+                    Kind::VirtualSRAW | Kind::VirtualSRLW => (word, 0),
+                    Kind::VirtualSRAI
+                    | Kind::VirtualSRLI
+                    | Kind::VirtualROTRI
+                    | Kind::VirtualROTRIW => (right, i128::from(mask)),
+                    Kind::VirtualSRAIW | Kind::VirtualSRLIW => (right, i128::from(word)),
+                    _ => (right, (i % 64) as i128 - 32),
+                };
+                instruction_row(kind, right, imm)
+            })
+            .collect();
         let witness = trace_backend(log_t, rows, Default::default());
         let tau: Vec<_> = (0..log_t)
             .rev()

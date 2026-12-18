@@ -33,10 +33,8 @@ struct RamTrace {
         const auto &raw = reinterpret_cast<const jolt::TraceRow *>(rows)[i];
         const auto access = jolt::ram_word(raw, lowest, words);
         invalid |= access.invalid;
-        if (access.mapped) {
-            const unsigned width = 1u << log_width;
-            row.ra = address[access.word & (width-1)] * address[width + (access.word >> log_width)];
-        }
+        if (access.mapped)
+            row.ra = jolt::RoundEq<F>{address, address + (1u << log_width), log_width}(access.word);
         // RamInc is defined on stores even when their address is unmapped.
         if (raw.store()) row.inc = increment<F>(raw.ram_read_value(), raw.ram_write_value());
         return row;
@@ -80,7 +78,7 @@ struct Dense {
 // p * LT or p + (1 - p) * LT for the suffix already evaluated.
 template<class F>
 __device__ void init_lt(const F *point, unsigned log_t, unsigned first,
-                        unsigned high, unsigned log_low, F gamma, F *table) {
+                        unsigned high, unsigned log_low, F lt_offset, F *table) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned top = log_t - log_low;
     if (i < high) {
@@ -91,7 +89,7 @@ __device__ void init_lt(const F *point, unsigned log_t, unsigned first,
             lt = one ? p*lt : (lt+p)-p*lt;
             eq = one ? eq*p : eq-eq*p;
         }
-        table[i] = gamma + lt;
+        table[i] = lt_offset + lt;
         table[high+i] = eq;
     }
     if (i < (1u << log_low)) {
@@ -199,8 +197,8 @@ __device__ void bind(Source src, Lt<F> lt, F r, unsigned gather, F *dst, F *out,
 #define VALUE(F, suffix)                                                                      \
 extern "C" __global__ void val_lt__##suffix(                                                  \
     const F *weights, unsigned offset, unsigned log_t, unsigned first,                        \
-    unsigned high, unsigned log_low, F gamma, F *table) {                                     \
-    val::init_lt(weights+offset, log_t, first, high, log_low, gamma, table);                  \
+    unsigned high, unsigned log_low, F lt_offset, F *table) {                                 \
+    val::init_lt(weights+offset, log_t, first, high, log_low, lt_offset, table);              \
 }                                                                                             \
 extern "C" __global__ void val_lt_bind__##suffix(                                             \
     F *table, unsigned high, unsigned low, unsigned terms, unsigned log_low,                  \
@@ -209,34 +207,40 @@ extern "C" __global__ void val_lt_bind__##suffix(                               
 }                                                                                             \
 extern "C" __global__ void val_native__##suffix(                                              \
     const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
-    const F *address, unsigned width, const F *lt, unsigned high, unsigned low, F *out) {     \
-    val::native<F>(val::RamTrace<F>{rows, live, lowest, words, address, width},               \
-                   {lt, high, low, 1}, out);                                                  \
+    const F *address, unsigned log_width, const F *lt, unsigned high,                         \
+    unsigned log_low, F *out) {                                                               \
+    val::native<F>(val::RamTrace<F>{rows, live, lowest, words, address, log_width},           \
+                   {lt, high, log_low, 1}, out);                                              \
 }                                                                                             \
 extern "C" __global__ void val_first__##suffix(                                               \
     const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
-    const F *address, unsigned width, const F *lt, unsigned high, unsigned low,               \
-    unsigned stride, F r, const F *weights, unsigned window, unsigned store, unsigned gather, F *dst, F *out) {                                  \
-    val::bind(val::RamTrace<F>{rows, live, lowest, words, address, width},                    \
-              val::Lt<F>{lt, high, low, stride}, r, gather, store ? dst : nullptr, out, weights, window);                        \
+    const F *address, unsigned log_width, const F *lt, unsigned high,                         \
+    unsigned log_low, unsigned stride, F r, const F *weights, unsigned width,                 \
+    unsigned store, unsigned gather, F *dst, F *out) {                                        \
+    val::bind(val::RamTrace<F>{rows, live, lowest, words, address, log_width},                \
+              val::Lt<F>{lt, high, log_low, stride}, r, gather, store ? dst : nullptr,        \
+              out, weights, width);                                                           \
 }                                                                                             \
 extern "C" __global__ void val_reg_native__##suffix(                                          \
     const uint8_t *rows, unsigned live, const uint8_t *rd, unsigned words,                    \
-    const F *address, const F *lt, unsigned high, unsigned low, F *out) {                     \
+    const F *address, const F *lt, unsigned high, unsigned log_low, F *out) {                 \
     val::native<F>(val::RegisterTrace<F>{rows, live, rd, words, address},                     \
-                   {lt, high, low, 1}, out);                                                  \
+                   {lt, high, log_low, 1}, out);                                              \
 }                                                                                             \
 extern "C" __global__ void val_reg_first__##suffix(                                           \
     const uint8_t *rows, unsigned live, const uint8_t *rd, unsigned words,                    \
-    const F *address, const F *lt, unsigned high, unsigned low, unsigned stride,              \
-    F r, const F *weights, unsigned window, unsigned store, unsigned gather, F *dst, F *out) {                                                   \
+    const F *address, const F *lt, unsigned high, unsigned log_low, unsigned stride,          \
+    F r, const F *weights, unsigned width, unsigned store, unsigned gather, F *dst,           \
+    F *out) {                                                                                 \
     val::bind(val::RegisterTrace<F>{rows, live, rd, words, address},                          \
-              val::Lt<F>{lt, high, low, stride}, r, gather, store ? dst : nullptr, out, weights, window);                        \
+              val::Lt<F>{lt, high, log_low, stride}, r, gather, store ? dst : nullptr,        \
+              out, weights, width);                                                           \
 }                                                                                             \
 extern "C" __global__ void val_bind__##suffix(                                                \
-    const F *src, unsigned live, const F *lt, unsigned high, unsigned low,                    \
+    const F *src, unsigned live, const F *lt, unsigned high, unsigned log_low,                \
     unsigned stride, F r, unsigned gather, F *dst, F *out) {                                  \
-    val::bind(val::Dense<F>{src, live}, val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);\
+    val::bind(val::Dense<F>{src, live}, val::Lt<F>{lt, high, log_low, stride},                \
+              r, gather, dst, out);                                                           \
 }                                                                                             \
 extern "C" __global__ void val_reduce__##suffix(                                              \
     const F *partials, unsigned blocks, F *out) {                                             \

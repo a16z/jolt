@@ -68,6 +68,8 @@ __device__ void offsets(unsigned *hist, unsigned *jobs) {
     if (threadIdx.x==1023) jobs[KEYS]=base>>32;
 }
 
+// Every sum takes at most one contribution per row, and ReadRaf::plan
+// declines traces above 2^30 cycles, inside bucket_add's 2^32 capacity.
 template<class F>
 __device__ void scatter(F v, unsigned i, uint64_t *sums) {
     jolt::bucket_add(sums + i*(2*F::LIMBS), v);
@@ -90,9 +92,10 @@ __device__ void finish(const uint64_t *sums,unsigned n,F *out) {
 enum class Slot { One, Left, Right, Evaluate };
 
 __device__ Slot slot(unsigned op, bool identity) {
-    if (op==0) return Slot::One;
-    if (identity && op==8) return Slot::Left; // LowerWord
-    if (identity ? op==7 : op==5) return Slot::Right; // UpperWord or RightOperand
+    const Suffix suffix = Suffix(op);
+    if (suffix==Suffix::One) return Slot::One;
+    if (identity && suffix==Suffix::LowerWord) return Slot::Left;
+    if (identity ? suffix==Suffix::UpperWord : suffix==Suffix::RightOperand) return Slot::Right;
     return Slot::Evaluate;
 }
 
@@ -126,14 +129,14 @@ __device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned can
     const unsigned start=hist[k]+RUN*(job-jobs[k]);
     const unsigned end=min(start+RUN,k+1<KEYS?hist[k+1]:n);
     if (threadIdx.x/32*32+start>=end) return;
-    Slot kinds[5];
+    Slot kinds[SLOTS];
     bool decode=!identity;
 #pragma unroll
-    for (unsigned s=0;s<5;++s) {
+    for (unsigned s=0;s<SLOTS;++s) {
         kinds[s]=slot(uint8_t(spec>>(16+8*s)),identity);
         if (s<slots && kinds[s]==Slot::Evaluate) decode=true;
     }
-    jolt::SmallScalarAccumulator<F> left{},right{},suffix[5]{};
+    jolt::SmallScalarAccumulator<F> left{},right{},suffix[SLOTS]{};
     F mass{},upper{};
     const u128 mask=sfx_mask(shift);
     const auto *indices=reinterpret_cast<const ulonglong2 *>(bits);
@@ -155,7 +158,7 @@ __device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned can
             right.add_product(w,uint64_t(y.bits));
         }
 #pragma unroll
-        for (unsigned s=0;s<5;++s) if (s<slots && kinds[s]==Slot::Evaluate) {
+        for (unsigned s=0;s<SLOTS;++s) if (s<slots && kinds[s]==Slot::Evaluate) {
             unsigned op=uint8_t(spec>>(16+8*s));
             suffix[s].add_product(w,sfx_eval(op,b,x,y));
         }
@@ -173,7 +176,7 @@ __device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned can
         emit(r,512+digit,sums);
     }
 #pragma unroll
-    for (unsigned s=0;s<5;++s) if (s<slots) {
+    for (unsigned s=0;s<SLOTS;++s) if (s<slots) {
         F v=kinds[s]==Slot::One ? mass : kinds[s]==Slot::Left ? l :
             kinds[s]==Slot::Right ? r : suffix[s].reduce();
         emit(v,(base+s)*256+digit,sums);

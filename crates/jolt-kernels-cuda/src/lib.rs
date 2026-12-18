@@ -61,7 +61,7 @@ use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
 use booleanity::{BooleanityAddress, BooleanityCycle, CudaHamming};
-use bytecode::Bytecode;
+use bytecode::BytecodeAddress;
 use bytecode_cycle::BytecodeCycle;
 use claim_reduction::IMAGE;
 use inc::Inc;
@@ -70,7 +70,7 @@ use instruction::Instruction;
 #[cfg(not(feature = "field-inline"))]
 use outer::CudaOuter;
 use output::Output;
-use precommitted::{PrecommittedAddressSlot, PrecommittedCycleSlot};
+use precommitted::PrecommittedCycleSlot;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
 use ra::{CudaInstructionRa, CudaRamRaVirtualization};
@@ -166,7 +166,8 @@ impl CudaBackend {
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
         backend.bytecode_read_raf_cycle = self.slot(BytecodeCycle, backend.bytecode_read_raf_cycle);
-        backend.bytecode_read_raf_address = self.slot(Bytecode, backend.bytecode_read_raf_address);
+        backend.bytecode_read_raf_address =
+            self.slot(BytecodeAddress, backend.bytecode_read_raf_address);
         backend.trusted_advice_cycle =
             self.slot(PrecommittedCycleSlot, backend.trusted_advice_cycle);
         backend.untrusted_advice_cycle =
@@ -175,16 +176,6 @@ impl CudaBackend {
             self.slot(PrecommittedCycleSlot, backend.bytecode_reduction_cycle);
         backend.program_image_reduction_cycle =
             self.slot(PrecommittedCycleSlot, backend.program_image_reduction_cycle);
-        backend.trusted_advice_address =
-            self.slot(PrecommittedAddressSlot, backend.trusted_advice_address);
-        backend.untrusted_advice_address =
-            self.slot(PrecommittedAddressSlot, backend.untrusted_advice_address);
-        backend.bytecode_reduction_address =
-            self.slot(PrecommittedAddressSlot, backend.bytecode_reduction_address);
-        backend.program_image_reduction_address = self.slot(
-            PrecommittedAddressSlot,
-            backend.program_image_reduction_address,
-        );
         backend.inc_claim_reduction = self.slot(Inc, backend.inc_claim_reduction);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.hamming_weight_claim_reduction =

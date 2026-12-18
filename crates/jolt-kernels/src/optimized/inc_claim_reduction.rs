@@ -469,6 +469,7 @@ mod tests {
     };
     use crate::optimized::heap_peak::peak_above_start;
     use crate::optimized::parity::{probe_input_claim, run_lockstep, synthetic_point};
+    use crate::optimized::testing::assert_parity;
     use crate::ReferenceBackend;
 
     /// The relation over a `2^log_t`-cycle domain, with its inputs.
@@ -563,6 +564,76 @@ mod tests {
                 assert_matches_reference(backend);
             });
         }
+    }
+
+    /// Projects the dense increment columns. Only the CUDA scanner serves
+    /// these rounds in production.
+    #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+    struct DenseIncScanner([Vec<Fr>; 2]);
+
+    impl CycleScanner<Fr, 4, 2> for DenseIncScanner {
+        fn build_q(
+            &self,
+            eq_hi: &[Vec<Fr>; 4],
+            width: usize,
+        ) -> Result<[Vec<Fr>; 4], KernelError<Fr>> {
+            Ok(core::array::from_fn(|term| {
+                let column = &self.0[term / 2];
+                (0..width)
+                    .map(|low| {
+                        eq_hi[term]
+                            .iter()
+                            .enumerate()
+                            .map(|(high, &weight)| weight * column[high * width + low])
+                            .sum::<Fr>()
+                    })
+                    .collect()
+            }))
+        }
+
+        fn fold(
+            self,
+            eq_prefix: &[Fr],
+            _height: usize,
+        ) -> Result<[Vec<Fr>; 2], SumcheckKernelError<Fr>> {
+            Ok(self.0.map(|column| {
+                column
+                    .chunks(eq_prefix.len())
+                    .map(|cycles| {
+                        cycles
+                            .iter()
+                            .zip(eq_prefix)
+                            .map(|(&value, &weight)| value * weight)
+                            .sum::<Fr>()
+                    })
+                    .collect()
+            }))
+        }
+    }
+
+    /// The shared two-column cycle rounds prove the reference kernel's
+    /// rounds and openings, and pin all four bound equality factors.
+    #[test]
+    fn shared_cycle_rounds_match_reference() {
+        const LOG_T: usize = 11;
+        with_trace_backend(LOG_T, 8, rows(1500), |backend, _| {
+            let case = Case::new(LOG_T);
+            let witness: &dyn JoltWitnessPlane<Fr> = backend;
+            let dense = |id: JoltOpeningId| witness.oracle_table(id.polynomial_id()).unwrap();
+            let scanner = DenseIncScanner([dense(ram_inc_reduced()), dense(rd_inc_reduced())]);
+            let mut reference =
+                <ReferenceBackend as PrepareKernel<Fr, IncClaimReduction<Fr>>>::prepare(
+                    &ReferenceBackend,
+                    &mut ProofSession::default(),
+                    backend,
+                    case.inputs(),
+                )
+                .unwrap();
+            let claim = probe_input_claim(reference.as_mut());
+            let shared =
+                OptimizedIncClaimReduction::with_scanner(backend, case.inputs(), scanner).unwrap();
+            assert_parity(reference, shared, claim, &case.inputs(), 41);
+        });
     }
 
     /// The first bind holds its two `T/2`-entry tables and no vector of a

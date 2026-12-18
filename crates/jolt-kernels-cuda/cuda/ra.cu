@@ -65,6 +65,7 @@ __device__ void ram(const jolt::Selectors<F> &s, jolt::RoundEq<F> eq, F *out) {
     const unsigned n = s.chunks.ram;
     if (n == 4) return quartics(s, 1, eq, out);
     const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
+    // MAX_RAM_FACTORS in ra.rs bounds n, so q holds all n + 1 partials.
     F q[9]{};
     if (pair < s.len / 2) {
         const F weight = eq(pair);

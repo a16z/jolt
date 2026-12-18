@@ -7,20 +7,48 @@ use jolt_kernels::__device::{OptimizedProductRemainder, OptimizedProductUniskip}
 use jolt_kernels::reference::spartan_product::ReferenceProductRemainder;
 use jolt_kernels::uniskip::{ProductUniskipUpstream, UniskipKernel};
 use jolt_kernels::{PrepareKernel, ProofSession, ProverInputs, ReferenceBackend};
+use jolt_program::preprocess::BytecodePreprocessing;
+use jolt_riscv::JoltInstructionKind as Kind;
 use jolt_verifier::stages::stage2::product_remainder::{
     product_remainder_input_values_from_uniskip_output, ProductRemainder,
 };
 use jolt_verifier::stages::stage2::product_uniskip::ProductUniskipInputClaims;
+use jolt_witness::TraceBackend;
 
-use super::{cap_dense_rows, check_instruction, check_rounds, fixture};
+use super::{
+    cap_dense_rows, check_instruction, check_rounds, fixture, instruction_row, trace_backend,
+};
 use crate::product::CudaProduct;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
 #[test]
 fn product_uniskip_rounds_and_openings_match_reference() {
+    let log_t = 11;
+    // Branches, negative right inputs and ShiftData carries above bit 63.
+    let all_tags = Kind::ALL
+        .iter()
+        .flat_map(|&kind| {
+            [
+                instruction_row(kind, u64::MAX, 16),
+                instruction_row(kind, 1, -8),
+            ]
+        })
+        .cycle()
+        .take(1733)
+        .collect();
     check_product(
-        11,
-        &[(1024, true, false), (1733, false, true), (1733, true, true)],
+        log_t,
+        [
+            (fixture(log_t, 1024), true, false, 0),
+            (fixture(log_t, 1733), false, true, 167),
+            (fixture(log_t, 1733), true, true, 167),
+            (
+                trace_backend(log_t, all_tags, BytecodePreprocessing::default()),
+                true,
+                false,
+                167,
+            ),
+        ],
     );
 }
 
@@ -28,10 +56,10 @@ fn product_uniskip_rounds_and_openings_match_reference() {
 fn product_tables_deferred_to_width_64_match_reference() {
     // 512-cycle tables write at prefix width 64 for 2^15 cycles per worker.
     cap_dense_rows(512);
-    check_product(16, &[((1 << 15) + 12_345, true, true)]);
+    check_product(16, [(fixture(16, (1 << 15) + 12_345), true, true, 167)]);
 }
 
-fn check_product(log_t: usize, cases: &[(usize, bool, bool)]) {
+fn check_product<const N: usize>(log_t: usize, cases: [(TraceBackend, bool, bool, u64); N]) {
     let mut backend = CudaBackend::new(CudaConfig {
         devices: vec![0, 0],
         policy: Policy::Fallback,
@@ -43,21 +71,23 @@ fn check_product(log_t: usize, cases: &[(usize, bool, bool)]) {
         ProductRemainder<Scalar>,
         ProductUniskipUpstream<Scalar>,
     > = &ReferenceBackend;
-    let tau: Vec<_> = (0..log_t)
+    let mut tau: Vec<_> = (0..log_t)
         .map(|i| Scalar::from_u64(13 * i as u64 + 37))
         .collect();
     let high = Scalar::from_u64(71);
     let r = Scalar::from_u64(89);
-    let relation =
-        ProductRemainder::new(SpartanProductDimensions::new(log_t), r, high, tau.clone());
-    for &(physical, product_gpu, instruction_gpu) in cases {
+    for (witness, product_gpu, instruction_gpu, low) in cases {
+        // A zero in the first bound coordinate makes round 0 read the
+        // device's endpoint at one.
+        *tau.get_mut(log_t - 1).unwrap() = Scalar::from_u64(low);
+        let relation =
+            ProductRemainder::new(SpartanProductDimensions::new(log_t), r, high, tau.clone());
         backend.config.reserve_bytes = if product_gpu { 0 } else { u64::MAX };
         let (front, remainder) = backend.paired::<CudaProduct>(
             Box::new(OptimizedProductUniskip),
             Box::new(OptimizedProductRemainder),
         );
         backend.config.reserve_bytes = if instruction_gpu { 0 } else { u64::MAX };
-        let witness = fixture(log_t, physical);
         let mut cpu = ProofSession::default();
         let mut gpu = ProofSession::default();
         reference.prepare(&mut cpu, log_t, &tau, &witness).unwrap();
