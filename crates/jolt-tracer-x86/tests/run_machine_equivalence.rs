@@ -95,6 +95,10 @@ fn assert_record_matches(package: &str, func: &str, input: Vec<u8>, panics: bool
     let actual_output = backend
         .trace(&program, inputs)
         .expect("x86 record trace failed");
+    assert_eq!(
+        actual_output.advice_tape, reference.advice_tape,
+        "{package}: advice tape"
+    );
     let actual = actual_output.trace.rows();
     let bytecode = BytecodePreprocessing::preprocess(
         program.expanded_bytecode.clone(),
@@ -169,6 +173,32 @@ fn sha2_chain_record_matches_reference() {
     let mut input = postcard::to_stdvec(&[5u8; 32]).unwrap();
     input.append(&mut postcard::to_stdvec(&2u32).unwrap());
     assert_record_matches("sha2-chain-guest", "sha2_chain", input, false);
+}
+
+#[test]
+fn growing_replay_preserves_live_traces() {
+    let Some((program, mut inputs)) = setup("sha2-chain-guest", "sha2_chain", Vec::new()) else {
+        return;
+    };
+    let mut backend = X86TracerBackend::new();
+    let mut held = None;
+    for hashes in [128u32, 260, 131] {
+        inputs.inputs = postcard::to_stdvec(&([5u8; 32], hashes)).unwrap();
+        let reference = TracerBackend::new()
+            .trace(&program, inputs.clone())
+            .unwrap();
+        let actual = backend.trace(&program, inputs.clone()).unwrap();
+        assert_eq!(actual.dimensions, reference.dimensions);
+        assert_eq!(actual.final_memory, reference.final_memory);
+        assert_eq!(actual.advice_tape, reference.advice_tape);
+        assert_eq!(actual.device.outputs, reference.device.outputs);
+        assert!(actual.trace.rows().iter().eq(reference.trace.rows()));
+        if hashes == 260 {
+            held = Some((actual.trace, reference.trace));
+        }
+    }
+    let (actual, reference) = held.unwrap();
+    assert!(actual.rows().iter().eq(reference.rows()));
 }
 
 #[test]
