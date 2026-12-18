@@ -474,25 +474,34 @@ impl BytecodeWorker {
     }
 }
 
-#[test]
-fn full_shard_cycle_tables_fit_alongside_the_hot_cache() -> Result<(), Decline> {
-    let log_t = 28;
-    let local = 1 << log_t;
-    let bits = if cfg!(feature = "akita") { 4 } else { 8 };
-    let shape = |instruction, bytecode, ram| Shape {
-        instruction,
-        bytecode,
-        ram,
-        bits,
-    };
-    let all = shape(128 / bits, 16 / bits, 16 / bits);
-    let (width, height) = split(local, 1);
-    let cycle = shape(0, all.bytecode, 0).plan(local, EXTRA, BYTECODE_BYTES)?;
-    let fields = cycle.cycle_fields(BYTECODE_MAX_DEGREE, width, height)?
-        + crate::booleanity::cycle_fields(all, log_t, 1)?
-        + crate::ra::cycle_fields(shape(all.instruction, 0, 0), log_t, 1)?
-        + crate::ra::cycle_fields(shape(0, 0, all.ram), log_t, 1)?;
-    let cache = HotSource::Both.cache_bytes(local, false, false);
-    assert!(fields * FIELD + cache <= 13 << 30);
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 2^28-cycle shard's stage 6b cycle tables, hot cache and resident
+    /// trace must leave 3 GiB of a 32 GiB device for the context and the
+    /// buffers no plan counts.
+    #[test]
+    fn full_shard_cycle_tables_fit_alongside_the_hot_cache() -> Result<(), Decline> {
+        let log_t = 28;
+        let local = 1 << log_t;
+        let bits = if cfg!(feature = "akita") { 4 } else { 8 };
+        let shape = |instruction, bytecode, ram| Shape {
+            instruction,
+            bytecode,
+            ram,
+            bits,
+        };
+        let all = shape(128 / bits, 16 / bits, 16 / bits);
+        let (width, height) = split(local, 1);
+        let cycle = shape(0, all.bytecode, 0).plan(local, EXTRA, BYTECODE_BYTES)?;
+        let fields = cycle.cycle_fields(BYTECODE_MAX_DEGREE, width, height)?
+            + crate::booleanity::cycle_fields(all, log_t, 1)?
+            + crate::ra::cycle_fields(shape(all.instruction, 0, 0), log_t, 1)?
+            + crate::ra::cycle_fields(shape(0, 0, all.ram), log_t, 1)?;
+        let cache = HotSource::Both.cache_bytes(local, false, false);
+        let retained = local * size_of::<JoltTraceRow>();
+        assert!(fields * FIELD + cache + retained <= 29 << 30);
+        Ok(())
+    }
 }
