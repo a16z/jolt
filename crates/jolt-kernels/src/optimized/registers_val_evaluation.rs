@@ -1559,12 +1559,12 @@ impl<F: JoltField> ValueTail<F> for ValEvaluationKernel<F> {
     fn from_columns(
         progress: RoundProgress,
         inc: Vec<F>,
-        ra: Vec<F>,
+        selector: Vec<F>,
         lt: SplitLt<F>,
     ) -> (Self, [F; 3]) {
         let pairs: Vec<_> = inc
             .into_iter()
-            .zip(ra)
+            .zip(selector)
             .map(|(inc, wa)| RegPair { inc, wa })
             .collect();
         let inc_tail = F::zero();

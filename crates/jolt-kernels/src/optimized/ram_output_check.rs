@@ -62,7 +62,7 @@ impl<F: JoltField> PrepareKernel<F, RamOutputCheck<F>> for OptimizedBackend {
 pub struct RamOutputColumns<'a, F: JoltField> {
     pub val_final: Vec<F>,
     pub io_mask: Range<usize>,
-    pub io_start: usize,
+    pub val_io_start: usize,
     pub val_io: &'a [F],
     pub gruen: &'a GruenSplitEqPolynomial<F>,
 }
@@ -202,7 +202,7 @@ impl OptimizedBackend {
         let tables = build(RamOutputColumns {
             val_final,
             io_mask: io_start..io_end,
-            io_start: val_io.lo,
+            val_io_start: val_io.lo,
             val_io: &val_io.values,
             gruen: &gruen,
         })?;

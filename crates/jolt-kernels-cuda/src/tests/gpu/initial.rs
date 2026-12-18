@@ -103,6 +103,14 @@ fn initial_advice_shards_and_sparse_image_preserve_request_order() {
     assert_eq!(values, expected);
     assert!(!session.state::<Arc<ResidentTrace>>().unwrap().uploaded());
 
+    let mut image_only = ProofSession::default();
+    let (image, image_by) = slot
+        .evaluate_with_implementation(&mut image_only, openings.get(1..2).unwrap(), &witness)
+        .unwrap();
+    assert_eq!(image_by, type_name::<ReferenceBackend>());
+    assert_eq!(Some(image.as_slice()), expected.get(1..2));
+    assert!(image_only.state::<Arc<ResidentTrace>>().is_none());
+
     let wrong = RamInitialOpening::Advice {
         kind: JoltAdviceKind::Trusted,
         point: &point,

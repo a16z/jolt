@@ -17,10 +17,8 @@ use crate::abi::{ReadRafKernels, READ_RAF_RUN, READ_RAF_SLOTS};
 use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{
-    download, round_error, upload, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, THREADS,
-};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{download, upload, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Relation = InstructionReadRaf<Scalar>;
