@@ -158,3 +158,19 @@ kernels! {
         fn rw_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct OutputKernels<F: CudaField> {
+        /// One whole-warp block per low address. The grid width times
+        /// height is at most 2^31. Values and image each hold that many
+        /// fields. Inputs holds height high weights followed by val_io_len
+        /// public words. Cuts are ordered in 0..=height with at most one
+        /// row at each boundary. Write three rows of grid width elements
+        /// to out. All buffers are disjoint.
+        fn output_project(values: DevicePtr<F>, height: u32, first: u32, begin: u32, end: u32, past: u32, inputs: DevicePtr<F>, val_io_start: u32, val_io_len: u32, image: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        /// One whole-warp block per high address. Image holds grid width
+        /// times width elements, at most 2^31. Scratch is disjoint and
+        /// holds one output per block followed by width input weights.
+        fn output_fold(image: DevicePtr<F>, width: u32, scratch: DevicePtrMut<F>);
+    }
+}

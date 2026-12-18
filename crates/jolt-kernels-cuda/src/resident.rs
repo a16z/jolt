@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jolt_cuda::{
     Context, ContextOptions, CudaError, DeviceBuffer, DeviceGang, GangService, Lane,
@@ -15,10 +15,11 @@ use jolt_witness::{RandomAccessRows, RowSource};
 use crate::abi::{ClaimReductionKernels, ShiftKernels};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::input::{InputRequest, InputWorker};
+use crate::output::{OutputRequest, OutputWorker};
 use crate::ram::RamFinal;
 use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
 use crate::shift::Scan as ShiftScan;
-use crate::slot::{device_error, Plan};
+use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
 use crate::spartan::{Scan as SpartanScan, SpartanWorker};
 use crate::Scalar;
@@ -60,6 +61,7 @@ impl ServiceFactory for Factory {
             spartan: SpartanWorker::load(context)?,
             input: InputWorker::load(context)?,
             ram_rw: RamWorker::load(context)?,
+            output: OutputWorker::load(context)?,
             final_ram: RamFinal::default(),
             traces: HashMap::new(),
             staging: None,
@@ -74,6 +76,7 @@ struct Worker {
     spartan: SpartanWorker,
     input: InputWorker,
     ram_rw: RamWorker,
+    output: OutputWorker,
     final_ram: RamFinal,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
@@ -91,6 +94,7 @@ enum Request {
     Input(InputRequest),
     Ram(RamRequest),
     GatherRam(Scalar),
+    Output(OutputRequest),
     Idle,
     Release,
 }
@@ -120,6 +124,7 @@ impl GangService for Worker {
                 self.reductions
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
+            Request::Output(request) => self.output.scan(context, id, &self.final_ram, request)?,
             Request::Input(scan) => {
                 self.input
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
@@ -150,10 +155,11 @@ impl GangService for Worker {
             Request::Idle => Vec::new(),
             Request::Release => {
                 self.ram_rw.release(id);
-                self.final_ram.release(id);
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
+                self.output.release(id);
+                self.final_ram.release(id);
                 let _ = self.traces.remove(&id);
                 Vec::new()
             }
@@ -257,7 +263,7 @@ impl Runtime {
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ResidentTrace {
     pub cycles: usize,
-    trace_bytes: usize,
+    trace_bytes: OnceLock<usize>,
     id: u64,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     runtime: Arc<Runtime>,
@@ -271,21 +277,29 @@ impl ResidentTrace {
         session: &mut ProofSession,
         plan: Plan,
     ) -> Result<Arc<Self>, KernelError<Scalar>> {
-        if let Some(trace) = session.state::<Arc<Self>>() {
+        let trace = if let Some(trace) = session.state::<Arc<Self>>() {
             if !Arc::ptr_eq(runtime, &trace.runtime) || trace.cycles != plan.rows.cycles() {
                 return Err(KernelError::InvariantViolation {
                     reason: "resident trace belongs to another gang or domain",
                 });
             }
-            return Ok(Arc::clone(trace));
+            Arc::clone(trace)
+        } else {
+            let trace = Arc::new(Self {
+                cycles: plan.rows.cycles(),
+                trace_bytes: OnceLock::new(),
+                id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
+                runtime: Arc::clone(runtime),
+                transfers: Mutex::default(),
+            });
+            session.park(Arc::clone(&trace));
+            trace
+        };
+        // The first admitted slot may only need an address table. Keep
+        // its transfer tally but defer the row upload until a scan needs it.
+        if plan.trace == TraceUse::AddressOnly || trace.uploaded() {
+            return Ok(trace);
         }
-        let trace = Arc::new(Self {
-            cycles: plan.rows.cycles(),
-            trace_bytes: plan.rows.physical_cycles() * size_of::<JoltTraceRow>(),
-            id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
-            runtime: Arc::clone(runtime),
-            transfers: Mutex::default(),
-        });
         let requests = plan.shards.into_iter().map(|shard| Request::Upload {
             rows: plan.rows.clone(),
             range: shard.range,
@@ -293,8 +307,14 @@ impl ResidentTrace {
         let _ = tracing::info_span!("ResidentTrace::upload")
             .in_scope(|| trace.wave(requests))
             .map_err(device_error)?;
-        session.park(Arc::clone(&trace));
+        let _ = trace
+            .trace_bytes
+            .set(plan.rows.physical_cycles() * size_of::<JoltTraceRow>());
         Ok(trace)
+    }
+
+    pub(crate) fn uploaded(&self) -> bool {
+        self.trace_bytes.get().is_some()
     }
 
     pub fn workers(&self) -> usize {
@@ -329,6 +349,10 @@ impl ResidentTrace {
         scans: impl Iterator<Item = InputRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Input))
+    }
+
+    pub fn output(&self, request: OutputRequest) -> Result<Vec<Scalar>, CudaError> {
+        self.first(Request::Output(request))
     }
 
     pub fn start_ram(
@@ -429,7 +453,7 @@ impl Drop for ResidentTrace {
             let h2d = tally.host_to_device;
             let d2h = tally.device_to_host;
             tracing::info!(
-                cuda_trace_bytes = self.trace_bytes,
+                cuda_trace_bytes = self.trace_bytes.get().copied().unwrap_or_default(),
                 h2d_count = h2d.count,
                 h2d_bytes = h2d.bytes,
                 h2d_ns = h2d.wall.as_nanos() as u64,

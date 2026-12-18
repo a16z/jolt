@@ -8,6 +8,7 @@ use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RamCell;
+use crate::output::Output;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, RoundPlan, RoundScratch, TERMS, THREADS};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -72,8 +73,10 @@ impl DeviceKernel<Relation> for RamRw {
             let partials = TERMS * cells.max(1).div_ceil(THREADS as usize);
             let cycles = RoundScratch::fields(log_t, workers) + partials;
             let address = if i == 0 {
-                // Immutable final image, two dense triple buffers and address reductions.
-                4 * words + 3 * (words / 2) + 2 * words.div_ceil(2 * THREADS as usize) + 2
+                // The output tables can still be live when this worker
+                // gathers the shards and allocates its dense address buffers.
+                let dense = 3 * (words + words / 2) + 2 * words.div_ceil(2 * THREADS as usize) + 2;
+                words + dense + Output::retained_fields(log_k)
             } else {
                 0
             };

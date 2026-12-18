@@ -274,6 +274,7 @@ fn invalid_gang_size_fails_before_opening_devices() {
 mod gpu {
     #[cfg(not(feature = "field-inline"))]
     mod outer;
+    mod output;
     #[cfg(not(feature = "field-inline"))]
     mod product;
     mod ram_rw;
@@ -379,7 +380,8 @@ mod gpu {
         for round in 0..expected.num_rounds() {
             let mut poly = expected.prove_round(bind, round, claim).unwrap();
             let mut got = actual.prove_round(bind, round, claim).unwrap();
-            // The reference samples RAM's quadratic address rounds at the relation degree.
+            // The reference samples every round at the relation degree; RAM's address
+            // rounds are quadratics and `RamAddressKernel`'s inactive rounds are constants.
             poly.trim_trailing_zeros();
             got.trim_trailing_zeros();
             assert_eq!(got, poly, "round {round}");

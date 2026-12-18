@@ -5,8 +5,9 @@ use jolt_cuda::{Context, CudaError, Lane, Violation};
 use crate::rounds::{upload, Buffer};
 use crate::Scalar;
 
-/// Worker zero's immutable final RAM image, read once RAM read/write checking
-/// binds its last cycle variable.
+/// Worker zero's immutable final RAM image. RAM read/write checking reads it
+/// once it binds its last cycle variable, and the RAM output check's
+/// projection reuses it while it is stored.
 #[derive(Default)]
 pub(crate) struct RamFinal(HashMap<u64, Buffer>);
 
@@ -20,6 +21,30 @@ impl RamFinal {
         let image = upload(context.stream(Lane::Compute), values)?;
         let _ = self.0.insert(id, image);
         Ok(())
+    }
+
+    pub(crate) fn for_output<T>(
+        &self,
+        context: &Context,
+        id: u64,
+        values: &[Scalar],
+        use_image: impl FnOnce(&Buffer) -> Result<T, CudaError>,
+    ) -> Result<T, CudaError> {
+        if let Some(image) = self.0.get(&id) {
+            if image.len() != values.len() {
+                return Err(CudaError::Contract {
+                    operation: "output RAM image",
+                    violation: Violation::LengthMismatch {
+                        from: image.len(),
+                        to: values.len(),
+                    },
+                });
+            }
+            use_image(image)
+        } else {
+            let image = upload(context.stream(Lane::Compute), values)?;
+            use_image(&image)
+        }
     }
 
     pub(crate) fn get(&self, id: u64) -> Result<&Buffer, CudaError> {

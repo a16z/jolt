@@ -1,10 +1,11 @@
 # CUDA prover kernels
 
 The CUDA backend starts from the optimized prover, including any streaming
-selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on the ordinary RV64
-profile. Both profiles accelerate stage 2 instruction claim reduction and RAM read/write checking,
-stage 3 Spartan shift, stage 3 registers claim reduction and stage 3 instruction input. Dory uses BN254 Fr and Akita uses Fp128. Commitment
-and opening run on the host.
+selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
+the ordinary RV64 profile. Both profiles accelerate instruction claim
+reduction, RAM read/write and RAM output check in stage 2, plus Spartan shift, registers
+claim reduction and instruction input in stage 3. Dory uses BN254 Fr and
+Akita uses Fp128. Commitment and opening run on the host.
 
 Each claim reduction runs two scans over the same resident trace, and the
 optimized host kernel owns its rounds, output claims and derived-table
@@ -19,11 +20,18 @@ returns the remaining tables in cycle order. The optimized host kernel
 runs the remaining folds, owns the round polynomials and checks derived
 values. The field-inline profile keeps both families on the CPU.
 
-When the GPU serves both stage 2 product and instruction reduction, the instruction prefix fold also
-computes the five product flags. The product scanner uses the folded rows
-to recover all ten shared openings at the batch challenge point. If the
-instruction slot declines, the product scanner runs that fold itself and
-publishes the openings for the host instruction kernel.
+When the GPU serves instruction claim reduction and Spartan product, the
+instruction prefix fold also computes the five product flags. The product
+scanner uses the folded rows to recover all ten shared openings at the
+batch challenge point. If the instruction slot declines, the product
+scanner runs that fold itself and publishes the openings for the host
+instruction kernel.
+
+RAM output check reuses the final image from RAM read/write when available
+and needs no trace upload. Worker zero sums high-address rows with identical
+IO masks, keeping the two possible partial rows separate. The host runs the
+low-address rounds on these sums. A second scan folds the entire final image
+at the low challenges for the remaining rounds and the final opening.
 
 RAM read/write checking supports cycle-first binding on domains with at
 most 2³⁰ cycles and 2³⁰ words. Workers compact mapped accesses from their
@@ -37,16 +45,18 @@ and computes the next round's samples in one pass. At 128 pairs per worker
 the streaming kernel gathers the columns and finishes with the optimized
 dense rounds on the host.
 
-Four scanner seams are device-only. The optimized CPU kernels of the
-instruction reduction, Spartan outer, Spartan product and RAM read/write
-checking keep their own passes, so no CPU scanner implements the
-five-column `ClaimReductionScanner`, `OuterScanner`, `ProductScanner` or
-`RamReadWriteScanner`. Only the GPU tests
-`instruction_rounds_and_claims_match_reference_for_all_tags`,
+Five scanner seams are device-only. The optimized CPU kernels of the
+instruction reduction, Spartan outer, Spartan product, RAM read/write
+checking and RAM output check keep their own passes, so no CPU scanner
+implements the five-column `ClaimReductionScanner`, `OuterScanner`,
+`ProductScanner`, `RamReadWriteScanner` or `RamOutputScanner`. Only the GPU
+tests `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
-`product_uniskip_rounds_and_openings_match_reference` and
-`sparse_ram_binds_and_gather_match_reference`, which compare them with the
-reference tier, and the Strict end-to-end proofs check them.
+`product_uniskip_rounds_and_openings_match_reference`,
+`sparse_ram_binds_and_gather_match_reference` and
+`output_rounds_and_opening_match_reference_without_trace_upload`, which
+compare them with the reference tier, and the Strict end-to-end proofs
+check them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
