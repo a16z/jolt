@@ -7,8 +7,9 @@ const MIN_CYCLES: usize = 512;
 const MAX_Q_TILES: usize = 64;
 pub(crate) const THREADS: u32 = 256;
 
-// Gang and domain sizes are powers of two, so the tiles divide the
-// worker's high indices exactly.
+// `DeviceGang::validate_size` admits only power-of-two gangs and
+// `PlanContext::prefix` declines a height below the gang size, so each worker
+// owns a power-of-two number of high indices and the tiles divide it exactly.
 pub(crate) fn q_partials(width: usize, high: usize) -> usize {
     width * high.min(MAX_Q_TILES)
 }

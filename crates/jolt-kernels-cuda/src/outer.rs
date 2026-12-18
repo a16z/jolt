@@ -18,8 +18,8 @@ use jolt_witness::RandomAccessRows;
 
 use crate::abi::OuterKernels;
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, download, round_error, upload, Buffer, Factors, HOST_PAIRS};
-use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, download, upload, Buffer, Factors, HOST_PAIRS};
+use crate::slot::{device_error, round_error, Decline, Kernel, Plan, PlanContext};
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
 
