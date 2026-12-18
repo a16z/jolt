@@ -676,6 +676,13 @@ mod matrix {
                 let registers = "RegistersClaimReduction::prepare";
                 let instruction = "InstructionClaimReduction::prepare";
                 let input = "InstructionInput::prepare";
+                let value = "RamValCheck::prepare";
+                let kernel = expected.get_mut(&(value, "kernel")).expect("CPU RAM value");
+                assert!(kernel.contains("RamValCheckKernel"), "{kernel}");
+                *kernel = format!(
+                    "jolt_kernels::optimized::ram_val_check::device::ScannedRamVal<{}, jolt_kernels_cuda::ram_val::CudaRamValScanner>",
+                    type_name::<Scalar>(),
+                );
                 let ram_rw = "RamReadWriteChecking::prepare";
                 let kernel = expected
                     .get_mut(&(ram_rw, "kernel"))
@@ -785,6 +792,7 @@ mod matrix {
                         instruction,
                         "SpartanShift::prepare",
                         input,
+                        value,
                         ram_rw,
                         output,
                         raf,

@@ -5,6 +5,10 @@ use jolt_cuda::{Context, CudaError, Lane, Violation};
 use crate::rounds::{upload, Buffer};
 use crate::Scalar;
 
+pub(crate) fn address_eq_fields(log_k: usize) -> usize {
+    (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2))
+}
+
 /// Worker zero's immutable final RAM image. RAM read/write checking reads it
 /// once it binds its last cycle variable, and the RAM output check's
 /// projection reuses it while it is stored.

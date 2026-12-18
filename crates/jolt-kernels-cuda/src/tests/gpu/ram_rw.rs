@@ -17,7 +17,7 @@ use super::{check_rounds, trace_backend};
 use crate::ram_rw::RamRw;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
-fn store(word: u64, pre_value: u64, post_value: u64) -> JoltTraceRow {
+pub(super) fn store(word: u64, pre_value: u64, post_value: u64) -> JoltTraceRow {
     let address = 0x1000 + word * 8;
     let instruction = JoltInstructionRow {
         instruction_kind: Kind::SD,

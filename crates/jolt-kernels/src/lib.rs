@@ -92,6 +92,7 @@ pub mod __device {
     pub use crate::optimized::ram_read_write::device::{
         DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner,
     };
+    pub use crate::optimized::ram_val_check::device::{RamValScanner, RamValStep};
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
