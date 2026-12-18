@@ -12,8 +12,9 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{RandomAccessRows, RowSource};
 
-use crate::abi::{ClaimReductionKernels, RafKernels, ShiftKernels};
+use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
 use crate::claim_reduction::{Reduction, Scan};
+use crate::initial::InitialRequest;
 use crate::input::{InputRequest, InputWorker};
 use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
@@ -60,6 +61,7 @@ impl ServiceFactory for Factory {
             shift: ShiftKernels::load(context)?,
             #[cfg(not(feature = "field-inline"))]
             spartan: SpartanWorker::load(context)?,
+            initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
             ram_rw: RamWorker::load(context)?,
             output: OutputWorker::load(context)?,
@@ -76,6 +78,7 @@ struct Worker {
     shift: ShiftKernels<Scalar>,
     #[cfg(not(feature = "field-inline"))]
     spartan: SpartanWorker,
+    initial: InitialKernels<Scalar>,
     input: InputWorker,
     ram_rw: RamWorker,
     output: OutputWorker,
@@ -100,6 +103,7 @@ enum Request {
     Output(OutputRequest),
     Idle,
     Raf(RafRequest),
+    Initial(InitialRequest),
     Release,
 }
 
@@ -128,6 +132,7 @@ impl GangService for Worker {
                 self.reductions
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
+            Request::Initial(request) => self.initial.evaluate(context, request)?,
             Request::Output(request) => self.output.scan(context, id, &self.final_ram, request)?,
             Request::Raf(scan) => self
                 .raf
@@ -363,6 +368,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = InputRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Input))
+    }
+
+    pub fn initial(
+        &self,
+        requests: impl Iterator<Item = InitialRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::Initial))
     }
 
     pub fn output(&self, request: OutputRequest) -> Result<Vec<Scalar>, CudaError> {

@@ -338,11 +338,12 @@ impl<F: JoltField, PCS: CommitmentScheme<Field = F>> KernelContext<'_, F, JoltBa
         &mut self,
         openings: &[RamInitialOpening<'_, F>],
     ) -> Result<Vec<F>, KernelError<F>> {
-        self.registry.ram_initial_openings.evaluate(
-            &mut self.session,
-            openings,
-            self.witness.as_ref(),
-        )
+        let (values, implementation) = self
+            .registry
+            .ram_initial_openings
+            .evaluate_with_implementation(&mut self.session, openings, self.witness.as_ref())?;
+        let _ = Span::current().record("kernel", tracing::field::display(implementation));
+        Ok(values)
     }
 
     #[cfg(feature = "akita")]

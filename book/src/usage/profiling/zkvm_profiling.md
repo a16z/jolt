@@ -337,12 +337,15 @@ jq '.spans | to_entries | map(select(.value.instructions != null))
     | sort_by(-.value.instructions) | .[:10]
     | map({label: .key, count: .value.count, instructions: .value.instructions})' $S
 
-# The kernel type each batch member's or uni-skip front's prepare built
+# The kernel or evaluator type recorded on each span
 jq -r '.kernels[] | [.span, .kernel] | @tsv' $S
 ```
 
 `kernels` lists, under each batch member's `<Relation>::prepare` span label,
-the `SumcheckKernel` type (`std::any::type_name`) its prepare built. An
+the `SumcheckKernel` type (`std::any::type_name`) its prepare built. Under
+`RamInitialOpeningEvaluation::evaluate` it lists the
+`RamInitialOpeningEvaluation` type that evaluated stage 4's initial RAM
+openings, present when the proof has advice or a committed program image. An
 optional member that is absent from the proof, such as an advice phase when
 the guest takes no advice, has no entry. Two implementations of a relation
 show as different entries only when they are different kernel types: the eager
@@ -355,7 +358,8 @@ name the `UniskipKernel` serving the uni-skip front instead, such as
 
 A CUDA slot also records `gang_size`, the total `plan_bytes` if a plan
 was formed, and `declined` on fallback. Spartan outer and product record them
-on both their uni-skip and remainder prepare spans. For example, a capacity
+on both their uni-skip and remainder prepare spans. The stage 4 evaluator
+records them only for a batch with advice. For example, a capacity
 decline names the CPU fallback in `kernel` and reports the requested and
 available bytes in `declined`. `devices` lists the descriptors in worker order.
 Once a device slot is admitted, `transfers` reports `host_to_device` and

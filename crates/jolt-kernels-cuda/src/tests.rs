@@ -280,6 +280,7 @@ fn invalid_gang_size_fails_before_opening_devices() {
 
 #[cfg(feature = "cuda")]
 mod gpu {
+    mod initial;
     #[cfg(not(feature = "field-inline"))]
     mod outer;
     mod output;

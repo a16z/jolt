@@ -77,7 +77,7 @@ Each invariant names the mechanism that enforces it.
    - A decline names its reason, and the slot's CPU fallback then runs.
    - After admission, any device failure is a typed error that fails the proof: no silent retry, and no partial result handed to the CPU.
    - Under `Policy::Strict` a decline is itself an error.
-   - *Enforced by:* `CudaConfig::admit_trace`, the single place this policy is implemented. Every device slot's `prepare` calls it before device work: `DeviceSlot` for an independent member, and the uni-skip front that `CudaBackend::paired` builds for a front and its remainder. A paired remainder never admits on its own; it takes the `Admission` its front parked.
+   - *Enforced by:* `CudaConfig::admit_trace`, the single place that plans, admits, records a decline and turns a `Policy::Strict` decline into an error. Every device slot calls it before device work and runs its fallback on a decline: `DeviceSlot` for an independent member, the uni-skip front that `CudaBackend::paired` builds for a front and its remainder, and `CudaInitial` for a RAM-initial-opening batch that holds advice. A paired remainder never admits on its own; it takes the `Admission` its front parked.
 7. **Provenance.** Every present batch member's prepare records the type of the kernel it built; these records are a proof's served-by set. A device-backed implementation must be a different kernel type from its CPU fallback, so that the set shows which members a device served: a scanner-generic kernel names its scanner in its type, which distinguishes a CPU kernel running a device scanner from one running the CPU scanner. Profiles and tests can read the set. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5). The slots outside the batches join the set when they gain a device implementation (see Provenance (S1)).
    - *Enforced by:* S1 below, which records the type; Strict-mode e2e tests that assert the expected served-by set; and, for the different-type rule, the porting checklist (step 5) and B1's forced-decline test, in which the pilot's entry names the CPU scanner.
 8. **No panics in device-facing code.** `jolt-cuda` and `jolt-kernels-cuda` non-test code does not `unwrap`, `expect`, `panic!`, `unreachable!` or index without a checked bound. This matches `jolt-metal` invariant 5.
@@ -350,7 +350,7 @@ A build-dependency of `jolt-cuda`'s test kernels and of `jolt-kernels-cuda`.
 3. loads every family's module on every worker;
 4. records the device descriptors.
 
-`CudaBackend::install` is implemented per concrete field, for `JoltBackend<Fr, PCS>` (Dory) and `JoltBackend<Fp128, PCS>` (Akita). It never checks a `TypeId` at run time. It overwrites the slots that have device support, each with a `DeviceSlot` that wraps the device path and the slot's previous `Box<dyn PrepareKernel>` as the fallback. Callers write `cuda.install(JoltBackend::optimized())`. This composes with `with_streaming`: a CUDA slot falls back to whatever was installed before it.
+`CudaBackend::install` is implemented per concrete field, for `JoltBackend<Fr, PCS>` (Dory) and `JoltBackend<Fp128, PCS>` (Akita). It never checks a `TypeId` at run time. It overwrites the slots that have device support, each with a wrapper that runs the device path and keeps the slot's previous implementation as the fallback: a `DeviceSlot` around a batch member's `Box<dyn PrepareKernel>`, or one of the other slots' wrappers described below. Callers write `cuda.install(JoltBackend::optimized())`. This composes with `with_streaming`: a CUDA slot falls back to whatever was installed before it.
 
 **DeviceKernel.**
 
@@ -366,7 +366,7 @@ pub(crate) trait DeviceKernel<F: CudaField + JoltField, R: ConcreteSumcheck<F>> 
 
 A scanner port's `prepare` builds the optimized CPU kernel, through its `__device` constructor, around a device scanner. A full device port's `prepare` returns its own `SumcheckKernel`.
 
-**DeviceSlot<K>.** Its `PrepareKernel::prepare` runs invariant 6's policy through `CudaConfig::admit_trace`, which the paired uni-skip front also calls:
+**DeviceSlot<K>.** Its `PrepareKernel::prepare` runs invariant 6's policy through `CudaConfig::admit_trace`, which the paired uni-skip front and `CudaInitial` also call:
 
 1. Call `plan`.
 2. Sum the plan's bytes over the workers that share each physical device, and admit only if each device's sum fits within its `free − config.reserve_bytes`. With gang `[0, 0]` and 8 GiB usable on the card, two workers asking 5 GiB each are declined with `Capacity` rather than admitted to fail mid-proof.
@@ -374,7 +374,7 @@ A scanner port's `prepare` builds the optimized CPU kernel, through its `__devic
 
 A `Decline` is a typed enum: `BelowMinimumSize`, `Capacity { needed, free }`, `UnsupportedShape(&'static str)`. It is not a string.
 
-Commit, joint-opening and RAM-initial-opening slots get the same admission when their first device kernel lands. A uni-skip front and its remainder exchange private state across a transcript challenge, so `paired` admits the peak of both once in the front's `prepare`, and the remainder replays that decision.
+`DeviceSlot` wraps a `PrepareKernel`, so a slot outside the sumcheck batches gets its own wrapper, admitted through the same `admit_trace`. A uni-skip front and its remainder exchange private state across a transcript challenge, so `CudaBackend::paired` admits the peak of both once in the front's `prepare`, and the remainder replays that decision. `CudaInitial` wraps the RAM-initial-opening evaluator: it admits a batch that holds advice and reports the evaluator that served the batch through `RamInitialOpeningEvaluation::evaluate_with_implementation`. A batch with only the program image needs no device work, so `CudaInitial` runs the previous evaluator without admission under every policy, `Policy::Strict` included, and reports that evaluator's type. Commit and joint-opening slots get the same admission when their first device kernel lands.
 
 **Hybrid kernels and scanner seams.** This is the internal prototype's main structural speedup, and the pattern the pilot establishes.
 
@@ -384,7 +384,7 @@ Commit, joint-opening and RAM-initial-opening slots get the same admission when 
 - `jolt-kernels-cuda` implements the scanner over `ResidentTrace`. Each worker computes partials over its own cycle shard, and the host adds them in worker order. Field sums are exact, so the tables equal the CPU scanner's. In clear builds so do the proof bytes; in `zk` builds invariant 1's fixed-challenge check and verification apply.
 - Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity and instruction read-RAF. RAM read-write checking's tables also stay with its device scanner, but `DeviceRamReadWrite` keeps its rounds, claims and derived-table pins on the host behind a device-only seam (invariant 14(a)).
 
-**Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted device slot. A slot that plans `TraceUse::AddressOnly`, such as the RAM output check, creates it without uploading rows.
+**Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted device slot. A slot that plans `TraceUse::AddressOnly`, such as the RAM output check or `CudaInitial`, creates it without uploading rows.
 
 - It uploads the unpadded `JoltTraceRow`s once, through `RowSource::visit_chunks` and pinned staging, sharded into equal power-of-two cycle ranges, one per worker. It reads raw rows rather than re-extracted columns, as the prototype does.
 - It records the padded length. Kernels synthesize padding rows on the device; the host never materializes them.
@@ -402,7 +402,7 @@ Commit, joint-opening and RAM-initial-opening slots get the same admission when 
 - `RamAddressKernel` schedules RAM output and RAF address rounds when cycle rounds remain after the first phase. It forwards the wrapped kernel’s implementation name so provenance distinguishes CPU and device execution under either schedule.
 - A record is written only when a member runs. An optional member whose instance is absent, such as an advice phase in a proof without advice, records nothing.
 - The factory is not recorded, so two factories that build the same kernel type share an entry. Most eager and streaming pairs do: the eager and streaming RAM RA virtualization factories both build a `RamRaVirtualizationKernel`. So do some reference and optimized pairs: both tiers' advice claim-reduction factories build a `CycleReductionKernel`. The summary's `run.backend` and `run.streaming_families` tell such runs apart. The span label identifies the slot, since the registry has one `PrepareKernel` slot per relation.
-- The uni-skip, commit, RAM-initial-opening, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
+- The uni-skip fronts record on their `prepare` spans and the RAM-initial-opening evaluator on `RamInitialOpeningEvaluation::evaluate`. The commit, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
 - B1 adds a device slot's fields: on the same span a `DeviceSlot` records `gang_size`, then `plan_bytes` once it has a plan and its `Decline` when it declines. The summary's record gains `gang_size`, `plan_bytes` and `declined`, and `kernels` holds one entry per distinct record instead of per pair.
 
 **Configuration.**

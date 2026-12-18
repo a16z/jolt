@@ -4,9 +4,9 @@ The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
-stage 2, plus Spartan shift, registers claim reduction and instruction
-input in stage 3. Dory uses BN254 Fr and
-Akita uses Fp128. Commitment and opening run on the host.
+stage 2, Spartan shift, registers claim reduction and instruction input
+in stage 3, and the initial RAM advice evaluation in stage 4. Dory uses
+BN254 Fr and Akita uses Fp128. PCS commitments and openings run on the host.
 
 Each claim reduction runs two scans over the same resident trace, and the
 optimized host kernel owns its rounds, output claims and derived-table
@@ -49,6 +49,11 @@ columns on the device in the first bind. Each later scan binds the columns
 and computes the next round's samples in one pass. At 128 pairs per worker
 the streaming kernel gathers the columns and finishes with the optimized
 dense rounds on the host.
+
+Stage 4 batches the initial RAM advice evaluations. Workers split the
+trusted and untrusted advice by address and return partial sums in shard
+order. The host evaluates the sparse program image and assembles the
+opening values in request order. This slot needs no trace upload.
 
 Six scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, Spartan outer, Spartan product, RAM read/write
@@ -105,7 +110,8 @@ The end-to-end script builds the checkout's Jolt CLI and needs the guest
 toolchain. It proves two entries of the memory-ops guest with the optimized
 CPU backend and Strict CUDA: one whose run fills its 4,096-row domain, and
 one whose run ends past the midpoint of its domain, so two workers both get
-rows and padding rows follow. It compares proof bytes in Dory clear and
+rows and padding rows follow. The second carries trusted and untrusted
+advice, so stage 4's advice evaluation runs on the device. It compares proof bytes in Dory clear and
 Akita, verifies Dory ZK proofs, and checks which kernel served every batch
 member. Its field-inline build proves the `field_ops` guest the same way in
 Dory clear.

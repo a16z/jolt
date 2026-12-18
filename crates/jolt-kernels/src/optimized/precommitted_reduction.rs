@@ -119,6 +119,32 @@ where
     }
 }
 
+#[doc(hidden)]
+pub enum InitialValue<'a, F> {
+    Image(F),
+    Advice { table: Vec<F>, point: &'a [F] },
+}
+
+impl<'a, F: JoltField> RamInitialOpening<'a, F> {
+    /// Keep the sparse program-image evaluation and advice shape checks
+    /// identical for host and device evaluators.
+    #[doc(hidden)]
+    pub fn resolve(
+        &self,
+        witness: &dyn JoltWitnessPlane<F>,
+    ) -> Result<InitialValue<'a, F>, KernelError<F>> {
+        match self {
+            Self::ProgramImage { layout, point } => Ok(InitialValue::Image(
+                evaluate_program_image(layout, point, witness),
+            )),
+            Self::Advice { kind, point } => Ok(InitialValue::Advice {
+                table: advice_table(witness, *kind, point.len())?,
+                point,
+            }),
+        }
+    }
+}
+
 impl<F: JoltField> RamInitialOpeningEvaluation<F> for OptimizedPrecommittedCycle {
     #[tracing::instrument(skip_all, name = "OptimizedRamInitialOpeningEvaluation::evaluate")]
     fn evaluate(
@@ -129,12 +155,9 @@ impl<F: JoltField> RamInitialOpeningEvaluation<F> for OptimizedPrecommittedCycle
     ) -> Result<Vec<F>, KernelError<F>> {
         openings
             .iter()
-            .map(|opening| match opening {
-                RamInitialOpening::ProgramImage { layout, point } => {
-                    Ok(evaluate_program_image(layout, point, witness))
-                }
-                RamInitialOpening::Advice { kind, point } => {
-                    let table = advice_table(witness, *kind, point.len())?;
+            .map(|opening| match opening.resolve(witness)? {
+                InitialValue::Image(value) => Ok(value),
+                InitialValue::Advice { table, point } => {
                     let eq = eq_table(point);
                     #[cfg(feature = "parallel")]
                     if table.len() >= PAR_THRESHOLD {
@@ -248,11 +271,17 @@ fn advice_table<F: JoltField>(
     kind: JoltAdviceKind,
     expected_vars: usize,
 ) -> Result<Vec<F>, KernelError<F>> {
+    if expected_vars >= usize::BITS as usize {
+        return Err(KernelError::InvariantViolation {
+            reason: "advice address domain overflows usize",
+        });
+    }
+    let expected = 1usize << expected_vars;
     let table = witness.oracle_table(ram_val_check_advice_opening(kind).polynomial_id())?;
-    if table.len() != 1usize << expected_vars {
+    if table.len() != expected {
         return Err(KernelError::TableSizeMismatch {
             table: format!("{kind:?} advice"),
-            expected: 1usize << expected_vars,
+            expected,
             got: table.len(),
         });
     }

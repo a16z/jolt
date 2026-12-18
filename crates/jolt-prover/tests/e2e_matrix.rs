@@ -580,6 +580,7 @@ mod matrix {
 
         use super::{mode, GuestCase};
 
+        const INITIAL: &str = "RamInitialOpeningEvaluation::evaluate";
         type Backend = JoltBackend<Scalar, Scheme>;
         type ServedBy = BTreeMap<(&'static str, &'static str), String>;
 
@@ -589,7 +590,7 @@ mod matrix {
         impl Layer<Registry> for Capture {
             fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, Registry>) {
                 let span = ctx.metadata(id).expect("live prepare span");
-                if !span.name().ends_with("::prepare") {
+                if !span.name().ends_with("::prepare") && span.name() != INITIAL {
                     return;
                 }
                 values.record(&mut |field: &Field, value: &dyn Debug| {
@@ -640,8 +641,16 @@ mod matrix {
             // the padding after them is never uploaded.
             #[cfg(not(feature = "field-inline"))]
             let cases = {
-                let padded = super::memory_ops();
-                let rows = crate::support::program(&padded).execute(&padded.inputs, &[], &[]);
+                let padded = GuestCase {
+                    trusted_advice: vec![7],
+                    untrusted_advice: vec![5],
+                    ..super::memory_ops()
+                };
+                let rows = crate::support::program(&padded).execute(
+                    &padded.inputs,
+                    &padded.untrusted_advice,
+                    &padded.trusted_advice,
+                );
                 let domain =
                     ProverConfig::padded_trace_length::<Scalar>(rows).expect("padded trace domain");
                 assert!(
@@ -655,6 +664,15 @@ mod matrix {
             for case in cases {
                 let guest = case.func.unwrap_or(case.name);
                 let (cpu, mut expected) = prove(&case, Backend::optimized());
+                let has_advice =
+                    !case.untrusted_advice.is_empty() || !case.trusted_advice.is_empty();
+                if has_advice {
+                    let kernel = expected
+                        .get_mut(&(INITIAL, "kernel"))
+                        .expect("CPU RAM initial opening");
+                    assert!(kernel.contains("OptimizedPrecommittedCycle"), "{kernel}");
+                    "jolt_kernels_cuda::initial::CudaInitial".clone_into(kernel);
+                }
                 let registers = "RegistersClaimReduction::prepare";
                 let instruction = "InstructionClaimReduction::prepare";
                 let input = "InstructionInput::prepare";
@@ -780,6 +798,9 @@ mod matrix {
                         "ProductRemainder::prepare",
                     ] {
                         let _ = expected.insert((span, "gang_size"), devices.len().to_string());
+                    }
+                    if has_advice {
+                        let _ = expected.insert((INITIAL, "gang_size"), devices.len().to_string());
                     }
                     assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");
                     if !cfg!(feature = "zk") {
