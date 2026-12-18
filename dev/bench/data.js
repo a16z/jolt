@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797601143833,
+  "lastUpdate": 1797604850171,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -291082,6 +291082,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889572,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "36f3f7af1315b638f84dc9f592fab31e73fe4206",
+          "message": "feat(cuda): port bytecode read RAF address and cycle rounds (#2621)\n\n* Require the CUDA bytecode address kernel in Strict proofs and the campaign\n\n* Build and bind stage 6a bytecode address tables on CUDA\n\nShare bytecode geometry with the optimized eager and streaming kernels. Scatter factored cycle weights from each resident PC shard and account for padding on worker zero. Keep the address folds on the device and recover raw committed stage values by subtracting the bound identity contribution.\n\n* Count both device selector and bytecode interfaces\n\n* Check bytecode cycle dispatch separately from address dispatch\n\n* Fold bytecode cycle selectors and weighted increments on CUDA\n\nShare the coefficient and opening schedule with the optimized CPU path, bind lazy PC digits and fused Akita columns on each device, then gather the short dense tail in worker order.\n\n* Specify the single-block launch for bytecode finalization\n\n* Keep the fused Akita terms in declaration order\n\n* docs(cuda): name stage 6b in the book's accelerated-family summary\n\nThe summary line said only stage 6a phases run on the device, but this\nPR installs the stage 6b bytecode read RAF cycle slot and the parent\nalready serves the Booleanity cycle phase. The line now covers both\nstages, matching the per-family paragraphs further down the page.\n\n* style(jolt-kernels): space the bytecode cycle allocative attribute\n\nrustfmt cannot normalize a cfg_attr whose value is a path, so the\ncompact spelling on DeviceBytecodeCycle's output openings stayed as\nwritten. Use the spaced form every other visit_heap_free_elements site\nuses, including the 105-column ones at the same indent.\n\n* refactor(cuda): give the bucket slot count one Rust owner\n\njolt/buckets.cuh keeps one u64 sum per 32-bit half-limb, so a bucket\nspans 2 * F::LIMBS slots. Bytecode, Booleanity, RAM RAF and instruction\nread RAF each restated that count with a different expression. Add\nrounds::BUCKET_SLOTS next to the other shared launch constants and size\nall four bucket buffers from it. Every buffer keeps its current length\nfor both BN254 Fr and Fp128.\n\n* refactor(cuda): build the bytecode eq factors with split's own outer variables\n\nsplit() sized each worker's factors from log2(cycles) / 2 outer\nvariables, while both scanners built their tables with TensorEqTable's\ndefault split and cut e_out by the mirrored height. That left the\nsizing law with two owners: a change to jolt-poly's default would make\nevery admitted bytecode slot fail after admission.\n\nextend_factors now builds each table with new_with_scaling_and_split at\nthe same outer_vars that split() uses, and appends the inner table and\nthe worker's outer rows. Both the address and cycle scanners call it,\nso the factor layout the kernels index has one owner. The tables are\nunchanged: the default split was num_vars / 2, and each point has\nlog2(cycles) variables.\n\n* refactor(cuda): name the bytecode address-phase slot and requests by phase\n\nThe address side kept family-wide names after the stage 6b cycle phase\narrived with phase-qualified ones. The slot type Bytecode, the\nBytecodeRequest enum, Request::Bytecode, ResidentTrace::bytecode and\nBytecodeWorker::handle each serve only the stage 6a address tables.\nRename them to BytecodeAddress, AddressRequest, Request::BytecodeAddress,\nResidentTrace::bytecode_address and BytecodeWorker::address, matching\nthe cycle side (BytecodeCycle, CycleRequest, bytecode_cycle, cycle) and\nthe Booleanity family. Served-by names are unchanged.\n\n* docs(cuda): record the device-only bytecode read-RAF seams\n\nBytecodeAddressScanner and BytecodeCycleScanner have no CPU scanner: the eager and streaming optimized CPU selections build AddressKernel and CycleKernel, which build their own pushforward and RA tables and call neither seam. List both with the other device-only seams in spec invariants 4 and 14(a), the hybrid kernels section and the CUDA book page. Describe what the CUDA scanners return, that DeviceBytecodeAddress rather than AddressKernel keeps the address rounds as DeviceRamReadWrite does for RAM read/write checking, and that CycleKernel keeps the remaining cycle rounds and output claims. Name the GPU test and Strict e2e arms that cover them.\n\n* fix(jolt-kernels): hide the bytecode cycle input from the docs\n\nBytecodeCycleInput is pub in the public optimized::bytecode_read_raf module so jolt-kernels-cuda can take it through __device, which left it documented API outside the hidden __device boundary. Spec 2585 exports device helpers only through that hidden module, and the other device helpers in public modules, such as RamRafScanner and claim_byte, carry #[doc(hidden)] at their definition. Add the attribute here too.\n\n* ci(cuda): run the CUDA workflow on jolt-sumcheck changes\n\nThe bytecode GPU test depends on jolt-sumcheck directly.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T05:37:00-08:00",
+          "tree_id": "27dfc700cd916a0ac7b8433c7c23754e52b301e3",
+          "url": "https://github.com/a16z/jolt/commit/36f3f7af1315b638f84dc9f592fab31e73fe4206"
+        },
+        "date": 1797604839914,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.6537,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 891228,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2011,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463600,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464496,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463644,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6578,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464068,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 890588,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.458,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463780,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.8682,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464112,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.4203,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 127556,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.6041,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 889232,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.5152,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463508,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3757,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464160,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 20.732,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463448,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.442,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463800,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 28.8754,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 744484,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.3951,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 617780,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 59.7549,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629644,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.498,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463848,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7223,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464444,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 15.4735,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 892580,
             "unit": "KB",
             "extra": ""
           }
