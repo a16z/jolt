@@ -14,7 +14,7 @@ const GATHER_ROWS: usize = 2 * GATHER_PAIRS;
 
 impl Kernels {
     #[expect(unsafe_code, reason = "typed kernel module")]
-    pub fn load(context: &Context) -> Result<Self, CudaError> {
+    pub(crate) fn load(context: &Context) -> Result<Self, CudaError> {
         const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/one_hot.fatbin"));
         // SAFETY: one_hot.cu includes the generated declarations for both fields.
         unsafe { Module::load(context, IMAGE) }
