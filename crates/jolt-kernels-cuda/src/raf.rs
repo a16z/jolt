@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
-use jolt_field::Zero;
+use jolt_field::{One, Zero};
 use jolt_kernels::__device::RamRafScanner;
 use jolt_kernels::{KernelError, ProofSession, ProverInputs};
 use jolt_poly::{EqPolynomial, TensorEqTable};
@@ -91,7 +91,7 @@ impl RamRafScanner<Scalar> for CudaRafScanner {
         let bits = low_bits(tau_low.len(), self.trace.cycles / workers);
         let (high, low) = tau_low.split_at(tau_low.len() - 2 * bits);
         let high_eq = EqPolynomial::<Scalar>::evals(high, None);
-        let eq = TensorEqTable::new(low);
+        let eq = TensorEqTable::new_with_scaling_and_split(low, Scalar::one(), bits);
         let height = high_eq.len() / workers;
         let requests = high_eq.chunks_exact(height).map(|shard| RafRequest {
             weights: eq
