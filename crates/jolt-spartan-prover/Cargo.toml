@@ -19,7 +19,7 @@ jolt-transcript.workspace = true
 
 [dev-dependencies]
 jolt-crypto.workspace = true
-jolt-dory.workspace = true
+jolt-dory = { workspace = true, features = ["bn254", "parallel"] }
 jolt-hyperkzg.workspace = true
 jolt-transcript = { workspace = true, features = [
   "prover-entropy",

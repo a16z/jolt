@@ -16,6 +16,7 @@ default = ["parallel"]
 cuda = ["dep:jolt-kernels-cuda", "jolt-kernels-cuda/cuda"]
 parallel = [
   "jolt-claims/parallel",
+  "jolt-dory/parallel",
   "jolt-openings/parallel",
   "jolt-poly/parallel",
   "jolt-zk?/parallel",
@@ -130,7 +131,7 @@ akita-params = { workspace = true, optional = true }
 jolt-zk = { workspace = true, optional = true, features = ["prover"] }
 jolt-claims = { workspace = true, features = ["bn254"] }
 jolt-crypto.workspace = true
-jolt-dory.workspace = true
+jolt-dory = { workspace = true, features = ["bn254"] }
 jolt-field = { workspace = true, features = ["bn254"] }
 jolt-kernels = { workspace = true, default-features = false }
 jolt-kernels-cuda = { workspace = true, optional = true }
