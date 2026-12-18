@@ -194,6 +194,7 @@ pub(crate) struct RegRound {
     pairs: usize,
     bind: Option<Scalar>,
     need_one: bool,
+    gather: bool,
     low: Option<Arc<[Scalar]>>,
 }
 
@@ -213,6 +214,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
     ) -> Result<RegisterScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.0.workers();
         let pairs = pairs / workers;
+        let gather = LastRound::FINAL.reached(pairs);
         let low: Option<Arc<[Scalar]>> = if challenges.len() <= MAX_WINDOW.ilog2() as usize {
             let point: Vec<_> = challenges.iter().rev().copied().collect();
             let mut values = EqPolynomial::<Scalar>::evals(&point, None);
@@ -232,6 +234,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
             pairs,
             bind: challenges.last().copied(),
             need_one,
+            gather,
             low,
         };
         let requests = (0..workers).map(|_| RegRequest::Round(round.clone()));
@@ -241,7 +244,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
         for reply in self.0.reg_rw(requests).map_err(round_error)? {
             match reply {
                 RegReply::Scan(RegisterScan::Endpoints(terms, at_one))
-                    if pairs > 1 && at_one.is_some() == need_one =>
+                    if !gather && at_one.is_some() == need_one =>
                 {
                     for (sum, x) in endpoints.iter_mut().zip(terms) {
                         *sum += x;
@@ -250,7 +253,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
                         *sum += x;
                     }
                 }
-                RegReply::Scan(RegisterScan::Groups(rows)) if pairs == 1 => groups.extend(rows),
+                RegReply::Scan(RegisterScan::Groups(rows)) if gather => groups.extend(rows),
                 _ => {
                     return Err(SumcheckKernelError::InvariantViolation {
                         reason: "unexpected register worker reply",
@@ -258,7 +261,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
                 }
             }
         }
-        if pairs == 1 {
+        if gather {
             Ok(RegisterScan::Groups(groups))
         } else {
             Ok(RegisterScan::Endpoints(endpoints, one))
@@ -485,7 +488,7 @@ impl RegWorker {
                     violation: Violation::MissingAllocation,
                 })?;
                 let scan = state.round(&self.kernels, stream, rows, &round)?;
-                if round.pairs == 1 {
+                if round.gather {
                     let _ = self.states.remove(&id);
                 }
                 Ok(RegReply::Scan(scan))
@@ -510,17 +513,24 @@ impl State {
             pairs,
             bind,
             need_one,
+            gather,
             ref low,
         } = *round;
         let live = rows.len();
         let width = self.width;
+        if gather && live != 0 && width < self.window {
+            return Err(CudaError::Contract {
+                operation: "register gather",
+                violation: Violation::OutOfOrder,
+            });
+        }
         self.width *= 2;
         if width == 1 && live != 0 {
             return self.endpoints(kernels, stream, dimension(partials(live))?, need_one);
         }
         let eq = self.scratch.next(pairs, bind.is_some())?;
         if live == 0 {
-            return if pairs == 1 {
+            return if gather {
                 self.data.gather(stream, 0, 1, &self.columns)
             } else {
                 Ok(RegisterScan::Endpoints(
@@ -668,7 +678,7 @@ impl State {
                 }
                 self.groups = next;
             }
-            if pairs == 1 {
+            if gather {
                 return self.data.gather(stream, self.groups, step, &self.columns);
             }
             blocks = dimension(self.groups.div_ceil(2))?;
