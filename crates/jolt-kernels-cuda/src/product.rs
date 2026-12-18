@@ -49,7 +49,7 @@ impl Paired for CudaProduct {
         }
         let height = 1 << claim_reduction_suffix_vars(log_t);
         let width = cycles / height;
-        if local > u32::MAX as usize || width > i32::MAX as usize {
+        if local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("product shard does not fit"));
         }
         let high = height / cx.workers;

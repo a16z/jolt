@@ -411,9 +411,16 @@ impl SpartanWorker {
                 }
             }
             Scan::ProductFold { next, eq, high } => {
+                let width = u32::try_from(eq.len())
+                    .ok()
+                    .filter(|&width| width <= i32::MAX as u32)
+                    .ok_or(CudaError::Contract {
+                        operation: "Spartan grid",
+                        violation: Violation::LaunchDimension { len: eq.len() },
+                    })?;
                 let weights = upload(stream, &eq)?;
                 let mut out = Buffer::alloc(stream, high * 10)?;
-                // SAFETY: live bounds the trace, the prefix plan caps the
+                // SAFETY: live bounds the trace, the check above keeps the
                 // width below 2^31, and each full-warp block owns ten outputs.
                 unsafe {
                     self.product.product_fold.launch(
@@ -425,7 +432,7 @@ impl SpartanWorker {
                         live,
                         next.noop(),
                         &weights,
-                        eq.len() as u32,
+                        width,
                         Scalar::from_u128(1 << 64),
                         &mut out,
                     )?;
