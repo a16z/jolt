@@ -44,7 +44,7 @@ CUDA kernels for Dory and Akita then merge as small independent PRs. Builds with
 | `CudaConfig`, `CudaBackend` | `jolt-kernels-cuda` | device set, fallback policy, memory reserve; module loading; slot installation |
 | `DeviceKernel`, `DeviceSlot` | `jolt-kernels-cuda` | plan, admit or decline before device work; CPU fallback; provenance |
 | `ResidentTrace` | `jolt-kernels-cuda` | trace rows uploaded once per proof, sharded per worker, held in `ProofSession` |
-| Scanner seams (e.g. `RegistersScanner`) | `jolt-kernels` (ungated), exported through `jolt_kernels::__device` | a CPU kernel's T-sized passes behind a trait, served by a CPU scanner in every build and by a device scanner from `jolt-kernels-cuda` |
+| Scanner seams (e.g. `ClaimReductionScanner<F, N>`) | `jolt-kernels` (ungated), exported through `jolt_kernels::__device` | a CPU kernel's T-sized passes behind a trait, served by a CPU scanner in every build and by a device scanner from `jolt-kernels-cuda` |
 
 ### Invariants
 
@@ -367,7 +367,7 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 **Hybrid kernels and scanner seams.** This is the internal prototype's main structural speedup, and the pattern the pilot establishes.
 
 - Many optimized kernels spend most of their time in one or two T-sized passes. The pilot computes a weighted suffix sum and a mid-sumcheck fold. The rounds run over √T-sized tables, where device launch costs can outweigh the arithmetic savings.
-- Such a kernel moves those passes behind a scanner trait inside its `jolt-kernels` optimized module, for example `trait RegistersScanner<F>`. The kernel is generic over the scanner. CPU and CUDA share the optimized rounds, claims and derived-table pins (invariant 14).
+- Such a kernel moves those passes behind a scanner trait in `jolt-kernels`' optimized tier, for example `trait ClaimReductionScanner<F, N>` in `optimized::claim_reduction`, which the registers (`N = 3`) and instruction (`N = 5`) claim reductions share. The kernel is generic over the scanner. CPU and CUDA share the optimized rounds, claims and derived-table pins (invariant 14).
 - The trait and a constructor taking a scanner are exported through `jolt_kernels::__device`.
 - `jolt-kernels-cuda` implements the scanner over `ResidentTrace`. Each worker computes partials over its own cycle shard, and the host adds them in worker order. Field sums are exact, so the tables equal the CPU scanner's. In clear builds so do the proof bytes; in `zk` builds invariant 1's fixed-challenge check and verification apply.
 - Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity, instruction read-RAF and RAM read-write checking.
@@ -421,7 +421,7 @@ Stage 3's registers claim reduction is the pilot. It is the smallest sumcheck th
 
 The same relation exists in Dory and Akita builds, so it is the first kernel instantiated for both `Fr` and `Fp128`. Its prefix–suffix scan is shared with the Spartan shift and the instruction claim reduction, which port next.
 
-- **Shape:** scanner port. The device runs the `eq(τ_hi)`-weighted `Q` build, `Q(x_lo) = Σ_{x_hi} eq(τ_hi)[x_hi]·(rd + γ·rs1 + γ²·rs2)(x_hi‖x_lo)`, at prepare, and the phase-2 fold of the three value columns by `eq(r_prefix)`. The √T-sized P·Q rounds and the dense tail stay in `optimized::registers_claim_reduction` behind `RegistersScanner`.
+- **Shape:** scanner port. The device runs the `eq(τ_hi)`-weighted `Q` build, `Q(x_lo) = Σ_{x_hi} eq(τ_hi)[x_hi]·(rd + γ·rs1 + γ²·rs2)(x_hi‖x_lo)`, at prepare, and the phase-2 fold of the three value columns by `eq(r_prefix)`. The √T-sized P·Q rounds and the dense tail stay on the host in `optimized::claim_reduction`, behind `ClaimReductionScanner<F, 3>`.
 - **From PR #1618:** native-`u64` dot products per column, with γ applied after reduction; the fold that never builds a full field-valued copy of a column.
 - **From the prototype:** the scanner seam itself; per-worker partials summed on the host in worker order rather than assembled on GPU 0; decline when cycles per worker fall below the kernel's minimum.
 - **Why keep the scanner.** [B1's campaign at `cc7c148e7`](https://github.com/a16z/jolt/pull/2597) records the optimized CPU, scanner and PR #1618 measurements. The scanner beat CPU at both sizes. At 2^24 the gap to PR #1618 was concentrated in preparation and the first suffix round, which contain the two scans. The remaining rounds and claim extraction took about the same time. The gap was less than 0.02% of total prover time at either size. B1 keeps the shared host rounds under invariant 14(a).
