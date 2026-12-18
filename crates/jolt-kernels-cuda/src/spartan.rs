@@ -117,6 +117,7 @@ pub(crate) enum Scan {
         bind: Option<Scalar>,
         pairs: usize,
         need_one: bool,
+        gather: bool,
     },
 }
 
@@ -146,13 +147,15 @@ impl ResidentTrace {
         need_one: bool,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
         let pairs = pairs / self.workers();
+        let gather = pairs <= HOST_PAIRS;
         let requests = (0..self.workers()).map(|_| Scan::Round {
             bind,
             pairs,
             need_one,
+            gather,
         });
         let shards = self.spartan(requests).map_err(round_error)?;
-        if pairs <= HOST_PAIRS {
+        if gather {
             let values = shards
                 .into_iter()
                 .flat_map(|v| v.as_chunks::<2>().0.to_vec())
@@ -428,7 +431,12 @@ impl SpartanWorker {
                 }
                 return download(stream, &out, high * 10);
             }
-            Scan::Round { bind, need_one, .. } => {
+            Scan::Round {
+                bind,
+                need_one,
+                gather,
+                ..
+            } => {
                 let Some(Tables {
                     data,
                     spare,
@@ -582,7 +590,13 @@ impl SpartanWorker {
                         std::mem::swap(data, spare);
                     }
                 }
-                if terms <= HOST_PAIRS {
+                if gather {
+                    if !matches!(stage, Stage::Dense) {
+                        return Err(CudaError::Contract {
+                            operation: "Spartan hand-off",
+                            violation: Violation::MissingAllocation,
+                        });
+                    }
                     let result = download(stream, data, 4 * terms)?;
                     self.release(id);
                     return Ok(result);
