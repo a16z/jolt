@@ -384,8 +384,13 @@ impl ValWorker {
                         &mut lt,
                     )?;
                 }
-                // SAFETY: the validated factors cover both rows in each live
-                // pair, including an odd prefix's implicit zero partner.
+                // SAFETY: live <= rows, so LT covers both rows in each live
+                // pair, including an odd prefix's implicit zero partner. The
+                // address weights hold offset fields. RAM rows index both
+                // factors only for mapped words below words, and register
+                // rows index them only for destinations below words. rd is
+                // null (an empty buffer) or holds one byte per live row,
+                // which RegWorker::take_destinations checks.
                 unsafe {
                     let grid = Grid::new(dimension(n)?, THREADS);
                     match &native.selector {
@@ -492,9 +497,10 @@ impl Tables {
         let grid = Grid::new(dimension(blocks(bound.max(gather)))?, THREADS);
         let live = dimension(self.live)?;
         // SAFETY: each bind writes ceil(live/2) rows in a separate buffer
-        // and the rows shrink monotonically. The first pass validated every
-        // address. Gather writes three fields per row, including padding,
-        // in the reserved partials buffer.
+        // and the rows shrink monotonically. The first bind reads the same
+        // rows, address weights and rd as the native launch, which
+        // validated every address. Gather writes three fields per row,
+        // including padding, in the reserved partials buffer.
         unsafe {
             if let Some(native) = self.native.take() {
                 match &native.selector {
