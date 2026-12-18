@@ -219,7 +219,7 @@ impl DeviceKernel<Relation> for ReadRaf {
         let columns = virtuals + 1;
         let local = cycles / workers;
         let high = 1usize << split_eq_vars(log).0;
-        if local / 2 <= HOST_PAIRS || high < workers {
+        if local / 2 <= HOST_PAIRS {
             return Err(Decline::BelowMinimumSize);
         }
         let eq = cycles / high + high / workers;
