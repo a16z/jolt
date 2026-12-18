@@ -337,7 +337,7 @@ jq '.spans | to_entries | map(select(.value.instructions != null))
     | sort_by(-.value.instructions) | .[:10]
     | map({label: .key, count: .value.count, instructions: .value.instructions})' $S
 
-# The kernel type each batch member's prepare built
+# The kernel type each batch member's or uni-skip front's prepare built
 jq -r '.kernels[] | [.span, .kernel] | @tsv' $S
 ```
 
@@ -347,9 +347,12 @@ optional member that is absent from the proof, such as an advice phase when
 the guest takes no advice, has no entry. Two implementations of a relation
 show as different entries only when they are different kernel types: the eager
 and streaming RAM RA virtualization factories build the same type, and
-`run.backend` and `run.streaming_families` tell such runs apart.
+`run.backend` and `run.streaming_families` tell such runs apart. The
+uni-skip fronts' `SpartanOuterUniskip::prepare` and
+`SpartanProductUniskip::prepare` entries name the implementation that
+prepared the front.
 
-A CUDA slot also records `gang_size`, the total `plan_bytes` if a plan
+A CUDA slot or front also records `gang_size`, the total `plan_bytes` if a plan
 was formed, and `declined` on fallback. For example, a capacity decline
 names the CPU scanner in `kernel` and reports the requested and available
 bytes in `declined`. `devices` lists the descriptors in worker order.

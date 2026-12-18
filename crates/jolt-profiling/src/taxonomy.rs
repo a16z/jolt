@@ -67,6 +67,9 @@
 //!   that field name for nothing else. A device slot also records
 //!   `gang_size`, then `plan_bytes` once it has a plan and `declined` when it
 //!   declines; `kernels` carries all three.
+//! - `SpartanOuterUniskip::prepare` and `SpartanProductUniskip::prepare`
+//!   carry `kernel`, the implementation that prepared the uni-skip front. A
+//!   device front records the same three slot fields.
 //!
 //! `summary.json`'s `devices` and `transfers` come from two events and one
 //! span's duration: a `cuda_device` event per worker carries its device
