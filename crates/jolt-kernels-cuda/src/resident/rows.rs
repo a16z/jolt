@@ -8,15 +8,29 @@ use jolt_witness::RandomAccessRows;
 
 use crate::packing::{Half, Packer, CHUNK};
 
+/// Only [`Self::upload`] builds these buffers, so every live row has a
+/// 32-byte slot block and an ID that indexes a 32-byte block of `tails`.
 pub(crate) struct DeviceRows {
-    pub values: DeviceBuffer<u8>,
-    pub ids: DeviceBuffer<u32>,
-    pub tails: DeviceBuffer<u8>,
+    values: DeviceBuffer<u8>,
+    ids: DeviceBuffer<u32>,
+    tails: DeviceBuffer<u8>,
 }
 
 impl DeviceRows {
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    pub fn values(&self) -> &DeviceBuffer<u8> {
+        &self.values
+    }
+
+    pub fn ids(&self) -> &DeviceBuffer<u32> {
+        &self.ids
+    }
+
+    pub fn tails(&self) -> &DeviceBuffer<u8> {
+        &self.tails
     }
 
     pub fn bytes(live: usize, entries: usize) -> usize {

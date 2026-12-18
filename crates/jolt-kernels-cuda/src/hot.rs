@@ -216,9 +216,9 @@ impl HotWorker {
                 kernels.hot_rows.launch(
                     stream,
                     Grid::new(n.div_ceil(THREADS), THREADS),
-                    &rows.values,
-                    &rows.ids,
-                    &rows.tails,
+                    rows.values(),
+                    rows.ids(),
+                    rows.tails(),
                     n,
                     domain.bytecode as u64,
                     domain.lowest,

@@ -445,9 +445,9 @@ impl BytecodeWorker {
                             self.kernels.bytecode_push.launch(
                                 stream,
                                 Grid::new(live.div_ceil(THREADS), THREADS),
-                                &rows.values,
-                                &rows.ids,
-                                &rows.tails,
+                                rows.values(),
+                                rows.ids(),
+                                rows.tails(),
                                 &hot.pc,
                                 live,
                                 dimension(words)?,

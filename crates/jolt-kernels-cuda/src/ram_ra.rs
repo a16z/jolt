@@ -236,9 +236,9 @@ impl RaWorker {
                     kernels.ram_ra_q.launch(
                         stream,
                         Grid::new(dimension(partials)?.div_ceil(THREADS), THREADS),
-                        &rows.values,
-                        &rows.ids,
-                        &rows.tails,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         live as u64,
                         lowest,
                         dimension(words)?,

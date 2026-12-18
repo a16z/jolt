@@ -1,7 +1,8 @@
 //! In every kernel taking `slots`, `ids`, `tails`, a complete row is the
 //! 32-byte slot block at its cycle and the 32-byte tail at its `ids` entry.
 //! The caller supplies a block and valid ID per live row, with both byte
-//! buffers aligned for 64-bit reads. `DeviceRows` owns these three buffers.
+//! buffers aligned for 64-bit reads. Only `DeviceRows::upload` builds these
+//! three buffers, and it writes a block and a valid ID for every live row.
 
 use bytemuck::{Pod, Zeroable};
 use jolt_cuda::{device_abi, kernels, CudaField, DevicePtr, DevicePtrMut};

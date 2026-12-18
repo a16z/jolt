@@ -87,9 +87,9 @@ impl Lookup {
                     kernels.lookup_rows.launch(
                         stream,
                         Grid::new(n.div_ceil(THREADS), THREADS),
-                        &rows.values,
-                        &rows.ids,
-                        &rows.tails,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         n,
                         &meta,
                         &mut bits,

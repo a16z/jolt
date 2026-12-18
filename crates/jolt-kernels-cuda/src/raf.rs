@@ -179,9 +179,9 @@ impl RafKernels<Scalar> {
                 self.raf_scatter.launch(
                     stream,
                     Grid::new(live.div_ceil(THREADS), THREADS),
-                    &rows.values,
-                    &rows.ids,
-                    &rows.tails,
+                    rows.values(),
+                    rows.ids(),
+                    rows.tails(),
                     live,
                     lowest,
                     n,
