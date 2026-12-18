@@ -85,7 +85,7 @@ pub(crate) enum OutputRequest {
         cuts: [usize; 4],
         height: usize,
         inputs: Vec<Scalar>,
-        io_start: usize,
+        val_io_start: usize,
     },
     Fold(Vec<Scalar>),
 }
@@ -98,7 +98,7 @@ impl OutputRequest {
             cuts,
             height: high.len(),
             inputs: [high, columns.val_io].concat(),
-            io_start: columns.io_start,
+            val_io_start: columns.val_io_start,
         }
     }
 }
@@ -162,7 +162,7 @@ impl OutputWorker {
                 cuts,
                 height,
                 inputs,
-                io_start,
+                val_io_start,
             } => {
                 let len = image.len();
                 let [first, begin, end, past] = cuts;
@@ -170,8 +170,8 @@ impl OutputWorker {
                     || len > 1 << 31
                     || height != 1 << (len.ilog2() / 2)
                     || inputs.len() < height
-                    || io_start > len
-                    || inputs.len() - height > len - io_start
+                    || val_io_start > len
+                    || inputs.len() - height > len - val_io_start
                     || !(first <= begin && begin <= end && end <= past && past <= height)
                     || begin - first > 1
                     || past - end > 1
@@ -197,7 +197,7 @@ impl OutputWorker {
                             dimension(end)?,
                             dimension(past)?,
                             &args,
-                            dimension(io_start)?,
+                            dimension(val_io_start)?,
                             dimension(inputs.len() - height)?,
                             &mut data,
                             &mut scratch,
