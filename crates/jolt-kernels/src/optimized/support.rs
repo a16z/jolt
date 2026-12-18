@@ -67,6 +67,63 @@ impl RoundProgress {
     }
 }
 
+/// [`RoundProgress`] plus the driver's round order: round 0 comes without a
+/// bind and each later round binds the round before it. A round counts once
+/// its message is recorded, so a failed unbound round 0, such as the
+/// input-claim probe in `parity` on a nonzero claim, leaves the order
+/// unchanged.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct RoundOrder {
+    progress: RoundProgress,
+    started: bool,
+}
+
+impl RoundOrder {
+    pub(crate) fn new(total: usize) -> Self {
+        Self {
+            progress: RoundProgress::new(total),
+            started: false,
+        }
+    }
+
+    pub(crate) fn progress(&self) -> &RoundProgress {
+        &self.progress
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.progress.advance();
+    }
+
+    pub(crate) fn check_round<F: JoltField>(
+        &self,
+        bind: bool,
+        round: usize,
+    ) -> Result<(), SumcheckKernelError<F>> {
+        if bind != self.started
+            || round != self.progress.bound + usize::from(self.started)
+            || round >= self.progress.total
+        {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "sumcheck round out of order",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_message(&mut self) {
+        self.started = true;
+    }
+
+    pub(crate) fn check_final_bind<F: JoltField>(&self) -> Result<(), SumcheckKernelError<F>> {
+        if !self.started || self.progress.bound + 1 != self.progress.total {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "final bind out of order",
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Below this many rows, a sequential split-eq fold avoids Rayon pool wakeups
 /// and per-block scratch allocations across small tail rounds.
 const SMALL_FOLD_PREFIX_THRESHOLD: usize = 1024;

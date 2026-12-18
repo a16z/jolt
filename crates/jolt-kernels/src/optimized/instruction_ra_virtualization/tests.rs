@@ -693,6 +693,7 @@ fn trace_case<F: JoltField>(backend: &TraceBackend, log_t: usize, depth: Option<
                 .unwrap(),
         };
     let input_claim = probe_input_claim(reference.as_mut());
+    assert_eq!(probe_input_claim(streaming.as_mut()), input_claim);
     let round_challenges: Vec<F> = (0..log_t as u64)
         .map(|i| F::from_u64(883 + 29 * i))
         .collect();
