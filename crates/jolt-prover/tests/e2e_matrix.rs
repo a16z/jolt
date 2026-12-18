@@ -695,6 +695,23 @@ mod matrix {
                 assert!(kernel.contains(scanner), "{kernel}");
                 *kernel = kernel.replace(scanner, "jolt_kernels_cuda::shift::CudaShiftScanner");
 
+                #[cfg(not(feature = "field-inline"))]
+                {
+                    let outer = "jolt_kernels_cuda::outer::CudaOuter";
+                    let front = expected
+                        .get_mut(&("SpartanOuterUniskip::prepare", "kernel"))
+                        .expect("CPU outer front");
+                    assert!(front.contains("OptimizedOuterUniskip"), "{front}");
+                    outer.clone_into(front);
+                    let kernel = expected
+                        .get_mut(&("OuterRemainder::prepare", "kernel"))
+                        .expect("CPU outer");
+                    assert!(kernel.contains("OuterRemainderKernel"), "{kernel}");
+                    *kernel = format!(
+                        "jolt_kernels::optimized::spartan_outer::device::ScannedOuter<{}, {outer}>",
+                        type_name::<Scalar>()
+                    );
+                }
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
                         devices: devices.to_vec(),
@@ -703,7 +720,15 @@ mod matrix {
                     })
                     .expect("open CUDA gang");
                     let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
-                    for span in [registers, instruction, "SpartanShift::prepare"] {
+                    for span in [
+                        registers,
+                        instruction,
+                        "SpartanShift::prepare",
+                        #[cfg(not(feature = "field-inline"))]
+                        "SpartanOuterUniskip::prepare",
+                        #[cfg(not(feature = "field-inline"))]
+                        "OuterRemainder::prepare",
+                    ] {
                         let _ = expected.insert((span, "gang_size"), devices.len().to_string());
                     }
                     assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");

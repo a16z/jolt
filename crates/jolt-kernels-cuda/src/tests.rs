@@ -205,6 +205,9 @@ fn invalid_gang_size_fails_before_opening_devices() {
 
 #[cfg(feature = "cuda")]
 mod gpu {
+    #[cfg(not(feature = "field-inline"))]
+    mod outer;
+
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{
         claim_reduction_suffix_vars, ClaimReductionScanner, CpuRegistersScanner, CpuShiftScanner,

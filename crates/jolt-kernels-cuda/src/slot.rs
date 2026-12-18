@@ -26,6 +26,35 @@ pub(crate) fn device_error(error: CudaError) -> KernelError<Scalar> {
     }
 }
 
+pub(crate) enum TracePlan {
+    Admitted(Plan),
+    Declined(Fallback),
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct Fallback {
+    workers: usize,
+    plan_bytes: Option<u64>,
+    decline: Decline,
+}
+
+impl Fallback {
+    fn record_plan(&self) {
+        let span = Span::current();
+        let _ = span.record("gang_size", self.workers);
+        if let Some(bytes) = self.plan_bytes {
+            let _ = span.record("plan_bytes", bytes);
+        }
+    }
+
+    /// Replays the front's decline on a paired remainder's span.
+    #[cfg(not(feature = "field-inline"))]
+    pub fn record(&self) {
+        self.record_plan();
+        let _ = Span::current().record("declined", tracing::field::debug(self.decline));
+    }
+}
+
 pub(crate) struct PlanContext {
     pub workers: usize,
     pub rows: RandomAccessRows,
@@ -35,6 +64,15 @@ pub(crate) struct PlanContext {
 pub(crate) struct Plan {
     pub rows: RandomAccessRows,
     pub shards: Vec<Shard>,
+}
+
+impl Plan {
+    pub fn bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|shard| shard.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 pub(crate) struct Shard {
@@ -65,6 +103,76 @@ impl PlanContext {
 }
 
 impl CudaConfig {
+    /// Plans against the gang's free memory before any device allocation,
+    /// upload or launch, and records the gang size and the plan's bytes. The
+    /// caller owns a decline.
+    fn plan_trace(
+        &self,
+        runtime: &Runtime,
+        session: &ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+        plan: impl FnOnce(PlanContext) -> Result<Plan, Decline>,
+    ) -> Result<TracePlan, KernelError<Scalar>> {
+        let workers = self.devices.len();
+        let plan = witness
+            .random_access()
+            .ok_or(Decline::UnsupportedShape("no shared trace rows"))
+            .and_then(|rows| {
+                plan(PlanContext {
+                    workers,
+                    rows,
+                    resident: session.state::<Arc<ResidentTrace>>().is_some(),
+                })
+            });
+        let decision = match plan {
+            Ok(plan) => {
+                let free = runtime.free_memory().map_err(device_error)?;
+                match self.admit(plan.shards.iter().map(|shard| shard.bytes), &free) {
+                    Ok(()) => TracePlan::Admitted(plan),
+                    Err(decline) => TracePlan::Declined(Fallback {
+                        workers,
+                        plan_bytes: Some(plan.bytes()),
+                        decline,
+                    }),
+                }
+            }
+            Err(decline) => {
+                runtime.check_active().map_err(device_error)?;
+                TracePlan::Declined(Fallback {
+                    workers,
+                    plan_bytes: None,
+                    decline,
+                })
+            }
+        };
+        match &decision {
+            TracePlan::Admitted(plan) => {
+                let span = Span::current();
+                let _ = span.record("gang_size", workers);
+                let _ = span.record("plan_bytes", plan.bytes());
+            }
+            TracePlan::Declined(fallback) => fallback.record_plan(),
+        }
+        Ok(decision)
+    }
+
+    /// [`Self::plan_trace`] for a front that no `DeviceSlot` wraps: a decline
+    /// goes through the config's policy here.
+    #[cfg(not(feature = "field-inline"))]
+    pub(crate) fn admit_trace(
+        &self,
+        runtime: &Runtime,
+        session: &ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+        plan: impl FnOnce(PlanContext) -> Result<Plan, Decline>,
+    ) -> Result<TracePlan, KernelError<Scalar>> {
+        let decision = self.plan_trace(runtime, session, witness, plan)?;
+        if let TracePlan::Declined(fallback) = &decision {
+            self.policy.decline(fallback.decline)?;
+        }
+        Ok(decision)
+    }
+
     fn admit(&self, bytes: impl IntoIterator<Item = u64>, free: &[u64]) -> Result<(), Decline> {
         let mut cards = BTreeMap::new();
         for ((&device, demand), &available) in self.devices.iter().zip(bytes).zip(free) {
@@ -114,47 +222,16 @@ impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> AdmitKernel<Scalar, R> for
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
     ) -> Result<Admission<Scalar, R>, KernelError<Scalar>> {
-        let workers = self.config.devices.len();
-        let span = Span::current();
-        let _ = span.record("gang_size", workers);
-        let plan = witness
-            .random_access()
-            .ok_or(Decline::UnsupportedShape("no shared trace rows"))
-            .and_then(|rows| {
-                self.device.plan(
-                    PlanContext {
-                        workers,
-                        rows,
-                        resident: session.state::<Arc<ResidentTrace>>().is_some(),
-                    },
-                    &inputs,
-                )
-            });
-        let decision = match plan {
-            Ok(plan) => {
-                let _ = span.record(
-                    "plan_bytes",
-                    plan.shards
-                        .iter()
-                        .map(|shard| shard.bytes)
-                        .fold(0u64, u64::saturating_add),
-                );
-                let free = self.runtime.free_memory().map_err(device_error)?;
-                self.config
-                    .admit(plan.shards.iter().map(|shard| shard.bytes), &free)
-                    .map(|()| plan)
-            }
-            Err(decline) => {
-                self.runtime.check_active().map_err(device_error)?;
-                Err(decline)
-            }
-        };
-        match decision {
-            Ok(plan) => self
+        match self
+            .config
+            .plan_trace(&self.runtime, session, witness, |cx| {
+                self.device.plan(cx, &inputs)
+            })? {
+            TracePlan::Admitted(plan) => self
                 .device
                 .prepare(&self.runtime, plan, session, inputs)
                 .map(Ok),
-            Err(decline) => Ok(Err(decline)),
+            TracePlan::Declined(fallback) => Ok(Err(fallback.decline)),
         }
     }
 }

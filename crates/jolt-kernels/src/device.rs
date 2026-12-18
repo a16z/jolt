@@ -1,9 +1,10 @@
 //! The decline policy shared by every slot that a device kernel serves.
 //!
 //! A device kernel serves a batch member or declines it with a typed reason.
-//! [`DeviceSlot`] is the one place that turns a decline into the wrapped CPU
-//! kernel or, under [`Policy::Strict`], into an error, and records it on the
-//! member's prepare span.
+//! [`DeviceSlot`] turns a decline into the wrapped CPU kernel.
+//! [`Policy::decline`] is the one place that records a decline on the
+//! member's prepare span and, under [`Policy::Strict`], turns it into an
+//! error. A front that is not a batch member calls it directly.
 
 use jolt_field::JoltField;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
@@ -22,8 +23,23 @@ pub enum Policy {
     Strict,
 }
 
+impl Policy {
+    /// Records `decline` on the current span. `Ok` leaves the member to the
+    /// CPU kernel.
+    pub fn decline<F: JoltField>(self, decline: Decline) -> Result<(), KernelError<F>> {
+        let _ = Span::current().record("declined", field::debug(decline));
+        match self {
+            Self::Strict => Err(KernelError::Unsupported {
+                reason: decline.reason(),
+            }),
+            Self::Fallback => Ok(()),
+        }
+    }
+}
+
 /// Why a device kernel leaves a member to the CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub enum Decline {
     BelowMinimumSize,
     /// The plan needs more device memory than is free.
@@ -95,14 +111,28 @@ where
         match self.device.admit(session, witness, inputs)? {
             Ok(kernel) => Ok(kernel),
             Err(decline) => {
-                let _ = Span::current().record("declined", field::debug(decline));
-                match self.policy {
-                    Policy::Strict => Err(KernelError::Unsupported {
-                        reason: decline.reason(),
-                    }),
-                    Policy::Fallback => self.fallback.prepare(session, witness, inputs),
-                }
+                self.policy.decline(decline)?;
+                self.fallback.prepare(session, witness, inputs)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jolt_field::Fr;
+
+    use super::*;
+
+    #[test]
+    fn strict_fails_a_decline_with_its_reason_and_fallback_passes_it() {
+        let decline = Decline::UnsupportedShape("no shared trace rows");
+        assert!(matches!(
+            Policy::Strict.decline::<Fr>(decline),
+            Err(KernelError::Unsupported {
+                reason: "no shared trace rows"
+            })
+        ));
+        assert!(Policy::Fallback.decline::<Fr>(decline).is_ok());
     }
 }
