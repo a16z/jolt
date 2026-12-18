@@ -36,7 +36,7 @@ pub trait OuterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
 
     /// Opening values at the cycle point in SPARTAN_OUTER_R1CS_INPUTS order.
-    fn openings(&self, cycle: &[F]) -> Result<Vec<F>, SumcheckKernelError<F>>;
+    fn openings(&self, cycle: &[F]) -> Result<[F; VARIABLE_COUNT], SumcheckKernelError<F>>;
 }
 
 impl OptimizedOuterUniskip {
@@ -136,7 +136,7 @@ impl<F: JoltField, S: OuterScanner<F>> SumcheckKernel<F> for ScannedOuter<F, S> 
     ) -> Result<SumcheckOutputClaims<F, Self::Relation>, SumcheckKernelError<F>> {
         self.host.challenges.require_complete()?;
         let claimed = self.scanner.openings(&self.host.cycle_point())?;
-        self.host.claims_from(claimed, inputs)
+        self.host.claims_from(Vec::from(claimed), inputs)
     }
 
     fn validate_derived_tables(

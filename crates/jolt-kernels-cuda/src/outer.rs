@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-pub(crate) use jolt_claims::protocols::composed::r1cs::rv64::NUM_R1CS_INPUTS as INPUTS;
-use jolt_claims::protocols::composed::r1cs::SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE;
-use jolt_cuda::{AbiType, CudaError};
+use jolt_claims::protocols::composed::r1cs::{
+    rv64::NUM_R1CS_INPUTS as INPUTS, SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE,
+};
+use jolt_cuda::{AbiType, CudaError, Violation};
 use jolt_field::{One, Ring};
 use jolt_kernels::__device::{
     OptimizedOuterRemainder, OptimizedOuterUniskip, OuterScanner, SpartanRound,
@@ -14,14 +15,14 @@ use jolt_verifier::stages::stage1::outer_remainder::OuterRemainder;
 use jolt_witness::RandomAccessRows;
 
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, round_error, Factors, RoundPlan, RoundScratch, THREADS};
-use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, Factors, RoundPlan, RoundScratch, THREADS};
+use crate::slot::{device_error, round_error, Decline, Kernel, Plan, PlanContext};
 use crate::spartan::Scan;
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
 
 type Relation = OuterRemainder<Scalar>;
-pub(crate) const NODES: usize = SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE - 1;
+const NODES: usize = SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE - 1;
 
 impl Paired for CudaOuter {
     type Relation = Relation;
@@ -86,28 +87,63 @@ pub(crate) struct CudaOuter {
     next: Vec<Next>,
 }
 
+/// A row kernel with the inner-factor scales that its `eq` layout holds.
+#[derive(Clone, Copy)]
+pub(crate) enum RowKernel {
+    Uniskip([Scalar; 5]),
+    Openings([Scalar; 2]),
+}
+
+impl RowKernel {
+    fn scales(&self) -> &[Scalar] {
+        match self {
+            Self::Uniskip(scales) => scales,
+            Self::Openings(scales) => scales,
+        }
+    }
+
+    pub(crate) fn columns(&self) -> usize {
+        match self {
+            Self::Uniskip(_) => NODES,
+            Self::Openings(_) => INPUTS,
+        }
+    }
+
+    /// The bounds contract of `outer_uniskip` and `outer_openings`: one
+    /// `width`-sized table per scale, then one outer weight per `width` terms.
+    pub(crate) fn check(&self, eq: &Factors) -> Result<(), CudaError> {
+        let layout = (eq.width > 0 && eq.terms.is_multiple_of(eq.width))
+            .then(|| self.scales().len() * eq.width + eq.terms / eq.width);
+        if layout == Some(eq.values.len()) {
+            return Ok(());
+        }
+        Err(CudaError::Contract {
+            operation: "outer row factors",
+            violation: Violation::LengthMismatch {
+                from: eq.values.len(),
+                to: layout.unwrap_or_default(),
+            },
+        })
+    }
+}
+
 impl CudaOuter {
     fn rows<const N: usize>(
         &self,
         cycle: &[Scalar],
-        scales: &[Scalar],
+        kernel: RowKernel,
     ) -> Result<[Scalar; N], CudaError> {
         let (outer, inner) = cycle.split_at(cycle.len().div_ceil(2));
         let outer = EqPolynomial::evals(outer, None);
         let inner = EqPolynomial::evals(inner, None);
-        let factors = Factors::shards(&inner, &outer, scales, self.trace.workers());
+        let factors = Factors::shards(&inner, &outer, kernel.scales(), self.trace.workers());
         combine(
-            self.trace
-                .spartan(
-                    self.next
-                        .iter()
-                        .zip(factors)
-                        .map(|(&next, eq)| Scan::OuterRows {
-                            next,
-                            eq,
-                            uniskip: N == NODES,
-                        }),
-                )?,
+            self.trace.spartan(
+                self.next
+                    .iter()
+                    .zip(factors)
+                    .map(|(&next, eq)| Scan::OuterRows { next, eq, kernel }),
+            )?,
         )
     }
 }
@@ -120,17 +156,15 @@ impl OuterScanner<Scalar> for CudaOuter {
     ) -> Result<[Scalar; NODES], KernelError<Scalar>> {
         let radix = Scalar::from_u128(1 << 64);
         let first = Scalar::one() - stream;
-        self.rows(
-            cycle,
-            &[
-                first,
-                first * radix,
-                stream,
-                stream * radix,
-                stream * radix * radix,
-            ],
-        )
-        .map_err(device_error)
+        let scales = [
+            first,
+            first * radix,
+            stream,
+            stream * radix,
+            stream * radix * radix,
+        ];
+        self.rows(cycle, RowKernel::Uniskip(scales))
+            .map_err(device_error)
     }
 
     fn materialize(
@@ -173,9 +207,9 @@ impl OuterScanner<Scalar> for CudaOuter {
         self.trace.spartan_round(bind, pairs)
     }
 
-    fn openings(&self, cycle: &[Scalar]) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {
-        self.rows::<INPUTS>(cycle, &[Scalar::one(), Scalar::from_u128(1 << 64)])
-            .map(Vec::from)
+    fn openings(&self, cycle: &[Scalar]) -> Result<[Scalar; INPUTS], SumcheckKernelError<Scalar>> {
+        let scales = [Scalar::one(), Scalar::from_u128(1 << 64)];
+        self.rows(cycle, RowKernel::Openings(scales))
             .map_err(round_error)
     }
 }

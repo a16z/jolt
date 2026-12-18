@@ -348,14 +348,16 @@ the guest takes no advice, has no entry. Two implementations of a relation
 show as different entries only when they are different kernel types: the eager
 and streaming RAM RA virtualization factories build the same type, and
 `run.backend` and `run.streaming_families` tell such runs apart. The
-uni-skip fronts' `SpartanOuterUniskip::prepare` and
-`SpartanProductUniskip::prepare` entries name the implementation that
-prepared the front.
+`SpartanOuterUniskip::prepare` and `SpartanProductUniskip::prepare` entries
+name the `UniskipKernel` serving the uni-skip front instead, such as
+`OptimizedOuterUniskip` or, when the CUDA front is admitted, `CudaOuter`
+(`OptimizedProductUniskip` and `CudaProduct` for product).
 
-A CUDA slot or front also records `gang_size`, the total `plan_bytes` if a plan
-was formed, and `declined` on fallback. For example, a capacity decline
-names the CPU scanner in `kernel` and reports the requested and available
-bytes in `declined`. `devices` lists the descriptors in worker order.
+A CUDA slot also records `gang_size`, the total `plan_bytes` if a plan
+was formed, and `declined` on fallback. Spartan outer and product record them
+on both their uni-skip and remainder prepare spans. For example, a capacity
+decline names the CPU fallback in `kernel` and reports the requested and
+available bytes in `declined`. `devices` lists the descriptors in worker order.
 For an uploaded trace, `transfers` reports `host_to_device` and
 `device_to_host` counts, bytes and summed worker wall time in nanoseconds.
 `trace_upload_gbps` divides the physical trace bytes by the elapsed time of

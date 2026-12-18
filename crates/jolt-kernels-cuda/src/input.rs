@@ -18,10 +18,10 @@ use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, download, round_error, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS,
+    combine, download, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS,
 };
 use crate::shift::Shift;
-use crate::slot::{Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input.fatbin"));
@@ -93,6 +93,7 @@ pub(crate) struct InputRequest {
     pass: Pass,
     gamma: Scalar,
     pairs: usize,
+    gather: bool,
 }
 
 impl InstructionInputScanner<Scalar> for CudaInputScanner {
@@ -111,7 +112,13 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
             });
         }
         let pairs = inner.len() * outer.len() / workers;
-        let request = |pass| InputRequest { pass, gamma, pairs };
+        let gather = pairs <= HOST_PAIRS;
+        let request = |pass| InputRequest {
+            pass,
+            gamma,
+            pairs,
+            gather,
+        };
         let mut shards = if let Some(&r) = challenges.last() {
             self.0.input((0..workers).map(|_| request(Pass::Bind(r))))
         } else {
@@ -120,7 +127,7 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
                 .input(plans.into_iter().map(|plan| request(Pass::Native(plan))))
         }
         .map_err(round_error)?;
-        let dense = if pairs <= HOST_PAIRS {
+        let dense = if gather {
             let mut columns = std::array::from_fn(|_| Vec::with_capacity(2 * pairs * workers));
             for shard in &mut shards {
                 if shard.len() != TERMS + COLUMNS * 2 * pairs {
@@ -184,7 +191,12 @@ impl InputWorker {
         rows: &DeviceBuffer<u8>,
         request: InputRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
-        let InputRequest { pass, gamma, pairs } = request;
+        let InputRequest {
+            pass,
+            gamma,
+            pairs,
+            gather,
+        } = request;
         let stream = context.stream(Lane::Compute);
         let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
         let n = dimension(pairs)?;
@@ -289,7 +301,7 @@ impl InputWorker {
             )?;
         }
         let mut values = download(stream, &scratch.out, TERMS)?;
-        if pairs <= HOST_PAIRS {
+        if gather {
             let dense = self
                 .tables
                 .remove(&id)

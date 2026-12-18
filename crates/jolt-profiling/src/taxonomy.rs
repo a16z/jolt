@@ -62,14 +62,17 @@
 //! - `sumcheck_round` carries `round`,
 //! - `<Relation>::prepare` carries `kernel`, the type of the `SumcheckKernel`
 //!   it built; an absent optional member's span builds none and leaves the
-//!   field empty. `summary.json`'s `kernels` lists the `kernel` field of
+//!   field empty. `SpartanOuterUniskip::prepare` and
+//!   `SpartanProductUniskip::prepare` carry `kernel` too: the
+//!   `UniskipKernel::implementation` serving the front, which
+//!   `KernelContext::prepare_outer_uniskip` and
+//!   `KernelContext::prepare_product_uniskip` record for every backend.
+//!   `summary.json`'s `kernels` lists the `kernel` field of
 //!   every span whose tracing target starts with `jolt_`, so such a span uses
-//!   that field name for nothing else. A device slot also records
-//!   `gang_size`, then `plan_bytes` once it has a plan and `declined` when it
-//!   declines; `kernels` carries all three.
-//! - `SpartanOuterUniskip::prepare` and `SpartanProductUniskip::prepare`
-//!   carry `kernel`, the implementation that prepared the uni-skip front. A
-//!   device front records the same three slot fields.
+//!   that field name for nothing else. A device slot, and both prepare spans
+//!   of a paired CUDA uni-skip front and remainder, also record
+//!   `gang_size`, then `plan_bytes` once there is a plan and `declined` on a
+//!   decline; `kernels` carries all three.
 //!
 //! `summary.json`'s `devices` and `transfers` come from two events and one
 //! span's duration: a `cuda_device` event per worker carries its device
