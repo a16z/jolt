@@ -96,8 +96,6 @@ impl HotWorker {
         }
     }
 
-    // The lookup scan may precede bytecode validation, or follow it when
-    // instruction read RAF declined and bytecode was the first admitted slot.
     pub fn capture_pc(
         &mut self,
         stream: Stream<'_>,
