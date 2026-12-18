@@ -337,7 +337,7 @@ jq '.spans | to_entries | map(select(.value.instructions != null))
     | sort_by(-.value.instructions) | .[:10]
     | map({label: .key, count: .value.count, instructions: .value.instructions})' $S
 
-# The kernel type each batch member's prepare built
+# The kernel type each batch member's or uni-skip front's prepare built
 jq -r '.kernels[] | [.span, .kernel] | @tsv' $S
 ```
 
@@ -347,12 +347,17 @@ optional member that is absent from the proof, such as an advice phase when
 the guest takes no advice, has no entry. Two implementations of a relation
 show as different entries only when they are different kernel types: the eager
 and streaming RAM RA virtualization factories build the same type, and
-`run.backend` and `run.streaming_families` tell such runs apart.
+`run.backend` and `run.streaming_families` tell such runs apart. The
+`SpartanOuterUniskip::prepare` and `SpartanProductUniskip::prepare` entries
+name the `UniskipKernel` serving the uni-skip front instead, such as
+`OptimizedOuterUniskip` or, when the CUDA front is admitted, `CudaOuter`
+(`OptimizedProductUniskip` and `CudaProduct` for product).
 
 A CUDA slot also records `gang_size`, the total `plan_bytes` if a plan
-was formed, and `declined` on fallback. For example, a capacity decline
-names the CPU scanner in `kernel` and reports the requested and available
-bytes in `declined`. `devices` lists the descriptors in worker order.
+was formed, and `declined` on fallback. Spartan outer and product record them
+on both their uni-skip and remainder prepare spans. For example, a capacity
+decline names the CPU fallback in `kernel` and reports the requested and
+available bytes in `declined`. `devices` lists the descriptors in worker order.
 For an uploaded trace, `transfers` reports `host_to_device` and
 `device_to_host` counts, bytes and summed worker wall time in nanoseconds.
 `trace_upload_gbps` divides the physical trace bytes by the elapsed time of

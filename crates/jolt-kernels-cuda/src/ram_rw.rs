@@ -9,8 +9,8 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RamCell;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, round_error, RoundPlan, RoundScratch, TERMS, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 mod worker;

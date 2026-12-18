@@ -83,7 +83,7 @@ if ! "${nextest[@]}" -E "$gpu" >"$log" 2>&1; then
   exit 1
 fi
 grep -E '^ +(PASS|Summary) ' "$log" || cat "$log"
-for mode in zk akita; do
+for mode in zk akita field-inline; do
   echo "Kernel overlay ($mode)"
   if ! cargo nextest run -p jolt-kernels-cuda --features "cuda,$mode" --cargo-quiet -E "$gpu" >"$log" 2>&1; then
     cat "$log"

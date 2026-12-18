@@ -33,12 +33,17 @@ pub trait ProductScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     ) -> Result<[F; EXTENSION_SIZE], KernelError<F>>;
 
     /// One pair of column factors per cycle, including the constant tail.
+    /// The host binds `eq` once per round afterwards, so a scanner may plan
+    /// every round's split-eq tables from it.
     fn materialize(
         &self,
         weights: [F; 4],
         eq: &GruenSplitEqPolynomial<F>,
     ) -> Result<(), KernelError<F>>;
 
+    /// Bind the preceding challenge if present, then reduce over pairs
+    /// weighted by `eq` from materialize, bound by every challenge so far.
+    /// `pairs` is its current `e_in * e_out` count.
     fn round(
         &self,
         bind: Option<F>,
