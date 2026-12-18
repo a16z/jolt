@@ -12,9 +12,11 @@ use jolt_verifier::stages::stage6b::ram_ra_virtualization::RamRaVirtualization;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::VirtualKernels;
-use crate::hot::Hot;
+use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
-use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
+use crate::one_hot::{
+    self, Kernels, Layout, Shape, Tables, GATHER_PAIRS, INSTRUCTION_BYTES, RAM_BYTES,
+};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{RoundPlan, RoundScratch, THREADS};
@@ -56,7 +58,7 @@ impl DeviceKernel<Instruction> for CudaInstructionRa {
         {
             return Err(Decline::UnsupportedShape("instruction RA virtualization"));
         }
-        admit::<Self>(cx, shape, dims.log_t(), Lookup::bytes)
+        admit::<Self>(cx, shape, dims.log_t())
     }
 
     fn prepare(
@@ -115,7 +117,7 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
         if !(1..=MAX_RAM_FACTORS).contains(&shape.ram) {
             return Err(Decline::UnsupportedShape("RAM RA virtualization degree"));
         }
-        admit::<Self>(cx, shape, inputs.relation.dimensions().log_t(), Hot::bytes)
+        admit::<Self>(cx, shape, inputs.relation.dimensions().log_t())
     }
 
     fn prepare(
@@ -137,25 +139,26 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
     }
 }
 
-fn admit<S: Family>(
-    cx: PlanContext,
+fn layout<S: Family>(shape: Shape, local: usize) -> Result<Layout, Decline> {
+    shape.plan(local, 0, S::BYTES)
+}
+
+pub(crate) fn cycle_fields<S: Family>(
     shape: Shape,
     log_t: usize,
-    source_bytes: fn(usize) -> usize,
-) -> Result<Plan, Decline> {
+    workers: usize,
+) -> Result<usize, Decline> {
+    let layout = layout::<S>(shape, (1usize << log_t) / workers)?;
+    Ok(layout.fields() + RoundScratch::fields_for(log_t, workers, S::factors(shape) + 1))
+}
+
+fn admit<S: Family>(cx: PlanContext, shape: Shape, log_t: usize) -> Result<Plan, Decline> {
     let cycles = cx.rows.cycles();
     if log_t > 32 || cycles != 1usize << log_t {
         return Err(Decline::UnsupportedShape("RA virtualization domain"));
     }
-    let local = cycles / cx.workers;
-    let layout = shape.plan(local)?;
-    let fields =
-        layout.fields() + RoundScratch::fields_for(log_t, cx.workers, S::factors(shape) + 1);
-    let physical = cx.rows.physical_cycles();
-    cx.trace_with(|worker| {
-        let live = physical.saturating_sub(worker * local).min(local);
-        source_bytes(live) + fields * size_of::<Device>()
-    })
+    let fields = cycle_fields::<S>(shape, log_t, cx.workers)?;
+    cx.one_hot(S::SOURCE, fields * size_of::<Device>())
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -174,7 +177,7 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
     ) -> Result<(), KernelError<Scalar>> {
         let workers = self.trace.workers();
         let shape = self.shape;
-        let layout = shape.plan(self.trace.cycles / workers).map_err(|_| {
+        let layout = layout::<S>(shape, self.trace.cycles / workers).map_err(|_| {
             KernelError::InvariantViolation {
                 reason: "invalid admitted RA shape",
             }
@@ -226,7 +229,10 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
     }
 }
 
-trait Family: MaybeAllocative + Send + Sync + 'static {
+pub(crate) trait Family: MaybeAllocative + Send + Sync + 'static {
+    const BYTES: usize;
+    const SOURCE: HotSource;
+
     fn factors(shape: Shape) -> usize;
 
     fn wave(
@@ -237,6 +243,9 @@ trait Family: MaybeAllocative + Send + Sync + 'static {
 }
 
 impl Family for CudaInstructionRa {
+    const BYTES: usize = INSTRUCTION_BYTES;
+    const SOURCE: HotSource = HotSource::Lookup;
+
     fn factors(_: Shape) -> usize {
         QUARTIC
     }
@@ -251,6 +260,9 @@ impl Family for CudaInstructionRa {
 }
 
 impl Family for CudaRamRaVirtualization {
+    const BYTES: usize = RAM_BYTES;
+    const SOURCE: HotSource = HotSource::Addresses;
+
     fn factors(shape: Shape) -> usize {
         shape.ram
     }

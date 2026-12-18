@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
+use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Ring;
 use jolt_kernels::__device::SpartanRound;
 use jolt_kernels::SumcheckKernelError;
@@ -12,7 +12,8 @@ use crate::abi::{OuterKernels, ProductKernels};
 use crate::outer::RowKernel;
 use crate::resident::ResidentTrace;
 use crate::rounds::{
-    combine, download, upload, Buffer, Factors, RoundPlan, RoundScratch, HOST_PAIRS, THREADS,
+    combine, dense_rows, download, upload, BindPrefix, Buffer, Factors, RoundPlan, RoundScratch,
+    HOST_PAIRS, THREADS,
 };
 use crate::slot::round_error;
 use crate::uniskip::Next;
@@ -24,28 +25,88 @@ impl Next {
     }
 }
 
+// Product keeps one [L,R] row per cycle plus a half-size bind target.
+// Outer has two streams, with twice the budget and the same prefix depth.
+const PRODUCT_BYTES: usize = 3 << 30;
+
+pub(crate) fn dense_cycles(local: usize) -> usize {
+    local.min(dense_rows(2, PRODUCT_BYTES))
+}
+
+pub(crate) enum Source {
+    Outer(Arc<[[Scalar; 8]]>),
+    Product(Arc<[Scalar; 5]>),
+}
+
+struct Prefix {
+    source: Source,
+    next: Next,
+    point: BindPrefix,
+}
+
+impl Prefix {
+    fn coefficients(
+        &mut self,
+        stream: Stream<'_>,
+        spare: &mut Buffer,
+        bind: Option<Scalar>,
+    ) -> Result<u32, CudaError> {
+        let mut combined = Vec::new();
+        let (width, values) = if let Some(r) = bind {
+            self.point.bind(r);
+            let eq = self.point.weights();
+            match &self.source {
+                // The low bit selects a stream. Fold it into both limbs
+                // of the left and right forms for each cycle offset.
+                Source::Outer(forms) => {
+                    for &[lo, hi] in eq.as_chunks::<2>().0 {
+                        for row in forms.iter() {
+                            let (left, right) = row.split_at(4);
+                            combined.extend(left.iter().zip(right).map(|(&a, &b)| lo * a + hi * b));
+                        }
+                    }
+                }
+                Source::Product(forms) => {
+                    for &weight in &eq {
+                        combined.extend(forms.iter().map(|&x| weight * x));
+                    }
+                }
+            }
+            (eq.len(), combined.as_slice())
+        } else {
+            let weights = match &self.source {
+                Source::Outer(w) => w.as_flattened(),
+                Source::Product(w) => w.as_slice(),
+            };
+            (1, weights)
+        };
+        let bits = values
+            .iter()
+            .copied()
+            .map(AbiType::to_device)
+            .collect::<Vec<_>>();
+        // The half-size destination is idle until the first dense bind.
+        spare.copy_in(stream, 0, &bits)?;
+        Ok(width as u32)
+    }
+}
+
 pub(crate) enum Scan {
     OuterRows {
         next: Next,
         eq: Factors,
         kernel: RowKernel,
     },
-    OuterTables {
+    Prepare {
         next: Next,
         local: usize,
         plan: RoundPlan,
-        weights: Arc<[Scalar]>,
+        source: Source,
     },
     ProductUniskip {
         next: Next,
         eq: Factors,
         weights: Arc<[[Scalar; 5]; 2]>,
-    },
-    ProductTables {
-        next: Next,
-        local: usize,
-        plan: RoundPlan,
-        weights: Arc<[Scalar; 5]>,
     },
     ProductFold {
         next: Next,
@@ -93,7 +154,12 @@ pub(crate) struct SpartanWorker {
 struct Tables {
     data: Buffer,
     spare: Buffer,
-    scratch: Option<RoundScratch>,
+    rounds: Option<Rounds>,
+}
+
+struct Rounds {
+    scratch: RoundScratch,
+    prefix: Option<Prefix>,
 }
 
 impl SpartanWorker {
@@ -123,29 +189,6 @@ impl SpartanWorker {
         let _ = self.tables.remove(&id);
     }
 
-    fn reserved(&mut self, id: u64, pairs: usize) -> Result<(Buffer, Buffer), CudaError> {
-        let Some(Tables {
-            data,
-            spare,
-            scratch: None,
-        }) = self.tables.remove(&id)
-        else {
-            return Err(CudaError::Contract {
-                operation: "Spartan table reservation",
-                violation: Violation::MissingAllocation,
-            });
-        };
-        for (from, to) in [(data.len(), 4 * pairs), (spare.len(), 2 * pairs)] {
-            if from != to {
-                return Err(CudaError::Contract {
-                    operation: "Spartan table reservation",
-                    violation: Violation::LengthMismatch { from, to },
-                });
-            }
-        }
-        Ok((data, spare))
-    }
-
     #[expect(
         unsafe_code,
         reason = "typed launches over admitted row and factor dimensions"
@@ -165,7 +208,7 @@ impl SpartanWorker {
                 (eq.terms, kernel.columns())
             }
             Scan::Round { pairs, .. } => (*pairs, 0),
-            Scan::OuterTables { local, .. } | Scan::ProductTables { local, .. } => (*local, 0),
+            Scan::Prepare { local, .. } => (*local, 0),
             Scan::ProductUniskip { eq, .. } => (eq.terms, 2),
             Scan::ProductFold { high, .. } => (*high, 0),
         };
@@ -200,8 +243,8 @@ impl SpartanWorker {
             Scan::OuterRows {
                 kernel: RowKernel::Uniskip(_),
                 ..
-            } => Some(terms),
-            Scan::ProductUniskip { .. } => Some(terms / 2),
+            } => Some(dense_cycles(terms)),
+            Scan::ProductUniskip { .. } => Some(dense_cycles(terms) / 2),
             _ => None,
         };
         match scan {
@@ -243,38 +286,42 @@ impl SpartanWorker {
                     }
                 }
             }
-            Scan::OuterTables {
+            Scan::Prepare {
                 next,
-                weights,
+                source,
                 plan,
-                ..
+                local,
             } => {
-                let scratch = RoundScratch::new(stream, plan, terms)?;
-                let coefficients = upload(stream, &weights)?;
-                let (mut data, spare) = self.reserved(id, terms)?;
-                // SAFETY: materialize checks the full coefficient count.
-                // live bounds the trace and each thread writes four entries.
-                unsafe {
-                    self.outer.outer_tables.launch(
-                        stream,
-                        grid,
-                        rows,
-                        live,
-                        next.upc,
-                        next.bits,
-                        n,
-                        &coefficients,
-                        &mut data,
-                    )?;
+                let Some(tables) = self.tables.get_mut(&id).filter(|t| t.rounds.is_none()) else {
+                    return Err(CudaError::Contract {
+                        operation: "Spartan table reservation",
+                        violation: Violation::MissingAllocation,
+                    });
+                };
+                let dense = dense_cycles(local);
+                let (pairs, dense) = match source {
+                    Source::Outer(_) => (local, dense),
+                    Source::Product(_) => (local / 2, dense / 2),
+                };
+                for (from, to) in [
+                    (tables.data.len(), 4 * dense),
+                    (tables.spare.len(), 2 * dense),
+                ] {
+                    if from != to {
+                        return Err(CudaError::Contract {
+                            operation: "Spartan table reservation",
+                            violation: Violation::LengthMismatch { from, to },
+                        });
+                    }
                 }
-                let _ = self.tables.insert(
-                    id,
-                    Tables {
-                        data,
-                        spare,
-                        scratch: Some(scratch),
-                    },
-                );
+                tables.rounds = Some(Rounds {
+                    scratch: RoundScratch::new(stream, plan, pairs)?,
+                    prefix: Some(Prefix {
+                        next,
+                        source,
+                        point: BindPrefix::default(),
+                    }),
+                });
                 return Ok(Vec::new());
             }
             Scan::ProductUniskip { next, eq, weights } => {
@@ -298,39 +345,6 @@ impl SpartanWorker {
                         &mut partials,
                     )?;
                 }
-            }
-            Scan::ProductTables {
-                next,
-                weights,
-                plan,
-                ..
-            } => {
-                let scratch = RoundScratch::new(stream, plan, terms / 2)?;
-                let coefficients = upload(stream, weights.as_slice())?;
-                let (mut data, spare) = self.reserved(id, terms / 2)?;
-                // SAFETY: live bounds the row reads, weights has five
-                // entries and each of n threads writes two disjoint elements.
-                unsafe {
-                    self.product.product_tables.launch(
-                        stream,
-                        grid,
-                        rows,
-                        live,
-                        next.noop(),
-                        n,
-                        &coefficients,
-                        &mut data,
-                    )?;
-                }
-                let _ = self.tables.insert(
-                    id,
-                    Tables {
-                        data,
-                        spare,
-                        scratch: Some(scratch),
-                    },
-                );
-                return Ok(Vec::new());
             }
             Scan::ProductFold { next, eq, high } => {
                 let weights = upload(stream, &eq)?;
@@ -356,7 +370,7 @@ impl SpartanWorker {
                 let Some(Tables {
                     data,
                     spare,
-                    scratch: Some(scratch),
+                    rounds: Some(Rounds { scratch, prefix }),
                 }) = self.tables.get_mut(&id)
                 else {
                     return Err(CudaError::Contract {
@@ -365,29 +379,83 @@ impl SpartanWorker {
                     });
                 };
                 let eq = scratch.next(terms, bind.is_some())?;
-                // SAFETY: the pair count check bounds the reads and each
-                // bind halves it, so spare fits 4*terms. The buffers are
-                // disjoint. RoundPlan stored this level's 2^log_width inner
-                // and terms >> log_width outer weights at eq.inner and
-                // eq.outer. Each block emits three partials, and partials
-                // was sized for the first and largest round.
-                unsafe {
-                    self.outer.outer_round.launch(
-                        stream,
-                        grid,
-                        data,
-                        n,
-                        u32::from(bind.is_some()),
-                        bind.unwrap_or_default(),
-                        spare,
-                        &scratch.weights,
-                        eq.log_width,
-                        eq.inner,
-                        eq.outer,
-                        &mut scratch.partials,
-                    )?;
-                }
-                if bind.is_some() {
+                if let Some(front) = prefix {
+                    let write = data.len() == 4 * terms;
+                    let width = front.coefficients(stream, spare, bind)?;
+                    let next = front.next;
+                    // SAFETY: local is a power of two below 2^32, so the
+                    // prefix width through the first write is at most 64.
+                    // materialize checks the wire count. coefficients packs
+                    // one scaled row per offset. live bounds all trace reads.
+                    // RoundScratch::next validates the pair and factor ranges.
+                    unsafe {
+                        match front.source {
+                            Source::Outer(_) => self.outer.outer_tables.launch(
+                                stream,
+                                grid,
+                                rows,
+                                live,
+                                next.upc,
+                                next.bits,
+                                n,
+                                spare,
+                                width,
+                                u32::from(write),
+                                data,
+                                &scratch.weights,
+                                eq.log_width,
+                                eq.inner,
+                                eq.outer,
+                                &mut scratch.partials,
+                            )?,
+                            Source::Product(_) => self.product.product_tables.launch(
+                                stream,
+                                grid,
+                                rows,
+                                live,
+                                next.noop(),
+                                n,
+                                spare,
+                                width,
+                                u32::from(write),
+                                data,
+                                &scratch.weights,
+                                eq.log_width,
+                                eq.inner,
+                                eq.outer,
+                                &mut scratch.partials,
+                            )?,
+                        }
+                    }
+                    if write {
+                        *prefix = None;
+                    }
+                } else {
+                    let r = bind.ok_or(CudaError::Contract {
+                        operation: "Spartan dense bind",
+                        violation: Violation::MissingAllocation,
+                    })?;
+                    // SAFETY: each bind halves the previous pair count.
+                    // The prefix initialized data and spare fits 4*terms.
+                    // RoundPlan stored this level's 2^log_width inner and
+                    // terms >> log_width outer weights at eq.inner and
+                    // eq.outer. Each block emits three partials, and partials
+                    // was sized for the first and largest round.
+                    unsafe {
+                        self.outer.outer_round.launch(
+                            stream,
+                            grid,
+                            data,
+                            n,
+                            r,
+                            spare,
+                            &scratch.weights,
+                            eq.log_width,
+                            eq.inner,
+                            eq.outer,
+                            &mut scratch.partials,
+                        )?;
+                    }
                     std::mem::swap(data, spare);
                 }
                 if terms <= HOST_PAIRS {
@@ -411,7 +479,7 @@ impl SpartanWorker {
                 Tables {
                     data,
                     spare,
-                    scratch: None,
+                    rounds: None,
                 },
             );
         }

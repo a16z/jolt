@@ -19,7 +19,8 @@ use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, download, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS,
+    combine, dense_rows, download, BindPrefix, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, TERMS,
+    THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -27,6 +28,10 @@ use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input.fatbin"));
 const COLUMNS: usize = 10;
+
+fn dense_limit() -> usize {
+    dense_rows(COLUMNS, 8 << 30)
+}
 
 pub(crate) struct Input;
 type Relation = InstructionInput<Scalar>;
@@ -54,7 +59,8 @@ impl DeviceKernel<Relation> for Input {
                 "instruction input grid does not fit",
             ));
         }
-        let tables = COLUMNS * (local / 2 + local / 4);
+        let rows = (local / 2).min(dense_limit());
+        let tables = COLUMNS * (rows + rows / 2);
         let reduction = RoundScratch::fields(log_t, cx.workers);
         // Stage 3 serializes scans, but both input buffers survive between
         // rounds. At each fold the preceding round had one pair per high index.
@@ -162,10 +168,7 @@ pub(crate) struct InputWorker {
 
 struct Tables {
     scratch: RoundScratch,
-    dense: Option<Dense>,
-}
-
-struct Dense {
+    prefix: Option<BindPrefix>,
     data: Buffer,
     spare: Buffer,
 }
@@ -211,7 +214,9 @@ impl InputWorker {
                     id,
                     Tables {
                         scratch,
-                        dense: None,
+                        prefix: Some(BindPrefix::default()),
+                        data: Buffer::alloc(stream, COLUMNS * pairs.min(dense_limit()))?,
+                        spare: Buffer::alloc(stream, COLUMNS * pairs.min(dense_limit()) / 2)?,
                     },
                 );
                 None
@@ -224,7 +229,7 @@ impl InputWorker {
         })?;
         let scratch = &mut tables.scratch;
         let eq = scratch.next(pairs, bind.is_some())?;
-        match (bind, &mut tables.dense) {
+        match (bind, &mut tables.prefix) {
             (None, _) => {
                 // SAFETY: live bounds all row reads, including a padded odd row.
                 unsafe {
@@ -244,13 +249,11 @@ impl InputWorker {
                     )?;
                 }
             }
-            (Some(bind), slot @ None) => {
-                let dense = slot.insert(Dense {
-                    data: Buffer::alloc(stream, COLUMNS * 2 * pairs)?,
-                    spare: Buffer::alloc(stream, COLUMNS * pairs)?,
-                });
-                // SAFETY: live bounds row reads. Each thread writes a unique
-                // pair in each of the ten columns.
+            (Some(bind), Some(prefix)) => {
+                let width = prefix.advance(stream, &mut tables.spare, bind)?;
+                let store = 2 * pairs <= dense_limit();
+                // SAFETY: live bounds the original rows. Only a window wider
+                // than two reads the weights just copied into spare.
                 unsafe {
                     self.kernels.input_first.launch(
                         stream,
@@ -265,19 +268,25 @@ impl InputWorker {
                         eq.outer,
                         gamma,
                         bind,
-                        &mut dense.data,
+                        &tables.spare,
+                        width,
+                        u32::from(store),
+                        &mut tables.data,
                         &mut scratch.partials,
                     )?;
                 }
+                if store {
+                    tables.prefix = None;
+                }
             }
-            (Some(bind), Some(dense)) => {
+            (Some(bind), None) => {
                 // SAFETY: The prior round wrote 4*pairs rows. The spare
                 // buffer fits half that many, and never aliases the source.
                 unsafe {
                     self.kernels.input_bind.launch(
                         stream,
                         grid,
-                        &dense.data,
+                        &tables.data,
                         n,
                         &scratch.weights,
                         eq.log_width,
@@ -285,11 +294,11 @@ impl InputWorker {
                         eq.outer,
                         gamma,
                         bind,
-                        &mut dense.spare,
+                        &mut tables.spare,
                         &mut scratch.partials,
                     )?;
                 }
-                std::mem::swap(&mut dense.data, &mut dense.spare);
+                std::mem::swap(&mut tables.data, &mut tables.spare);
             }
         }
         // SAFETY: one full-warp block per term, each reading blocks partials.
@@ -304,15 +313,11 @@ impl InputWorker {
         }
         let mut values = download(stream, &scratch.out, TERMS)?;
         if gather {
-            let dense = self
-                .tables
-                .remove(&id)
-                .and_then(|tables| tables.dense)
-                .ok_or(CudaError::Contract {
-                    operation: "instruction input gather",
-                    violation: Violation::MissingAllocation,
-                })?;
-            values.extend(download(stream, &dense.data, COLUMNS * 2 * pairs)?);
+            let tables = self.tables.remove(&id).ok_or(CudaError::Contract {
+                operation: "instruction input gather",
+                violation: Violation::MissingAllocation,
+            })?;
+            values.extend(download(stream, &tables.data, COLUMNS * 2 * pairs)?);
         }
         Ok(values)
     }

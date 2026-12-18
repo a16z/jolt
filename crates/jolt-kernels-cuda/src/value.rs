@@ -18,7 +18,9 @@ use crate::prefix::dimension;
 use crate::ram::{address_eq_fields, address_eq_weights, address_log_width};
 use crate::reg_rw::RegWorker;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, download, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
+use crate::rounds::{
+    combine, dense_rows, download, upload, BindPrefix, Buffer, HOST_PAIRS, TERMS, THREADS,
+};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -31,6 +33,11 @@ type Kernels = ValueKernels<Scalar>;
 type Device = <Scalar as AbiType>::Device;
 const FIRST_TERMS: usize = TERMS + 1;
 const GATHER_ROWS: usize = 64;
+
+// Value tables overlap RW in stage 4 and read-RAF in stage 5.
+fn dense_len(live: usize) -> usize {
+    live.div_ceil(2).min(dense_rows(2, 1 << 30))
+}
 
 fn partial_fields(live: usize) -> usize {
     (FIRST_TERMS * blocks(live)).max(3 * GATHER_ROWS)
@@ -45,7 +52,8 @@ fn lt_fields(high: usize, low: usize) -> usize {
 }
 
 fn table_fields(live: usize) -> [usize; 2] {
-    [2 * live.div_ceil(2), 2 * live.div_ceil(4)]
+    let len = dense_len(live);
+    [2 * len, 2 * len.div_ceil(2)]
 }
 
 fn plan_value(cx: PlanContext, log_t: usize, address: usize) -> Result<Plan, Decline> {
@@ -256,6 +264,7 @@ pub(crate) struct ValWorker {
 }
 
 struct Native {
+    prefix: BindPrefix,
     address: Buffer,
     selector: Selector,
 }
@@ -374,6 +383,7 @@ impl ValWorker {
                     return Err(size_error(rows, u32::MAX as usize));
                 }
                 let native = Native {
+                    prefix: BindPrefix::default(),
                     address: upload(stream, &weights)?,
                     selector,
                 };
@@ -518,13 +528,17 @@ impl Tables {
         let bound = self.live.div_ceil(2);
         let grid = Grid::new(dimension(blocks(bound.max(gather)))?, THREADS);
         let live = dimension(self.live)?;
-        // SAFETY: each bind writes ceil(live/2) rows in a separate buffer
-        // and the rows shrink monotonically. The first bind reads the same
-        // rows, address weights and rd as the native launch, which
-        // validated every address. Gather writes three fields per row,
-        // including padding, in the reserved partials buffer.
+        // SAFETY: the first bind reads the same rows, address weights and
+        // rd as the native launch, which validated every address. Each
+        // window produces one row, stored only once it fits, and later
+        // binds write ceil(live/2) rows in a separate buffer. Gather writes
+        // three fields per row, including padding, in the reserved
+        // partials buffer.
         unsafe {
-            if let Some(native) = self.native.take() {
+            if let Some(native) = self.native.as_mut() {
+                let physical = dimension(trace.len() / size_of::<JoltTraceRow>())?;
+                let width = native.prefix.advance(stream, &mut self.spare, r)?;
+                let store = 2 * bound <= self.data.len();
                 match &native.selector {
                     Selector::Ram {
                         lowest,
@@ -534,7 +548,7 @@ impl Tables {
                         stream,
                         grid,
                         trace,
-                        live,
+                        physical,
                         *lowest,
                         *words,
                         &native.address,
@@ -544,6 +558,9 @@ impl Tables {
                         log_low,
                         stride,
                         r,
+                        &self.spare,
+                        width,
+                        u32::from(store),
                         dimension(gather)?,
                         &mut self.data,
                         &mut self.partials,
@@ -552,7 +569,7 @@ impl Tables {
                         stream,
                         grid,
                         trace,
-                        live,
+                        physical,
                         rd,
                         dimension(REGISTERS)?,
                         &native.address,
@@ -561,10 +578,16 @@ impl Tables {
                         log_low,
                         stride,
                         r,
+                        &self.spare,
+                        width,
+                        u32::from(store),
                         dimension(gather)?,
                         &mut self.data,
                         &mut self.partials,
                     )?,
+                }
+                if store {
+                    self.native = None;
                 }
             } else {
                 kernels.val_bind.launch(

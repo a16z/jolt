@@ -31,15 +31,24 @@ struct Operand {
     F flag, value;
 };
 
-template <class F>
-__device__ Operand<F> bind_native(const TraceRow *rows, uint64_t live, unsigned shift,
-                                  uint64_t pair, unsigned column, F lo, F hi) {
-    Native a = native(rows, live, shift, 2 * pair, column);
-    Native b = native(rows, live, shift, 2 * pair + 1, column);
-    jolt::SmallScalarAccumulator<F> value{};
-    value.add_product(a.negative ? -lo : lo, a.value);
-    value.add_product(b.negative ? -hi : hi, b.value);
-    return {(a.selected ? lo : F{}) + (b.selected ? hi : F{}), value.reduce()};
+template <unsigned Count, class F>
+__device__ void bind_native(const TraceRow *rows, uint64_t live, unsigned shift,
+                            uint64_t pair, unsigned start, F lo, F hi, const F *weights,
+                            unsigned width, Operand<F> (&out)[Count]) {
+    const uint64_t base = pair * width;
+    jolt::SmallScalarAccumulator<F> values[Count]{};
+    F flags[Count]{};
+    for (unsigned k = 0; k < width; ++k) {
+        const F weight = width == 2 ? (k ? hi : lo) : weights[k];
+#pragma unroll
+        for (unsigned j = 0; j < Count; ++j) {
+            const Native a = native(rows, live, shift, base + k, start + j);
+            values[j].add_product(a.negative ? -weight : weight, a.value);
+            if (a.selected) flags[j] = flags[j] + weight;
+        }
+    }
+#pragma unroll
+    for (unsigned j = 0; j < Count; ++j) out[j] = {flags[j], values[j].reduce()};
 }
 
 template <class F>
@@ -88,7 +97,7 @@ __device__ void first_samples(const uint8_t *bytes, uint64_t live, unsigned shif
 
 template <bool First, class F>
 __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift,
-                             const F *data, unsigned pairs, jolt::RoundEq<F> eq,
+                             const F *data, unsigned width, unsigned pairs, jolt::RoundEq<F> eq,
                              F gamma, F bind, F *out, F *partials) {
     const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = 2ull * pairs;
@@ -96,31 +105,45 @@ __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift
     if (i < pairs) {
         const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
         const F lo = F::from_u64(1) - bind;
+        // The larger field exceeds the register budget with all five
+        // operands live together.
+        constexpr unsigned Count = F::LIMBS == 2 ? 5 : 1;
 #pragma unroll 1
-        for (unsigned j = 0; j < 5; ++j) {
-            if (j == 2) {
-                zero = gamma * zero;
-                leading = gamma * leading;
-                one = gamma * one;
-            }
-            Operand<F> a, b;
+        for (unsigned start = 0; start < 5; start += Count) {
+            [[maybe_unused]] Operand<F> left[Count], right[Count];
             if constexpr (First) {
-                a = bind_native(rows, live, shift, 2 * i, j, lo, bind);
-                b = bind_native(rows, live, shift, 2 * i + 1, j, lo, bind);
-            } else {
-                const F *flags = data + 4 * j * stride + 4 * i;
-                const F *values = flags + 2 * stride;
-                a = {bind_pair(flags, bind), bind_pair(values, bind)};
-                b = {bind_pair(flags + 2, bind), bind_pair(values + 2, bind)};
+                bind_native<Count>(rows, live, shift, 2 * i, start, lo, bind, data, width, left);
+                bind_native<Count>(rows, live, shift, 2 * i + 1, start, lo, bind, data, width, right);
             }
-            F *column = out + 2 * j * stride + 2 * i;
-            column[0] = a.flag;
-            column[1] = b.flag;
-            column[stride] = a.value;
-            column[stride + 1] = b.value;
-            zero = zero + a.flag * a.value;
-            leading = leading + (b.flag - a.flag) * (b.value - a.value);
-            one = one + b.flag * b.value;
+#pragma unroll
+            for (unsigned k = 0; k < Count; ++k) {
+                const unsigned j = start + k;
+                if (j == 2) {
+                    zero = gamma * zero;
+                    leading = gamma * leading;
+                    one = gamma * one;
+                }
+                Operand<F> a, b;
+                if constexpr (First) {
+                    a = left[k];
+                    b = right[k];
+                } else {
+                    const F *flags = data + 4 * j * stride + 4 * i;
+                    const F *values = flags + 2 * stride;
+                    a = {bind_pair(flags, bind), bind_pair(values, bind)};
+                    b = {bind_pair(flags + 2, bind), bind_pair(values + 2, bind)};
+                }
+                if (out) {
+                    F *column = out + 2 * j * stride + 2 * i;
+                    column[0] = a.flag;
+                    column[1] = b.flag;
+                    column[stride] = a.value;
+                    column[stride + 1] = b.value;
+                }
+                zero = zero + a.flag * a.value;
+                leading = leading + (b.flag - a.flag) * (b.value - a.value);
+                one = one + b.flag * b.value;
+            }
         }
     }
     sample(zero, leading, one, eq, pairs, i, partials);
@@ -139,15 +162,16 @@ __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift
     extern "C" __global__ void input_first__##suffix(                                   \
         const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,             \
         const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                \
-        F gamma, F bind, F *out, F *partials) {                                         \
-        bind_samples<true, F>(rows, live, shift, nullptr, pairs,                        \
+        F gamma, F bind, const F *weights, unsigned width, unsigned store,              \
+        F *out, F *partials) {                                                          \
+        bind_samples<true, F>(rows, live, shift, weights, width, pairs,                 \
                               jolt::RoundEq<F>{eq + inner, eq + outer, log_width},      \
-                              gamma, bind, out, partials);                              \
+                              gamma, bind, store ? out : nullptr, partials);            \
     }                                                                                   \
     extern "C" __global__ void input_bind__##suffix(                                    \
         const F *data, uint32_t pairs, const F *eq, uint32_t log_width,                 \
         uint32_t inner, uint32_t outer, F gamma, F bind, F *out, F *partials) {         \
-        bind_samples<false>(nullptr, 0, 0, data, pairs,                                 \
+        bind_samples<false>(nullptr, 0, 0, data, 2, pairs,                              \
                             jolt::RoundEq<F>{eq + inner, eq + outer, log_width},        \
                             gamma, bind, out, partials);                                \
     }                                                                                   \

@@ -3,7 +3,8 @@
 #include <jolt/field/bn254_fr.cuh>
 #include <jolt/field/fp128.cuh>
 
-extern "C" __global__ void bytecode_coefficients__bn254_fr(uint8_t const*, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*);
+extern "C" __global__ void bytecode_bind_factors__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*);
+extern "C" __global__ void bytecode_factored__bn254_fr(uint32_t const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, jolt::Bn254Fr const*, jolt::Bn254Fr*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, uint32_t, uint8_t const*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*);
 extern "C" __global__ void bytecode_cycle__bn254_fr(uint32_t const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, jolt::Bn254Fr const*, jolt::Bn254Fr*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, jolt::Bn254Fr*, jolt::Bn254Fr*);
 extern "C" __global__ void bytecode_clear__bn254_fr(uint64_t*, uint32_t);
 extern "C" __global__ void bytecode_push__bn254_fr(uint8_t const*, uint32_t const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint64_t*);
@@ -11,7 +12,8 @@ extern "C" __global__ void bytecode_terms__bn254_fr(uint32_t const*, uint32_t, u
 extern "C" __global__ void bytecode_sample__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr*);
 extern "C" __global__ void bytecode_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void bytecode_finish__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*);
-extern "C" __global__ void bytecode_coefficients__fp128(uint8_t const*, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128*);
+extern "C" __global__ void bytecode_bind_factors__fp128(jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128*);
+extern "C" __global__ void bytecode_factored__fp128(uint32_t const*, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128 const*, jolt::Fp128*, uint32_t, uint32_t, uint32_t, jolt::Fp128, uint32_t, uint8_t const*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128*);
 extern "C" __global__ void bytecode_cycle__fp128(uint32_t const*, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128 const*, jolt::Fp128*, uint32_t, uint32_t, uint32_t, jolt::Fp128, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128*, jolt::Fp128*);
 extern "C" __global__ void bytecode_clear__fp128(uint64_t*, uint32_t);
 extern "C" __global__ void bytecode_push__fp128(uint8_t const*, uint32_t const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint64_t*);

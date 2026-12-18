@@ -13,30 +13,17 @@ use jolt_verifier::stages::stage2::product_remainder::{
     product_remainder_input_values_from_uniskip_output, ProductRemainder,
 };
 use jolt_verifier::stages::stage2::product_uniskip::ProductUniskipInputClaims;
+use jolt_witness::TraceBackend;
 
-use super::{check_instruction, check_rounds, fixture, instruction_row, trace_backend};
+use super::{
+    cap_dense_rows, check_instruction, check_rounds, fixture, instruction_row, trace_backend,
+};
 use crate::product::CudaProduct;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
 #[test]
 fn product_uniskip_rounds_and_openings_match_reference() {
-    let mut backend = CudaBackend::new(CudaConfig {
-        devices: vec![0, 0],
-        policy: Policy::Fallback,
-        ..Default::default()
-    })
-    .unwrap();
-    let reference: &dyn UniskipKernel<
-        Scalar,
-        ProductRemainder<Scalar>,
-        ProductUniskipUpstream<Scalar>,
-    > = &ReferenceBackend;
     let log_t = 11;
-    let mut tau: Vec<_> = (0..log_t)
-        .map(|i| Scalar::from_u64(13 * i as u64 + 37))
-        .collect();
-    let high = Scalar::from_u64(71);
-    let r = Scalar::from_u64(89);
     // Branches, negative right inputs and ShiftData carries above bit 63.
     let all_tags = Kind::ALL
         .iter()
@@ -49,17 +36,47 @@ fn product_uniskip_rounds_and_openings_match_reference() {
         .cycle()
         .take(1733)
         .collect();
-    for (witness, product_gpu, instruction_gpu, low) in [
-        (fixture(log_t, 1024), true, false, 0),
-        (fixture(log_t, 1733), false, true, 167),
-        (fixture(log_t, 1733), true, true, 167),
-        (
-            trace_backend(log_t, all_tags, BytecodePreprocessing::default()),
-            true,
-            false,
-            167,
-        ),
-    ] {
+    check_product(
+        log_t,
+        [
+            (fixture(log_t, 1024), true, false, 0),
+            (fixture(log_t, 1733), false, true, 167),
+            (fixture(log_t, 1733), true, true, 167),
+            (
+                trace_backend(log_t, all_tags, BytecodePreprocessing::default()),
+                true,
+                false,
+                167,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn product_tables_deferred_to_width_64_match_reference() {
+    // 512-cycle tables write at prefix width 64 for 2^15 cycles per worker.
+    cap_dense_rows(512);
+    check_product(16, [(fixture(16, (1 << 15) + 12_345), true, true, 167)]);
+}
+
+fn check_product<const N: usize>(log_t: usize, cases: [(TraceBackend, bool, bool, u64); N]) {
+    let mut backend = CudaBackend::new(CudaConfig {
+        devices: vec![0, 0],
+        policy: Policy::Fallback,
+        ..Default::default()
+    })
+    .unwrap();
+    let reference: &dyn UniskipKernel<
+        Scalar,
+        ProductRemainder<Scalar>,
+        ProductUniskipUpstream<Scalar>,
+    > = &ReferenceBackend;
+    let mut tau: Vec<_> = (0..log_t)
+        .map(|i| Scalar::from_u64(13 * i as u64 + 37))
+        .collect();
+    let high = Scalar::from_u64(71);
+    let r = Scalar::from_u64(89);
+    for (witness, product_gpu, instruction_gpu, low) in cases {
         // A zero in the first bound coordinate makes round 0 read the
         // device's endpoint at one.
         *tau.get_mut(log_t - 1).unwrap() = Scalar::from_u64(low);

@@ -180,7 +180,9 @@ fn shards_stop_at_the_physical_prefix() {
     let plan = PlanContext {
         workers: 4,
         rows,
-        resident: false,
+        ram_counts: None,
+        lookup: false,
+        hot: false,
     }
     .trace(0)
     .unwrap();
@@ -210,7 +212,9 @@ fn registers_decline_shards_below_the_minimum() {
             PlanContext {
                 workers,
                 rows: witness.random_access().unwrap(),
-                resident: false,
+                ram_counts: None,
+                lookup: false,
+                hot: false,
             },
             &ProverInputs {
                 relation: &relation,
@@ -242,7 +246,9 @@ fn ram_read_write_declines_address_first_binding() {
             PlanContext {
                 workers: 1,
                 rows: witness.random_access().unwrap(),
-                resident: false,
+                ram_counts: None,
+                lookup: false,
+                hot: false,
             },
             &ProverInputs {
                 relation: &relation,
@@ -266,7 +272,9 @@ fn input_plan_covers_shift_fold_before_gather() {
             PlanContext {
                 workers: 1,
                 rows: fixture(log_t, 3).random_access().unwrap(),
-                resident: true,
+                ram_counts: Some(&[0]),
+                lookup: false,
+                hot: false,
             },
             &ProverInputs {
                 relation: &relation,
@@ -334,10 +342,12 @@ mod gpu {
     use jolt_verifier::stages::stage3::instruction_input::InstructionInputInputClaims;
     use jolt_witness::JoltWitnessOracle;
     use std::fmt::Debug;
+    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::registers::CudaRegistersScanner;
     use crate::resident::ResidentTrace;
+    use crate::rounds::DENSE_ROW_CAP;
     use crate::shift::CudaShiftScanner;
     use crate::{Instruction, Policy};
 
@@ -367,7 +377,9 @@ mod gpu {
                 let plan = PlanContext {
                     workers: backend.descriptors().len(),
                     rows: witness.random_access().unwrap(),
-                    resident: false,
+                    ram_counts: None,
+                    lookup: false,
+                    hot: false,
                 }
                 .trace(0)
                 .unwrap();
@@ -424,6 +436,10 @@ mod gpu {
 
     fn round_challenge(round: usize) -> Scalar {
         Scalar::from_u64(291 + round as u64)
+    }
+
+    fn cap_dense_rows(rows: usize) {
+        DENSE_ROW_CAP.store(rows, Ordering::Relaxed);
     }
 
     fn check_rounds<R: ConcreteSumcheck<Scalar>>(
@@ -585,7 +601,18 @@ mod gpu {
 
     #[test]
     fn instruction_input_binds_and_gather_match_reference() {
-        let log_t = 12;
+        check_input(12, 2093);
+    }
+
+    #[test]
+    fn instruction_input_tables_deferred_to_width_64_match_reference() {
+        // 512-row tables store at prefix width 64 for 2^15 cycles per
+        // worker, then take one dense bind on the device.
+        cap_dense_rows(512);
+        check_input(16, (1 << 15) + 9013);
+    }
+
+    fn check_input(log_t: usize, live: usize) {
         let rows = [
             instruction_row(Kind::LD, 0, 0),
             instruction_row(Kind::AUIPC, 0, -4096),
@@ -595,7 +622,7 @@ mod gpu {
         ]
         .into_iter()
         .cycle()
-        .take(2093)
+        .take(live)
         .collect();
         let witness = trace_backend(log_t, rows, BytecodePreprocessing::default());
         let tau: Vec<_> = (0..log_t)

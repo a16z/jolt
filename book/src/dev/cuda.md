@@ -21,9 +21,22 @@ claims and derived-table checks. For instruction, that host kernel is the
 prefix–suffix kernel that registers also uses, while CPU instruction proofs
 run an eager combined-table kernel.
 
+Large shards defer dense tables to bound device memory. Each family's
+planner names a byte budget: `PRODUCT_BYTES` in `spartan.rs`, the selector
+budgets in `one_hot.rs`, and the instruction input, read-RAF and value
+limits beside their planners. `rounds::dense_rows` turns a budget into the
+largest power-of-two row count that fits with a half-size bind target.
+Until a shard's bound table fits, the Spartan, instruction input, value and
+read-RAF scanners recompute each bound entry from its window of source rows,
+weighted by the equality polynomial of the bound prefix challenges
+(`rounds::BindPrefix`). The first round that fits stores the table. Shards
+whose table fits from the start store it in the first round that can: round
+zero for Spartan, the first bind for the others.
+
 Each Spartan family admits its uni-skip front and remainder together. The
-scanner evaluates the extension nodes, builds the two factor columns, and
-folds them while reducing the round endpoints. At 128 pairs per worker it
+scanner evaluates the extension nodes from the resident rows. The remainder
+rounds store the two factor columns once they fit the dense budget, then
+fold them while reducing the round endpoints. At 128 pairs per worker it
 returns the remaining tables in cycle order. The optimized host kernel
 runs the remaining folds, owns the round polynomials and checks derived
 values. The field-inline profile keeps both families on the CPU.
@@ -51,11 +64,11 @@ RAM RAF evaluation folds the resident rows into one table per worker.
 Each mapped access contributes its cycle weight to its word. The host
 adds the shards in worker order and reuses the optimized address rounds.
 
-Instruction input reads resident rows in round zero and builds ten bound
-columns on the device in the first bind. Each later scan binds the columns
-and computes the next round's samples in one pass. At 128 pairs per worker
-the streaming kernel gathers the columns and finishes with the optimized
-dense rounds on the host.
+Instruction input reads resident rows in round zero and stores ten bound
+columns on the device at the first bind that fits the dense budget. Each
+later scan binds the columns and computes the next round's samples in one
+pass. At 128 pairs per worker the streaming kernel gathers the columns and
+finishes with the optimized dense rounds on the host.
 
 Stage 4 batches the initial RAM advice evaluations. Workers split the
 trusted and untrusted advice by address and return partial sums in shard
@@ -63,21 +76,26 @@ order. The host evaluates the sparse program image and assembles the
 opening values in request order. This slot needs no trace upload.
 
 RAM value checking and register value evaluation share a scanner that reads
-resident rows for the first round and first bind. Each worker builds and
-binds split less-than weights on device and samples the bound increment
-and address selector over its physical prefix. The optimized host kernel
-resumes at 32 pairs per worker.
+resident rows for the first round and for each bind until the bound columns
+fit the dense budget. Each worker builds and binds split less-than weights
+on device and samples the bound increment and address selector over its
+physical prefix. The optimized host kernel resumes at 32 pairs per worker.
 
-Register read/write supports cycle-first binding. Each worker records
-operand masks for tiles of 32 cycles. The first five rounds reuse those masks
-and the trace. The worker then folds the touched registers in each tile,
-returning two rows to the optimized CPU kernel for the last cycle and
-address rounds. The mask pass also validates register indices and collects
-the live register set. Workers pack these columns in warp multiples and
-bind in place, doubling the distance between surviving rows. Register value
-evaluation consumes the destination bytes on device, or reads the integer
-operands directly if the host handled stage 4. The eager stage 5 host
-kernel requests a download only when it needs the bytes.
+Register read/write supports cycle-first binding. A mask pass validates
+register indices, records each row's destination byte and collects the live
+register set. The first round reads row pairs directly; the next four
+rebuild operand masks for tiles of 32 cycles in shared memory from the
+resident rows. Later rounds sum each window of bound cycles into
+per-register buckets in shared memory. Once a window
+reaches its materialization width, at most 512 cycles, each worker folds
+the touched registers of every window into one row. Workers pack these
+columns in warp multiples and bind in place, doubling the distance between
+surviving rows. At one pair per worker they return two rows to the
+optimized CPU kernel for the last cycle and address rounds. That kernel
+requests q(1) only when the round's equality factor vanishes at one.
+Register value evaluation consumes the destination bytes on device, or
+reads the integer operands directly if the host handled stage 4. The eager
+stage 5 host kernel requests a download only when it needs the bytes.
 
 Stage 5 reduces the RAM read-address claims from RAF evaluation, read/write
 and value checking. RAM read/write retains a packed address per physical
@@ -90,9 +108,10 @@ The optimized host kernel runs both sets of rounds and checks the openings.
 Instruction read RAF derives the 128-bit lookup indices and packed table
 and RAF flags from the resident rows. Each worker keeps its own physical
 prefix and reports which tables are present. The device reduces suffix
-contributions in the address rounds and folds the cycle columns. It also
-reduces the table and RAF flag openings. The host assembles the round
-polynomials and computes the RA openings from the folded columns.
+contributions in the address rounds. In the cycle rounds it rebuilds the
+columns from the lookup indices until they fit the dense budget, then folds
+them. It also reduces the table and RAF flag openings. The host assembles
+the round polynomials and computes the RA openings from the folded columns.
 
 Bytecode read RAF accumulates cycle equality weights at the bytecode PCs.
 Each worker processes its shard and binds the dense address tables on the
@@ -106,7 +125,8 @@ addresses retained by stage 5. A worker builds missing columns from the
 resident rows. Instruction and bytecode padding select address zero. RAM
 padding contributes no address. The host combines the per-worker histograms
 and runs the optimized address rounds. In the stage 6b cycle phase the
-workers expand branch weights lazily and fuse binding with evaluation.
+workers expand branch weights lazily, at least until the dense selectors
+fit the family's budget, and fuse binding with evaluation.
 At 32 pairs per worker the host gathers the bound columns and finishes
 the dense rounds. Even columns with zero batching weight are opened.
 
@@ -159,15 +179,21 @@ the Booleanity address phase and the Hamming weight reduction share, the
 share. Only the GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
+`outer_tables_deferred_to_width_64_match_reference`,
 `product_uniskip_rounds_and_openings_match_reference`,
+`product_tables_deferred_to_width_64_match_reference`,
 `sparse_ram_binds_and_gather_match_reference`,
 `output_rounds_and_opening_match_reference_without_trace_upload`,
 `ram_raf_matches_reference_with_collisions_across_shards`,
 `ram_value_binds_odd_prefixes_across_shards`,
+`ram_value_tables_deferred_to_width_64_match_reference`,
 `register_window_binds_and_operand_openings_match_reference`,
 `register_value_reads_rows_without_a_device_handoff`,
+`register_value_tables_deferred_to_width_64_match_reference`,
 `read_raf_matches_reference_across_partial_and_empty_shards`,
+`read_raf_tables_deferred_to_width_64_match_reference`,
 `booleanity_phases_match_reference_with_cold_rows_and_shard_padding`,
+`booleanity_tables_deferred_to_fused_width_32_match_reference`,
 `hamming_matches_reference_with_cold_padded_rows`,
 `bytecode_phases_match_reference_with_padding_and_committed_values`,
 `instruction_ra_matches_reference_including_disabled_groups`,
@@ -186,7 +212,11 @@ end-to-end script cover the bytecode or program-image members.
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
 The worker overwrites the bytes it will send before each transfer. The
-device rows still belong to a single proof.
+device rows still belong to a single proof. The upload also counts each
+worker's rows that access RAM, so RAM read/write sizes its sparse tables
+from those counts rather than the shard length. Admission compares each
+plan with the device's free memory plus the unused bytes its stream-ordered
+pool retains, counted once per physical device.
 
 ## Build and run
 

@@ -11,10 +11,12 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage2::ram_read_write_checking::{
     RamReadWriteChallenges, RamReadWriteChecking, RamReadWriteInputClaims,
 };
-use jolt_witness::JoltWitnessOracle;
+use jolt_witness::{JoltWitnessOracle, RowSource};
 
 use super::{check_rounds, trace_backend};
 use crate::ram_rw::RamRw;
+use crate::resident::ResidentTrace;
+use crate::slot::PlanContext;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
 pub(super) fn store(word: u64, pre_value: u64, post_value: u64) -> JoltTraceRow {
@@ -126,9 +128,21 @@ fn sparse_ram_binds_and_gather_match_reference() {
         let mut expected = ReferenceBackend
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
-        let mut actual = slot
-            .prepare(&mut ProofSession::default(), &witness, inputs())
+        let mut session = ProofSession::default();
+        if backend.descriptors().len() == 4 {
+            let plan = PlanContext {
+                workers: 4,
+                rows: witness.random_access().unwrap(),
+                ram_counts: None,
+                lookup: false,
+                hot: false,
+            }
+            .trace(0)
             .unwrap();
+            let trace = ResidentTrace::acquire(&backend.runtime, &mut session, plan).unwrap();
+            assert_eq!(trace.ram_counts().unwrap(), &[6, 1, 2, 0]);
+        }
+        let mut actual = slot.prepare(&mut session, &witness, inputs()).unwrap();
         assert!(actual.implementation().contains("CudaRamReadWrite"));
         let claim = relation.input_claim(&claims, &challenges).unwrap();
         assert!(actual.prove_round(Some(claim), 0, claim).is_err());

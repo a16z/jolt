@@ -68,10 +68,12 @@ impl Fallback {
     }
 }
 
-pub(crate) struct PlanContext {
+pub(crate) struct PlanContext<'a> {
     pub workers: usize,
     pub rows: RandomAccessRows,
-    pub resident: bool,
+    pub ram_counts: Option<&'a [usize]>,
+    pub lookup: bool,
+    pub hot: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +102,7 @@ pub(crate) struct Shard {
     bytes: u64,
 }
 
-impl PlanContext {
+impl PlanContext<'_> {
     pub fn trace(self, scratch_bytes: usize) -> Result<Plan, Decline> {
         self.trace_with(|_| scratch_bytes)
     }
@@ -122,7 +124,7 @@ impl PlanContext {
         let mut shards = Vec::with_capacity(self.workers);
         for i in 0..self.workers {
             let range = (i * shard).min(physical)..((i + 1) * shard).min(physical);
-            let count = if self.resident || trace == TraceUse::AddressOnly {
+            let count = if self.ram_counts.is_some() || trace == TraceUse::AddressOnly {
                 0
             } else {
                 range.len()
@@ -155,17 +157,18 @@ impl CudaConfig {
             .random_access()
             .ok_or(Decline::UnsupportedShape("no shared trace rows"))
             .and_then(|rows| {
+                let trace = session.state::<Arc<ResidentTrace>>();
                 plan(PlanContext {
                     workers,
                     rows,
-                    resident: session
-                        .state::<Arc<ResidentTrace>>()
-                        .is_some_and(|trace| trace.uploaded()),
+                    ram_counts: trace.and_then(|trace| trace.ram_counts()),
+                    lookup: trace.is_some_and(|trace| trace.lookup.get().is_some()),
+                    hot: trace.is_some_and(|trace| trace.hot.get().is_some()),
                 })
             });
         let decision = match plan {
             Ok(plan) => {
-                let free = runtime.free_memory().map_err(device_error)?;
+                let free = runtime.allocation_capacity().map_err(device_error)?;
                 match self.admit(plan.shards.iter().map(|shard| shard.bytes), &free) {
                     Ok(()) => TracePlan::Admitted(plan),
                     Err(decline) => TracePlan::Declined(Fallback {

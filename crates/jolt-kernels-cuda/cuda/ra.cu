@@ -14,11 +14,7 @@ struct Quadratic {
 };
 
 template<class F>
-__device__ Quadratic<F> product(const jolt::Selectors<F> &s, unsigned col, unsigned row) {
-    const F a = s.value(col, row);
-    const F b = s.value(col, row + 1);
-    const F c = s.value(col + 1, row);
-    const F d = s.value(col + 1, row + 1);
+__device__ Quadratic<F> product(F a, F b, F c, F d) {
     return {a * c, b * d, (b - a) * (d - c)};
 }
 
@@ -32,9 +28,20 @@ __device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
         // its values at two and three before multiplying the two quadratics.
 #pragma unroll 1
         for (unsigned col = 0; col < s.chunks.columns(); col += 4) {
-            auto a = product(s, col, 2 * pair);
-            auto b = product(s, col + 2, 2 * pair);
+            F lo[4]{}, hi[4]{};
+            if (s.grouped()) {
+                s.instruction_four(col, 2 * pair, lo);
+                s.instruction_four(col, 2 * pair + 1, hi);
+            } else {
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) {
+                    lo[i] = s.value(col + i, 2 * pair);
+                    hi[i] = s.value(col + i, 2 * pair + 1);
+                }
+            }
             if (col / 4 >= active) continue;
+            auto a = product(lo[0], hi[0], lo[1], hi[1]);
+            auto b = product(lo[2], hi[2], lo[3], hi[3]);
             q[0] = q[0] + a.zero * b.zero;
             q[1] = q[1] + a.one * b.one;
             q[4] = q[4] + a.leading * b.leading;

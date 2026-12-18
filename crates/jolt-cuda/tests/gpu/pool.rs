@@ -71,3 +71,18 @@ fn context_leaves_a_selected_pool_alone_and_allocates_from_it() {
     driver.select_pool(default);
     driver.destroy_pool(selected);
 }
+
+#[test]
+fn released_allocations_are_reusable_across_proofs() {
+    let context = Context::new(&device(), &ContextOptions::default()).unwrap();
+    let stream = context.stream(Lane::Compute);
+    let size = 64 * MIB;
+    for _ in 0..2 {
+        let buffer = DeviceBuffer::<u8>::alloc(stream, size as usize).unwrap();
+        stream.synchronize().unwrap();
+        let live = context.reusable_memory().unwrap();
+        drop(buffer);
+        stream.synchronize().unwrap();
+        assert!(context.reusable_memory().unwrap() >= live + size);
+    }
+}

@@ -21,12 +21,20 @@ pub(crate) struct RamRw;
 type Relation = RamReadWriteChecking<Scalar>;
 type DeviceKernelImpl = DeviceRamReadWrite<Scalar, CudaRamReadWrite>;
 
+const MAX_LOG_DIMENSION: usize = 30;
+const INC_WINDOW: usize = 16;
+
+fn increment_capacity(cycles: usize) -> usize {
+    (cycles / INC_WINDOW).max(INC_WINDOW)
+}
+
 impl DeviceKernel<Relation> for RamRw {
     fn plan(
         &self,
         cx: PlanContext,
         inputs: &ProverInputs<'_, Scalar, Relation>,
     ) -> Result<Plan, Decline> {
+        let counts = cx.ram_counts;
         let relation = inputs.relation;
         let log_t = relation.dimensions().log_t();
         let log_k = relation.ram_log_k();
@@ -34,8 +42,8 @@ impl DeviceKernel<Relation> for RamRw {
         // Cell indexing, the hash scratch (three words per entry) and
         // dense address triples all use u32 offsets.
         if !DeviceKernelImpl::supports(relation)
-            || log_t > 30
-            || log_k > 30
+            || log_t > MAX_LOG_DIMENSION
+            || log_k > MAX_LOG_DIMENSION
             || ranges > u32::MAX as usize / 2
             || cx.rows.cycles() != 1usize << log_t
         {
@@ -66,10 +74,14 @@ impl DeviceKernel<Relation> for RamRw {
             } else {
                 0
             };
-            let cells = live.max(gathered);
-            let rows = local.max(workers);
+            let cells = counts
+                .and_then(|c| c.get(i))
+                .copied()
+                .unwrap_or(live)
+                .max(gathered);
+            let inc = increment_capacity(local).max(workers);
             let sparse = cells * (2 * size_of::<RamCell>() + 3 * size_of::<u32>() + 4 * field)
-                + (rows + rows / 2) * field;
+                + 2 * inc * field;
             let partials = TERMS * cells.max(1).div_ceil(THREADS as usize);
             let cycles = RoundScratch::fields(log_t, workers) + partials;
             let address = if i == 0 {
@@ -113,16 +125,27 @@ impl DeviceKernel<Relation> for RamRw {
             let trace = ResidentTrace::acquire(runtime, session, plan)?;
             let workers = trace.workers();
             let plans = RoundPlan::through(eq, workers, 1).map_err(device_error)?;
+            let counts = trace.ram_counts().ok_or_else(|| {
+                device_error(CudaError::Contract {
+                    operation: "RAM trace upload",
+                    violation: Violation::MissingAllocation,
+                })
+            })?;
             let mut image = Some(image);
-            let requests = plans.into_iter().map(|plan| RamRequest::Start {
-                params: params.clone(),
-                plan,
-                source: Source::Trace {
-                    lowest,
-                    cycles: trace.cycles / workers,
-                    image: image.take(),
-                },
-            });
+            let requests =
+                plans
+                    .into_iter()
+                    .zip(counts)
+                    .map(|(plan, &capacity)| RamRequest::Start {
+                        params: params.clone(),
+                        plan,
+                        source: Source::Trace {
+                            lowest,
+                            capacity,
+                            cycles: trace.cycles / workers,
+                            image: image.take(),
+                        },
+                    });
             let image = trace.start_ram(requests, params.words)?;
             Ok((CudaRamReadWrite { trace, params }, image))
         })
@@ -152,6 +175,7 @@ pub(crate) struct ShardRow {
 pub(crate) enum Source {
     Trace {
         lowest: u64,
+        capacity: usize,
         cycles: usize,
         image: Option<Vec<Scalar>>,
     },

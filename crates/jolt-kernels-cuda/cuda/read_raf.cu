@@ -8,56 +8,64 @@
 namespace read_raf {
 constexpr unsigned KEYS = 65536;
 __device__ unsigned tid() { return blockIdx.x * blockDim.x + threadIdx.x; }
-__device__ unsigned key(const uint64_t *bits, const uint8_t *flags, unsigned t, unsigned shift) {
-    return unsigned(flags[t])*256 + uint8_t(jolt::lookup_index(bits,t) >> shift);
-}
-
 template<class F>
-__device__ void count(const uint64_t *bits, const uint8_t *flags, unsigned n, unsigned shift,
+__device__ void count(const uint64_t *bits, const uint8_t *flags, unsigned base, unsigned n, unsigned shift,
                       const F *eq, unsigned log_width, F *u, unsigned *rank, unsigned *hist) {
-    unsigned t=tid();
-    if (t>=n) return;
+    if (tid()>=n) return;
+    const unsigned t=base+tid();
+    const uint64_t word=bits[2*t+(shift>>6)];
+    const unsigned digit=uint8_t(word>>(shift&63));
     if (shift==120) {
         u[t]=eq[t & ((1u<<log_width)-1)] * eq[(1u<<log_width)+(t>>log_width)];
     } else {
-        u[t]=u[t]*eq[uint8_t(jolt::lookup_index(bits,t)>>(shift+8))];
+        const uint8_t previous=shift==56 ? bits[2*t+1] : word>>((shift+8)&63);
+        u[t]=u[t]*eq[previous];
     }
-    unsigned bucket=key(bits,flags,t,shift);
+    unsigned bucket=unsigned(flags[t])*256+digit;
     unsigned peers=__match_any_sync(__activemask(),bucket);
-    unsigned leader=__ffs(peers)-1, lane=t&31, first=0;
+    unsigned leader=__ffs(peers)-1, lane=threadIdx.x&31, first=0;
     if (lane==leader) first=atomicAdd(hist+bucket,__popc(peers));
-    rank[t]=__shfl_sync(peers,first,leader)+__popc(peers&((1u<<lane)-1));
+    // A window has at most 2^24 rows. The spare byte saves a second
+    // read of the lookup index in the permutation pass.
+    unsigned offset=__shfl_sync(peers,first,leader)+__popc(peers&((1u<<lane)-1));
+    rank[tid()]=(digit<<24)|offset;
 }
 
-// Each lane scans 256 consecutive keys. Two scans give both the permutation
-// offsets and the runs of at most RUN rows assigned to individual blocks.
+// Pack rows low and jobs high. Neither total exceeds the window size.
+__device__ uint64_t totals(unsigned rows) {
+    return rows+(uint64_t((rows+RUN-1)/RUN)<<32);
+}
+
+__device__ uint64_t inclusive(uint64_t value) {
+#pragma unroll
+    for (unsigned d=1;d<32;d*=2) {
+        uint64_t other=__shfl_up_sync(0xffffffffu,value,d);
+        if ((threadIdx.x&31)>=d) value+=other;
+    }
+    return value;
+}
+
 __device__ void offsets(unsigned *hist, unsigned *jobs) {
-    __shared__ unsigned a[256], b[256];
-    const unsigned t=threadIdx.x, start=256*t;
-    unsigned rows=0, runs=0;
-#pragma unroll 1
-    for (unsigned j=start;j<start+256;++j) {
-        unsigned n=hist[j];
-        hist[j]=rows;
-        jobs[j]=runs;
-        rows+=n;
-        runs+=(n+RUN-1)/RUN;
-    }
-    a[t]=rows; b[t]=runs;
+    __shared__ uint64_t sums[32];
+    const unsigned lane=threadIdx.x&31, warp=threadIdx.x/32;
+    const unsigned begin=warp*(KEYS/32), end=begin+KEYS/32;
+    uint64_t local=0;
+#pragma unroll 4
+    for (unsigned i=begin+lane;i<end;i+=32) local+=totals(hist[i]);
+    local=inclusive(local);
+    if (lane==31) sums[warp]=local;
     __syncthreads();
-    for (unsigned d=1;d<256;d*=2) {
-        unsigned x=t>=d?a[t-d]:0, y=t>=d?b[t-d]:0;
-        __syncthreads();
-        a[t]+=x; b[t]+=y;
-        __syncthreads();
+    const uint64_t subtotal=sums[lane];
+    uint64_t base=__shfl_sync(0xffffffffu,inclusive(subtotal)-subtotal,warp);
+#pragma unroll 2
+    for (unsigned i=begin+lane;i<end;i+=32) {
+        const uint64_t x=totals(hist[i]), sum=inclusive(x);
+        const uint64_t offset=base+sum-x;
+        hist[i]=uint32_t(offset);
+        jobs[i]=offset>>32;
+        base+=__shfl_sync(0xffffffffu,sum,31);
     }
-    rows=a[t]-rows; runs=b[t]-runs;
-#pragma unroll 1
-    for (unsigned j=start;j<start+256;++j) {
-        hist[j]+=rows;
-        jobs[j]+=runs;
-    }
-    if (t==255) jobs[KEYS]=b[t];
+    if (threadIdx.x==1023) jobs[KEYS]=base>>32;
 }
 
 // Every sum takes at most one contribution per row, and ReadRaf::plan
@@ -80,6 +88,30 @@ __device__ void finish(const uint64_t *sums,unsigned n,F *out) {
     out[t] = jolt::bucket_sum<F>(sums + t*(2*F::LIMBS));
 }
 
+// Several common suffixes are already among the three family sums.
+enum class Slot { One, Left, Right, Evaluate };
+
+__device__ Slot slot(unsigned op, bool identity) {
+    const Suffix suffix = Suffix(op);
+    if (suffix==Suffix::One) return Slot::One;
+    if (identity && suffix==Suffix::LowerWord) return Slot::Left;
+    if (identity ? suffix==Suffix::UpperWord : suffix==Suffix::RightOperand) return Slot::Right;
+    return Slot::Evaluate;
+}
+
+template<class F>
+__device__ F load_weight(const F *u, unsigned row) {
+    F w;
+    const auto *words=reinterpret_cast<const ulonglong2 *>(u+row);
+#pragma unroll
+    for (int i=0;i<F::LIMBS/2;++i) {
+        const auto pair=words[i];
+        w.w[2*i]=pair.x;
+        w.w[2*i+1]=pair.y;
+    }
+    return w;
+}
+
 template<class F>
 __device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned canonical,
                      const unsigned *hist,const unsigned *jobs,const unsigned *order,
@@ -97,54 +129,81 @@ __device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned can
     const unsigned start=hist[k]+RUN*(job-jobs[k]);
     const unsigned end=min(start+RUN,k+1<KEYS?hist[k+1]:n);
     if (threadIdx.x/32*32+start>=end) return;
+    Slot kinds[SLOTS];
+    bool decode=!identity;
+#pragma unroll
+    for (unsigned s=0;s<SLOTS;++s) {
+        kinds[s]=slot(uint8_t(spec>>(16+8*s)),identity);
+        if (s<slots && kinds[s]==Slot::Evaluate) decode=true;
+    }
     jolt::SmallScalarAccumulator<F> left{},right{},suffix[SLOTS]{};
     F mass{},upper{};
+    const u128 mask=sfx_mask(shift);
+    const auto *indices=reinterpret_cast<const ulonglong2 *>(bits);
 #pragma unroll 1
     for (unsigned i=start+threadIdx.x;i<end;i+=blockDim.x) {
-        unsigned row=order[i];
-        F w=u[row];
-        auto b=sfx_new(jolt::lookup_index(bits,row),shift);
+        const unsigned row=order[i];
+        const F w=load_weight(u,row);
+        const auto index=indices[row];
+        const sfx_bits b{(u128(index.y)<<64|index.x)&mask,shift};
+        sfx_bits x{},y{};
+        if (decode) sfx_uninterleave(b,&x,&y);
         mass=mass+w;
         if (identity) {
             left.add_product(w,uint64_t(b.bits));
             right.add_product(w,uint64_t(b.bits>>64));
-            if (canonical && (b.bits>>64)==(sfx_mask(shift)>>64)) upper=upper+w;
+            if (canonical && (b.bits>>64)==(mask>>64)) upper=upper+w;
         } else {
-            sfx_bits x,y;
-            sfx_uninterleave(b,&x,&y);
             left.add_product(w,uint64_t(x.bits));
             right.add_product(w,uint64_t(y.bits));
         }
 #pragma unroll
-        for (unsigned s=0;s<SLOTS;++s) if (s<slots) {
+        for (unsigned s=0;s<SLOTS;++s) if (s<slots && kinds[s]==Slot::Evaluate) {
             unsigned op=uint8_t(spec>>(16+8*s));
-            suffix[s].add_product(w,sfx_eval(op,b));
+            suffix[s].add_product(w,sfx_eval(op,b,x,y));
         }
     }
+    const F l=left.reduce(), r=right.reduce();
     if (identity) {
         emit(mass,3*256+digit,sums);
-        F v=left.reduce();
-        if (shift>64) v=v+right.reduce()*(F::from_u64(UINT64_MAX)+F::from_u64(1));
+        F v=l;
+        if (shift>64) v=v+r*(F::from_u64(UINT64_MAX)+F::from_u64(1));
         emit(v,4*256+digit,sums);
         if (canonical) emit(upper,5*256+digit,sums);
     } else {
         emit(mass,digit,sums);
-        emit(left.reduce(),256+digit,sums);
-        emit(right.reduce(),512+digit,sums);
+        emit(l,256+digit,sums);
+        emit(r,512+digit,sums);
     }
 #pragma unroll
-    for (unsigned s=0;s<SLOTS;++s) if (s<slots) emit(suffix[s].reduce(),(base+s)*256+digit,sums);
+    for (unsigned s=0;s<SLOTS;++s) if (s<slots) {
+        F v=kinds[s]==Slot::One ? mass : kinds[s]==Slot::Left ? l :
+            kinds[s]==Slot::Right ? r : suffix[s].reduce();
+        emit(v,(base+s)*256+digit,sums);
+    }
+
 }
 
 template<class F>
 __device__ void flags(const uint8_t *flags,unsigned n,const F *eq,unsigned log_width,
                       unsigned tables,uint64_t *sums) {
-    const unsigned t=tid();
-    if (t>=n || !flags[t]) return;
-    F weight=eq[t&((1u<<log_width)-1)]*eq[(1u<<log_width)+(t>>log_width)];
-    unsigned table=flags[t]&127;
-    if (table) scatter(weight,table-1,sums);
-    if (flags[t]&128) scatter(weight,tables,sums);
+    // Common opcodes collide even across blocks. Accumulate their half-limb
+    // sums locally before publishing a single contribution per block.
+    __shared__ uint64_t local[65*2*F::LIMBS];
+    const unsigned slots=(tables+1)*2*F::LIMBS;
+    for (unsigned j=threadIdx.x;j<slots;j+=blockDim.x) local[j]=0;
+    __syncthreads();
+    for (unsigned t=tid();t<n;t+=blockDim.x*gridDim.x) {
+        const uint8_t flag=flags[t];
+        if (!flag) continue;
+        const F weight=eq[t&((1u<<log_width)-1)]*eq[(1u<<log_width)+(t>>log_width)];
+        const unsigned table=flag&127;
+        if (table) scatter(weight,table-1,local);
+        if (flag&128) scatter(weight,tables,local);
+    }
+    __syncthreads();
+    for (unsigned j=threadIdx.x;j<slots;j+=blockDim.x)
+        if (local[j]) atomicAdd(reinterpret_cast<unsigned long long *>(sums+j),local[j]);
 }
 
 template<class F>
@@ -165,26 +224,110 @@ struct Source {
         return result;
     }
 
-    __device__ F value(unsigned t,unsigned col,bool bind,F r,F *bound) const {
-        if (!bind) return get(t,col);
-        if (2*t>=live) return get(live,col);
-        F a=get(2*t,col),b=get(2*t+1,col);
-        F v=a+r*(b-a);
-        bound[uint64_t(t)*cols+col]=v;
+    __device__ F value(unsigned t,unsigned col,unsigned width,F r,F *bound) const {
+        if (width==1) return get(t,col);
+        if (uint64_t(t)*width>=live) return get(live,col);
+        const unsigned start=t*width;
+        F v{};
+        if (width==2) {
+            F a=get(start,col),b=get(start+1,col);
+            v=a+r*(b-a);
+        } else {
+            for (unsigned k=0;k<width;++k)
+                v=v+src[k]*get(start+k,col);
+        }
+        if (bound) bound[uint64_t(t)*cols+col]=v;
         return v;
     }
 };
 
+// A degree-D product needs D samples and its leading coefficient.
+// Extend at consecutive integers by advancing the backward differences.
+// The D-th difference is D! times the leading coefficient, including
+// when a constant factor makes that coefficient zero.
+template<int D, int Count, class F>
+__device__ void extend(F (&v)[Count], F leading) {
+    F delta[D];
+#pragma unroll
+    for (int i=0;i<D;++i) delta[i]=v[D-1-i];
+#pragma unroll
+    for (int order=1;order<D;++order)
+#pragma unroll
+        for (int i=D-1;i>=order;--i) delta[i]=delta[i-1]-delta[i];
+    F top=leading;
+    if constexpr (D==2) top=leading+leading;
+    if constexpr (D>2) {
+        unsigned factorial=1;
+#pragma unroll
+        for (int i=2;i<=D;++i) factorial*=i;
+        jolt::SmallScalarAccumulator<F> sum{};
+        sum.add_product(leading,factorial);
+        top=sum.reduce();
+    }
+#pragma unroll
+    for (int i=D;i<Count;++i) {
+        delta[D-1]=delta[D-1]+top;
+#pragma unroll
+        for (int j=D-2;j>=0;--j) delta[j]=delta[j]+delta[j+1];
+        v[i]=delta[0];
+    }
+}
+
+template<class F>
+struct Pair {
+    Source<F> source;
+    unsigned t,width;
+    F r,weight;
+    F *bound;
+
+    template<int First,int D,int Count>
+    __device__ F product(F (&q)[Count]) const {
+        F leading;
+        if constexpr (D==1) {
+            q[0]=source.value(2*t,First,width,r,bound);
+            leading=source.value(2*t+1,First,width,r,bound)-q[0];
+            if constexpr (First==0) {
+                q[0]=q[0]*weight;
+                leading=leading*weight;
+            }
+        } else {
+            F left[D],right[D];
+            const F a=product<First,D/2>(left);
+            const F b=product<First+D/2,D-D/2>(right);
+#pragma unroll
+            for (int i=0;i<D;++i) q[i]=left[i]*right[i];
+            leading=a*b;
+        }
+        if constexpr (D<Count) extend<D>(q,leading);
+        return leading;
+    }
+};
+
+// Without inlining, nvcc 12.8 generates an invalid RoundEq pointer load on SM120.
+template<class F>
+__device__ __forceinline__ void cycle9(Source<F> source,unsigned width,F r,F *bound,jolt::RoundEq<F> eq,F *partials) {
+    const unsigned t=tid();
+    F q[9]{},leading{};
+    if (2ull*width*t<source.live) {
+        source.cols=9;
+        Pair<F> pair{source,t,width,r,eq(t),bound};
+        leading=pair.template product<0,9>(q);
+    }
+#pragma unroll
+    for (unsigned j=0;j<9;++j) jolt::partial(q[j],j,partials);
+    jolt::partial(leading,9,partials);
+}
+
 template<unsigned N,class F>
-__device__ void cycle(Source<F> source,bool bind,F r,F *bound,jolt::RoundEq<F> eq,F *partials) {
+__device__ void cycle(Source<F> source,unsigned width,F r,F *bound,jolt::RoundEq<F> eq,F *partials) {
     unsigned t=tid();
     F q[N+1]{};
-    if ((bind?4ull:2ull)*t<source.live) {
+    if (2ull*width*t<source.live) {
         const F weight=eq(t);
 #pragma unroll 1
         for (unsigned c=0;c<source.cols;++c) {
-            F a=source.value(2*t,c,bind,r,bound);
-            F b=source.value(2*t+1,c,bind,r,bound);
+            F a=source.value(2*t,c,width,r,bound);
+            F b=source.value(2*t+1,c,width,r,bound);
             F step=b-a,x=a;
 #pragma unroll
             for (unsigned j=0;j<N;++j) {
@@ -204,24 +347,26 @@ __device__ void cycle(Source<F> source,bool bind,F r,F *bound,jolt::RoundEq<F> e
 extern "C" __global__ void read_clear__##S(unsigned n,uint64_t *s,unsigned *h) { \
     const unsigned t=read_raf::tid(); if (t<n) s[t]=0; if (t<read_raf::KEYS) h[t]=0; \
 } \
-extern "C" __global__ void read_count__##S(const uint64_t *b,const uint8_t *f,unsigned n,unsigned shift,const F *e,unsigned l,F *u,unsigned *r,unsigned *h) { \
-    read_raf::count(b,f,n,shift,e,l,u,r,h); \
+extern "C" __global__ void read_count__##S(const uint64_t *b,const uint8_t *f,unsigned base,unsigned n,unsigned shift,const F *e,unsigned l,F *u,unsigned *r,unsigned *h) { \
+    read_raf::count(b,f,base,n,shift,e,l,u,r,h); \
 } \
 extern "C" __global__ void read_offsets__##S(unsigned *h,unsigned *j) { read_raf::offsets(h,j); } \
-extern "C" __global__ void read_sort__##S(const uint64_t *b,const uint8_t *f,unsigned n,unsigned shift,const unsigned *h,const unsigned *r,unsigned *o) { \
-    unsigned t=read_raf::tid(); if (t<n) o[h[read_raf::key(b,f,t,shift)]+r[t]]=t; \
+extern "C" __global__ void read_sort__##S(const uint8_t *f,unsigned base,unsigned n,const unsigned *h,const unsigned *r,unsigned *o) { \
+    unsigned t=read_raf::tid(); if (t>=n) return; \
+    unsigned packed=r[t], key=256u*f[base+t]+(packed>>24); \
+    o[h[key]+(packed&0xffffffu)]=base+t; \
 } \
 extern "C" __global__ void read_bins__##S(const uint64_t *b,unsigned n,unsigned shift,unsigned c,const unsigned *h,const unsigned *j,const unsigned *o,const F *u,const uint64_t *l,uint64_t *s) { \
     read_raf::bins(b,n,shift,c,h,j,o,u,l,s); \
 } \
 extern "C" __global__ void read_finish__##S(const uint64_t *s,unsigned n,F *out) { read_raf::finish(s,n,out); } \
 extern "C" __global__ void read_flags__##S(const uint8_t *f,unsigned n,const F *e,unsigned l,unsigned t,uint64_t *s) { read_raf::flags(f,n,e,l,t,s); } \
-extern "C" __global__ void read_cycle__##S(const uint64_t *b,const uint8_t *f,const F *v,const F *src,unsigned n,unsigned cols,unsigned dense,unsigned bind,F r,F *dst,const F *e,unsigned l,unsigned i,unsigned j,F *p) { \
+extern "C" __global__ void read_cycle__##S(const uint64_t *b,const uint8_t *f,const F *v,const F *src,unsigned n,unsigned cols,unsigned dense,unsigned width,unsigned store,F r,F *dst,const F *e,unsigned l,unsigned i,unsigned j,F *p) { \
     read_raf::Source<F> source{b,f,v,src,n,cols,bool(dense)}; \
     jolt::RoundEq<F> eq{e+i,e+j,l}; \
-    if (cols<=5) read_raf::cycle<5>(source,bind,r,dst,eq,p); \
-    else if (cols==9) read_raf::cycle<9>(source,bind,r,dst,eq,p); \
-    else read_raf::cycle<17>(source,bind,r,dst,eq,p); \
+    if (cols<=5) read_raf::cycle<5>(source,width,r,store?dst:nullptr,eq,p); \
+    else if (cols==9) read_raf::cycle9(source,width,r,store?dst:nullptr,eq,p); \
+    else read_raf::cycle<17>(source,width,r,store?dst:nullptr,eq,p); \
 } \
 extern "C" __global__ void read_reduce__##S(const F *p,unsigned n,F *out) { jolt::reduce(p,n,out); }
 READ_RAF(jolt::Bn254Fr,bn254_fr)

@@ -27,21 +27,13 @@ struct RoundEq {
 };
 
 template<class F>
-__device__ void round(const F *tables, unsigned pairs, unsigned bind, F r,
-                      F *bound, RoundEq<F> eq, F *out) {
-    const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+__device__ void endpoints(const F (&v)[4], uint64_t t, unsigned pairs,
+                          F *bound, RoundEq<F> eq, F *out) {
     F q0{}, qinf{}, q1{};
     if (t < pairs) {
-        F v[4];
+        if (bound) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (bind) {
-                const auto *p = tables + 8*t + 4*(i/2) + i%2;
-                v[i] = p[0] + r * (p[2] - p[0]);
-                bound[4*t+i] = v[i];
-            } else {
-                v[i] = tables[4*t+i];
-            }
+            for (int i = 0; i < 4; ++i) bound[4*t+i] = v[i];
         }
         F w = eq(t);
         q0 = w * v[0] * v[1];
@@ -53,4 +45,18 @@ __device__ void round(const F *tables, unsigned pairs, unsigned bind, F r,
     partial(q1, 2, out);
 }
 
+template<class F>
+__device__ void round(const F *tables, unsigned pairs, F r,
+                      F *bound, RoundEq<F> eq, F *out) {
+    const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    F v[4];
+    if (t < pairs) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto *p = tables + 8*t + 4*(i/2) + i%2;
+            v[i] = p[0] + r * (p[2] - p[0]);
+        }
+    }
+    endpoints(v, t, pairs, bound, eq, out);
+}
 }

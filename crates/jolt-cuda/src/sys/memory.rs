@@ -33,8 +33,9 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use super::{CUdevice, CUdeviceptr, CUmemoryPool, Driver, RawContext, RawEvent, RawStream};
 use crate::error::{CudaError, Violation};
 
-/// `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD`, whose value is a `cuuint64_t`.
 const CU_MEMPOOL_ATTR_RELEASE_THRESHOLD: c_uint = 4;
+const CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT: c_uint = 5;
+const CU_MEMPOOL_ATTR_USED_MEM_CURRENT: c_uint = 7;
 const CU_MEMHOSTALLOC_WRITECOMBINED: c_uint = 0x04;
 const PARALLEL_FILL_BYTES: usize = 1 << 20;
 /// The sizes a staging's fill pool can have. A process whose available
@@ -96,23 +97,29 @@ impl RawContext {
 }
 
 impl RawPool {
-    /// Bytes of freed memory the pool keeps rather than returning to the
-    /// system at the next synchronization. The driver's default is 0.
-    pub(crate) fn release_threshold(&self) -> Result<u64, CudaError> {
+    fn byte_attribute(&self, attribute: c_uint) -> Result<u64, CudaError> {
         let mut bytes = 0u64;
-        // SAFETY: the attribute's value is a `cuuint64_t`, which `bytes` is.
+        // SAFETY: the pool attributes queried here all return cuuint64_t.
         let status = unsafe {
             (self.driver.table.cuMemPoolGetAttribute)(
                 self.handle,
-                CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                attribute,
                 (&raw mut bytes).cast(),
             )
         };
-        self.driver.check(
-            status,
-            "cuMemPoolGetAttribute(CU_MEMPOOL_ATTR_RELEASE_THRESHOLD)",
-        )?;
+        self.driver.check(status, "cuMemPoolGetAttribute")?;
         Ok(bytes)
+    }
+
+    pub(crate) fn release_threshold(&self) -> Result<u64, CudaError> {
+        self.byte_attribute(CU_MEMPOOL_ATTR_RELEASE_THRESHOLD)
+    }
+
+    pub(crate) fn reusable_memory(&self) -> Result<u64, CudaError> {
+        let reserved = self.byte_attribute(CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?;
+        let used = self.byte_attribute(CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
+        // Another stream can allocate between the two snapshots.
+        Ok(reserved.saturating_sub(used))
     }
 
     pub(crate) fn set_release_threshold(&self, mut bytes: u64) -> Result<(), CudaError> {

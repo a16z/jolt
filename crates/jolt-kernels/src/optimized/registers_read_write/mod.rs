@@ -204,16 +204,18 @@ pub trait RegisterDestinations<F: JoltField>: Send + MaybeAllocative + 'static {
 #[doc(hidden)]
 pub trait RegisterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Bind the last challenge and return q(0), its leading coefficient
-    /// and q(1), or hand over every remaining row in cycle order.
+    /// and (for a singular hint) q(1), or hand over every remaining row in
+    /// cycle order.
     fn scan(
         &self,
         challenges: &[F],
         pairs: usize,
+        need_one: bool,
     ) -> Result<RegisterScan<F>, SumcheckKernelError<F>>;
 }
 
 impl<F: JoltField> RegisterScanner<F> for Infallible {
-    fn scan(&self, _: &[F], _: usize) -> Result<RegisterScan<F>, SumcheckKernelError<F>> {
+    fn scan(&self, _: &[F], _: usize, _: bool) -> Result<RegisterScan<F>, SumcheckKernelError<F>> {
         match *self {}
     }
 }
@@ -330,13 +332,10 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
         let r = self.challenges.as_slice();
         if let CycleSource::Scanner { scanner, gamma } = &self.cycle {
             let pairs = e_in.len() * e_out.len();
-            match scanner.scan(r, pairs)? {
+            let eq = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
+            match scanner.scan(r, pairs, eq.linear_evals().1.is_zero())? {
                 RegisterScan::Endpoints([zero, leading, one]) => {
-                    return Ok(self
-                        .gruen
-                        .round()
-                        .ok_or_else(|| eq_round_error(round))?
-                        .checked_cubic(zero, leading, previous_claim, round, || one)?);
+                    return Ok(eq.checked_cubic(zero, leading, previous_claim, round, || one)?);
                 }
                 RegisterScan::Groups(groups) => {
                     if groups.len() != pairs * 2

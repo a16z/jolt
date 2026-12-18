@@ -10,20 +10,60 @@ __device__ unsigned tid() { return blockIdx.x * blockDim.x + threadIdx.x; }
 template<class F>
 __device__ void scatter(jolt::HotRows rows, jolt::Chunks chunks,
                         jolt::RoundEq<F> eq, unsigned stripes, uint64_t *sums) {
-    const unsigned t = tid();
-    if (t >= rows.live) return;
-    const F weight = eq(t);
+    const unsigned step = blockDim.x * gridDim.x;
     const unsigned buckets = chunks.columns() << chunks.bits;
-    const unsigned offset = ((t / 32) & (stripes - 1)) * buckets;
-    for (unsigned col = 0; col < chunks.columns(); ++col) {
-        const auto digit = rows.get(chunks, col, t);
-        // Only instruction and bytecode are hot on every cycle. The host's
-        // checked_masses owns their zero buckets: it recovers them from total
-        // mass one, which covers implicit padding, or zeroes them where Akita
-        // omits digit zero.
-        if (!digit.hot || (digit.value == 0 && col < chunks.instruction + chunks.bytecode)) continue;
-        const unsigned key = offset + (col << chunks.bits) + digit.value;
-        jolt::bucket_add_grouped(sums + key, weight, buckets * stripes);
+    if constexpr (F::LIMBS == 2) {
+        if (chunks.bits == 4 && chunks.instruction == 32 && buckets <= 48*16) {
+            // Up to 8 rows per thread. Accumulate 16-bit digits in native
+            // shared atomics, combining them into 32-bit halves at flush.
+            __shared__ unsigned bins[8*48*16];
+            for (unsigned i = threadIdx.x; i < 8*buckets; i += blockDim.x) bins[i] = 0;
+            __syncthreads();
+            for (uint64_t t = tid(); t < rows.live; t += step) {
+                const F weight = eq(t);
+                auto add = [&](unsigned key) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        atomicAdd(bins + key + i*buckets, unsigned(weight.w[i/4] >> (16*(i%4))) & 65535);
+                };
+                const auto packed = jolt::lookup_index(rows.lookup, t);
+#pragma unroll 4
+                for (unsigned col = 0; col < 32; ++col) {
+                    const unsigned digit = unsigned(packed >> (124 - 4*col)) & 15;
+                    if (digit) add(16*col + digit);
+                }
+                for (unsigned col = 32; col < chunks.columns(); ++col) {
+                    const auto digit = rows.get(chunks, col, t);
+                    if (digit.hot && (digit.value || col >= 32 + chunks.bytecode))
+                        add(16*col + digit.value);
+                }
+            }
+            __syncthreads();
+            auto *out = reinterpret_cast<unsigned long long *>(sums);
+            const unsigned offset = (blockIdx.x & (stripes - 1)) * buckets;
+            for (unsigned i = threadIdx.x; i < buckets; i += blockDim.x) {
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const uint64_t lo = bins[i + (2*j)*buckets], hi = bins[i + (2*j+1)*buckets];
+                    if (lo || hi) atomicAdd(out + offset + i + j*buckets*stripes, lo + (hi << 16));
+                }
+            }
+            return;
+        }
+    }
+    const unsigned offset = ((tid() / 32) & (stripes - 1)) * buckets;
+    for (uint64_t t = tid(); t < rows.live; t += step) {
+        const F weight = eq(t);
+        for (unsigned col = 0; col < chunks.columns(); ++col) {
+            const auto digit = rows.get(chunks, col, t);
+            // Only instruction and bytecode are hot on every cycle. The host's
+            // checked_masses owns their zero buckets: it recovers them from total
+            // mass one, which covers implicit padding, or zeroes them where Akita
+            // omits digit zero.
+            if (!digit.hot || (digit.value == 0 && col < chunks.instruction + chunks.bytecode)) continue;
+            const unsigned key = offset + (col << chunks.bits) + digit.value;
+            jolt::bucket_add_grouped(sums + key, weight, buckets * stripes);
+        }
     }
 }
 
@@ -48,15 +88,26 @@ __device__ void cycle(jolt::Selectors<F> selectors, const F *gamma, unsigned act
     F constant{}, leading{}, one{};
     if (t < selectors.len / 2) {
         jolt::Accumulator<F> q0{}, qinf{}, q1{};
-        for (unsigned col = 0; col < selectors.chunks.columns(); ++col) {
-            const F lo = selectors.value(col, 2*t);
-            const F hi = selectors.value(col, 2*t+1);
-            if (col >= active) continue;
+        auto accumulate = [&](unsigned col, F lo, F hi) {
+            if (col >= active) return;
             const F rho = gamma[col];
             const F delta = hi - lo;
             q0.add_product(lo, lo - rho);
             qinf.add_product(delta, delta);
             if constexpr (NEED_ONE) q1.add_product(hi, hi - rho);
+        };
+        unsigned col = 0;
+        if (selectors.grouped()) {
+            for (; col < selectors.chunks.instruction; col += 4) {
+                F lo[4]{}, hi[4]{};
+                selectors.instruction_four(col, 2*t, lo);
+                selectors.instruction_four(col, 2*t+1, hi);
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) accumulate(col + i, lo[i], hi[i]);
+            }
+        }
+        for (; col < selectors.chunks.columns(); ++col) {
+            accumulate(col, selectors.value(col, 2*t), selectors.value(col, 2*t+1));
         }
         const F weight = eq(t);
         constant = q0.reduce() * weight;

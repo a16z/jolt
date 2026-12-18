@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Violation};
-use jolt_field::Zero;
+use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Stream, Violation};
+use jolt_field::{One, Zero};
 use jolt_kernels::__device::{BytecodeCycleInput, BytecodeCycleScanner, BytecodeCycleStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_riscv::JoltTraceRow;
@@ -9,19 +9,39 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage6b::bytecode_read_raf::BytecodeReadRafCycle;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::BYTECODE_MAX_DEGREE;
+use crate::abi::{BytecodeKernels, SelectorMode, BYTECODE_MAX_DEGREE};
 use crate::bytecode::{extend_factors, split, BytecodeWorker, STAGES};
-use crate::hot::Hot;
-use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
+use crate::hot::{Hot, HotSource};
+use crate::one_hot::{self, Kernels, Layout, Shape, Tables, BYTECODE_BYTES, GATHER_PAIRS};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, upload, Buffer, THREADS};
+use crate::rounds::{dense_rows, download, upload, Buffer, THREADS};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct BytecodeCycle;
 type Relation = BytecodeReadRafCycle<Scalar>;
 const EXTRA: usize = if cfg!(feature = "akita") { 3 } else { 1 };
+const FIELD: usize = size_of::<<Scalar as AbiType>::Device>();
+
+impl Layout {
+    // Split equality factors fit through the first bind, so never store
+    // full-length coefficient columns unless the next round gathers.
+    fn coefficient_rows(self) -> usize {
+        let budget = BYTECODE_BYTES - self.dense_fields() * FIELD;
+        dense_rows(EXTRA, budget).min((self.local() / 2).max(4 * GATHER_PAIRS))
+    }
+
+    fn cycle_fields(self, degree: usize, width: usize, height: usize) -> Result<usize, Decline> {
+        let rows = self.coefficient_rows();
+        if rows <= 2 * GATHER_PAIRS || self.local() / rows > width {
+            return Err(Decline::UnsupportedShape("bytecode coefficient depth"));
+        }
+        let factors = 2 * STAGES * (width + height) + self.local() / rows;
+        let partials = degree * ((self.local() / 2).div_ceil(THREADS as usize) + 1);
+        Ok(self.fields() + EXTRA * (rows + rows / 2) + factors + partials)
+    }
+}
 
 impl BytecodeCycle {
     fn shape(relation: &Relation) -> Shape {
@@ -52,7 +72,7 @@ impl DeviceKernel<Relation> for BytecodeCycle {
         let log_k = relation.dimensions().log_k();
         let cycles = cx.rows.cycles();
         let local = cycles / cx.workers;
-        let layout = Self::shape(relation).plan(local)?;
+        let layout = Self::shape(relation).plan(local, EXTRA, BYTECODE_BYTES)?;
         if log_t > 32
             || cycles != 1usize << log_t
             || log_k > 32
@@ -64,14 +84,8 @@ impl DeviceKernel<Relation> for BytecodeCycle {
         if height == 0 {
             return Err(Decline::BelowMinimumSize);
         }
-        let factors = STAGES * (width + height);
-        let partials = relation.degree() * ((local / 2).div_ceil(THREADS as usize) + 1);
-        let fields = layout.fields() + EXTRA * (local + local / 2) + factors + partials;
-        let physical = cx.rows.physical_cycles();
-        cx.trace_with(|worker| {
-            Hot::bytes(physical.saturating_sub(worker * local).min(local))
-                + fields * size_of::<<Scalar as AbiType>::Device>()
-        })
+        let fields = layout.cycle_fields(relation.degree(), width, height)?;
+        cx.one_hot(HotSource::Addresses, fields * FIELD)
     }
 
     fn prepare(
@@ -91,7 +105,7 @@ impl DeviceKernel<Relation> for BytecodeCycle {
         let trace = ResidentTrace::acquire(runtime, session, plan)?;
         trace.ensure_hot(witness)?;
         let layout = Self::shape(inputs.relation)
-            .plan(trace.cycles / trace.workers())
+            .plan(trace.cycles / trace.workers(), EXTRA, BYTECODE_BYTES)
             .map_err(|_| KernelError::InvariantViolation {
                 reason: "invalid admitted bytecode cycle shape",
             })?;
@@ -181,7 +195,78 @@ impl BytecodeCycleScanner<Scalar> for CudaBytecodeCycle {
     }
 }
 
+struct Factors {
+    eq: Buffer,
+    spare: Buffer,
+    weights: Buffer,
+    width: usize,
+    height: usize,
+    terms: usize,
+    fused: usize,
+    entry: Scalar,
+    span: usize,
+    cached_inc: bool,
+}
+
+impl Factors {
+    #[expect(unsafe_code, reason = "checked tensor and weight launches")]
+    fn bind(
+        &mut self,
+        stream: Stream<'_>,
+        kernels: &BytecodeKernels<Scalar>,
+        common: &Kernels,
+        r: Scalar,
+    ) -> Result<(), CudaError> {
+        let count = self.terms + self.fused;
+        let len = count * (self.width / 2 + self.height);
+        if self.width < 2
+            || self.span * 2 > self.weights.len()
+            || self.eq.len() < count * (self.width + self.height)
+            || self.spare.len() < len
+        {
+            return Err(invalid());
+        }
+        // SAFETY: each factor covers the full shard and the two arrays
+        // alternate as the low axis halves. The weights double in place.
+        unsafe {
+            kernels.bytecode_bind_factors.launch(
+                stream,
+                Grid::new(dimension(len)?.div_ceil(THREADS), THREADS),
+                &self.eq,
+                dimension(self.width)?,
+                dimension(self.height)?,
+                dimension(count)?,
+                r,
+                &mut self.spare,
+            )?;
+            if self.fused != 0 {
+                let n = dimension(self.span)?;
+                common.one_hot_double.launch(
+                    stream,
+                    Grid::new(n.div_ceil(THREADS), THREADS),
+                    &mut self.weights,
+                    n,
+                    r,
+                )?;
+            }
+        }
+        std::mem::swap(&mut self.eq, &mut self.spare);
+        self.width /= 2;
+        self.span *= 2;
+        self.entry *= Scalar::one() - r;
+        Ok(())
+    }
+}
+
+fn invalid() -> CudaError {
+    CudaError::Contract {
+        operation: "bytecode cycle tables",
+        violation: Violation::MissingAllocation,
+    }
+}
+
 pub(crate) struct CycleTables {
+    factors: Option<Factors>,
     selectors: Tables,
     shape: Shape,
     coefficients: Buffer,
@@ -202,10 +287,6 @@ impl BytecodeWorker {
         request: CycleRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let invalid = || CudaError::Contract {
-            operation: "bytecode cycle tables",
-            violation: Violation::MissingAllocation,
-        };
         match request {
             CycleRequest::Start {
                 layout,
@@ -218,6 +299,7 @@ impl BytecodeWorker {
                 chunks,
             } => {
                 let local = layout.local();
+                let dense = layout.coefficient_rows();
                 if layout.shape().instruction != 0
                     || layout.shape().ram != 0
                     || hot.len() > local
@@ -225,40 +307,36 @@ impl BytecodeWorker {
                     || !(1..=BYTECODE_MAX_DEGREE).contains(&degree)
                     || !width.is_power_of_two()
                     || width > local
+                    || dense <= 2 * GATHER_PAIRS
+                    || local / dense > width
                     || !local.is_power_of_two()
                     || (fused != 0) != cfg!(feature = "akita")
-                    || terms > STAGES
+                    || !(1..=STAGES).contains(&terms)
                     || fused > STAGES - terms
                     || eq.len() != (terms + fused) * (width + local / width)
                 {
                     return Err(invalid());
                 }
                 let selectors = Tables::new(stream, layout, &chunks)?;
-                let mut coefficients = Buffer::alloc(stream, EXTRA * local)?;
-                let eq = upload(stream, &eq)?;
-                let len = dimension(local)?;
-                // SAFETY: each equality term covers the complete shard. Only
-                // live cycles load a fused increment from the resident rows.
-                unsafe {
-                    self.kernels.bytecode_coefficients.launch(
-                        stream,
-                        Grid::new(len.div_ceil(THREADS), THREADS),
-                        rows,
-                        dimension(hot.len())?,
-                        len,
-                        &eq,
-                        width.ilog2(),
-                        dimension(terms)?,
-                        dimension(fused)?,
-                        entry,
-                        &mut coefficients,
-                    )?;
-                }
+                let mut weights = Buffer::alloc(stream, local / dense)?;
+                weights.copy_in(stream, 0, &[Scalar::one().to_device()])?;
                 let state = CycleTables {
+                    factors: Some(Factors {
+                        eq: upload(stream, &eq)?,
+                        spare: Buffer::alloc(stream, eq.len())?,
+                        weights,
+                        width,
+                        height: local / width,
+                        terms,
+                        fused,
+                        entry,
+                        span: 1,
+                        cached_inc: false,
+                    }),
                     selectors,
                     shape: layout.shape(),
-                    coefficients,
-                    bound: Buffer::alloc(stream, EXTRA * (local / 2))?,
+                    coefficients: Buffer::alloc(stream, EXTRA * dense)?,
+                    bound: Buffer::alloc(stream, EXTRA * (dense / 2))?,
                     partials: Buffer::alloc(
                         stream,
                         degree * (local / 2).div_ceil(THREADS as usize),
@@ -275,33 +353,107 @@ impl BytecodeWorker {
                 let gather = pairs == GATHER_PAIRS;
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
                 let degree = dimension(state.out.len())?;
-                // SAFETY: step validates the bind and both table strides.
-                // Every pair binds all columns and emits one sample per lane.
-                unsafe {
-                    self.kernels.bytecode_cycle.launch(
-                        stream,
-                        Grid::new(blocks, THREADS),
-                        &hot.pc,
-                        dimension(hot.len())?,
-                        dimension(state.shape.bytecode)?,
-                        dimension(state.shape.bits)?,
-                        &ra.branches,
-                        &ra.src,
-                        &mut ra.dst,
-                        dimension(2 * pairs)?,
-                        step.width,
-                        step.mode,
-                        step.r,
-                        degree,
-                        u32::from(cfg!(feature = "akita")),
-                        u32::from(bind.is_some()),
-                        u32::from(gather),
-                        &state.coefficients,
-                        &mut state.bound,
-                        &mut state.partials,
-                    )?;
-                }
-                if bind.is_some() {
+                let len = 2 * pairs;
+                let grid = Grid::new(blocks, THREADS);
+                let live = dimension(hot.len())?;
+                let cols = dimension(state.shape.bytecode)?;
+                let bits = dimension(state.shape.bits)?;
+                if let Some(factors) = &mut state.factors {
+                    if let Some(r) = bind {
+                        factors.bind(stream, &self.kernels, kernels, r)?;
+                    }
+                    let dense = state.coefficients.len() / EXTRA;
+                    let materialize = len == dense;
+                    if gather || factors.width * factors.height != len {
+                        return Err(invalid());
+                    }
+                    // Until selector materialization both dense buffers are idle.
+                    // Cache the 4*dense increments in dst, then 2*dense in src,
+                    // so the final pass can read src while filling dst.
+                    let reverse = len == 2 * dense && step.mode == SelectorMode::Lazy as u32;
+                    let (src, dst) = if reverse {
+                        (&ra.dst, &mut ra.src)
+                    } else {
+                        (&ra.src, &mut ra.dst)
+                    };
+                    let cache = factors.fused > 0
+                        && step.mode == SelectorMode::Lazy as u32
+                        && (reverse || len == 4 * dense)
+                        && len <= dst.len();
+                    if factors.cached_inc
+                        && (src.len() < 2 * len
+                            || step.mode == SelectorMode::Dense as u32
+                            || !(reverse || materialize))
+                    {
+                        return Err(invalid());
+                    }
+                    let writes = u32::from(materialize)
+                        | (u32::from(cache) << 1)
+                        | (u32::from(factors.cached_inc) << 2);
+                    // SAFETY: Tables::step checks both selector strides. Only
+                    // live rows supply increments. Factors cover len rows with
+                    // span weights apiece. Cache writes and selector writes
+                    // are mutually exclusive. Both cache bounds were checked.
+                    unsafe {
+                        self.kernels.bytecode_factored.launch(
+                            stream,
+                            grid,
+                            &hot.pc,
+                            live,
+                            cols,
+                            bits,
+                            &ra.branches,
+                            src,
+                            dst,
+                            dimension(len)?,
+                            step.width,
+                            step.mode,
+                            step.r,
+                            degree,
+                            rows,
+                            &factors.eq,
+                            factors.width.ilog2(),
+                            dimension(factors.terms)?,
+                            dimension(factors.fused)?,
+                            factors.entry,
+                            &factors.weights,
+                            dimension(factors.span)?,
+                            writes,
+                            &mut state.coefficients,
+                            &mut state.partials,
+                        )?;
+                    }
+                    factors.cached_inc = cache;
+                    if materialize {
+                        state.factors = None;
+                    }
+                } else {
+                    // SAFETY: step checked the selector strides. The dense
+                    // columns halve into the alternate buffer on every bind.
+                    unsafe {
+                        self.kernels.bytecode_cycle.launch(
+                            stream,
+                            grid,
+                            &hot.pc,
+                            live,
+                            cols,
+                            bits,
+                            &ra.branches,
+                            &ra.src,
+                            &mut ra.dst,
+                            dimension(len)?,
+                            step.width,
+                            step.mode,
+                            step.r,
+                            degree,
+                            u32::from(cfg!(feature = "akita")),
+                            u32::from(bind.is_some()),
+                            u32::from(gather),
+                            &state.coefficients,
+                            &mut state.bound,
+                            &mut state.partials,
+                        )?;
+                    }
                     std::mem::swap(&mut state.coefficients, &mut state.bound);
                 }
                 if gather {
@@ -314,5 +466,38 @@ impl BytecodeWorker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ra::{CudaInstructionRa, CudaRamRaVirtualization};
+
+    /// A 2^28-cycle shard's stage 6b cycle tables, hot cache and resident
+    /// trace must leave 3 GiB of a 32 GiB device for the context and the
+    /// buffers no plan counts.
+    #[test]
+    fn full_shard_cycle_tables_fit_alongside_the_hot_cache() -> Result<(), Decline> {
+        let log_t = 28;
+        let local = 1 << log_t;
+        let bits = if cfg!(feature = "akita") { 4 } else { 8 };
+        let shape = |instruction, bytecode, ram| Shape {
+            instruction,
+            bytecode,
+            ram,
+            bits,
+        };
+        let all = shape(128 / bits, 16 / bits, 16 / bits);
+        let (width, height) = split(local, 1);
+        let cycle = shape(0, all.bytecode, 0).plan(local, EXTRA, BYTECODE_BYTES)?;
+        let fields = cycle.cycle_fields(BYTECODE_MAX_DEGREE, width, height)?
+            + crate::booleanity::cycle_fields(all, log_t, 1)?
+            + crate::ra::cycle_fields::<CudaInstructionRa>(shape(all.instruction, 0, 0), log_t, 1)?
+            + crate::ra::cycle_fields::<CudaRamRaVirtualization>(shape(0, 0, all.ram), log_t, 1)?;
+        let cache = HotSource::Both.cache_bytes(local, false, false);
+        let retained = local * size_of::<JoltTraceRow>();
+        assert!(fields * FIELD + cache + retained <= 29 << 30);
+        Ok(())
     }
 }

@@ -6,11 +6,20 @@
 #include "jolt/trace_row.cuh"
 
 namespace bytecode {
+struct Update {
+    uint64_t pre, post;
+};
+
+__device__ Update update(const jolt::TraceRow &row) {
+    if (row.store()) return {row.ram_read_value(), row.ram_write_value()};
+    if (row.rd_index() != UINT32_MAX) return {row.rd_pre_value(), row.rd_write_value()};
+    return {};
+}
+
 template<class F>
 __device__ F increment(const jolt::TraceRow &row) {
-    if (!row.store() && row.rd_index() == UINT32_MAX) return {};
-    const auto pre = row.store() ? row.ram_read_value() : row.rd_pre_value();
-    const auto post = row.store() ? row.ram_write_value() : row.rd_write_value();
+    const auto [pre, post] = update(row);
+    if (pre == post) return {};
     return F::from_u64(post) - F::from_u64(pre);
 }
 
@@ -110,19 +119,14 @@ __device__ F coefficient(const F *eq, unsigned j, unsigned log_width,
 }
 
 template<class F>
-__device__ void coefficients(const uint8_t *rows, unsigned live, unsigned len,
-                             const F *eq, unsigned log_width, unsigned terms,
-                             unsigned fused, F entry, F *out) {
-    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= len) return;
-    const unsigned height = len >> log_width;
-    F value = coefficient(eq, j, log_width, height, terms);
-    out[j] = j == 0 ? value + entry : value;
-    if (fused) {
-        const auto *point = eq + terms * ((1u << log_width) + height);
-        out[uint64_t(len)+j] = coefficient(point, j, log_width, height, fused);
-        out[2ull*len+j] = j < live ? increment<F>(reinterpret_cast<const jolt::TraceRow *>(rows)[j]) : F{};
-    }
+__device__ void bind_factors(const F *src, unsigned width, unsigned height,
+                             unsigned count, F r, F *dst) {
+    const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned stride = width / 2 + height;
+    if (i >= uint64_t(count) * stride) return;
+    const unsigned term = i / stride, j = i % stride;
+    src += uint64_t(term) * (width + height);
+    dst[i] = j < width / 2 ? bind(src + 2*j, r) : src[j + width / 2];
 }
 
 template<class F>
@@ -131,25 +135,90 @@ struct Pair {
 };
 
 template<class F>
-__device__ Pair<F> pair(const F *src, F *dst, uint64_t index, unsigned fold, F r) {
-    const uint64_t i = 2*index;
-    if (!fold) return {src[i], src[i+1]};
-    Pair<F> p{bind(src + 2*i, r), bind(src + 2*i + 2, r)};
-    dst[i] = p.lo;
-    dst[i+1] = p.hi;
-    return p;
-}
+struct Dense {
+    const F *src;
+    F *dst;
+    unsigned len, fold;
+    F r;
+
+    template<unsigned Column>
+    __device__ Pair<F> pair(unsigned j) const {
+        const uint64_t i = uint64_t(Column) * len + 2*j;
+        if (!fold) return {src[i], src[i+1]};
+        Pair<F> p{bind(src + 2*i, r), bind(src + 2*i + 2, r)};
+        dst[i] = p.lo;
+        dst[i+1] = p.hi;
+        return p;
+    }
+};
+
+template<class F>
+struct Factored {
+    const jolt::TraceRow *rows;
+    unsigned live, len;
+    const F *eq;
+    unsigned log_width, terms, fused;
+    F entry;
+    const F *weights;
+    unsigned span;
+    F *dst;
+    const F *previous;
+    F *cache;
+    F r;
+
+    // Each low-to-high bind halves the low equality axis. Increment rows
+    // have no tensor structure, so gather them with the same branch weights.
+    template<unsigned Column>
+    __device__ F value(unsigned j) const {
+        const unsigned height = len >> log_width;
+        if constexpr (Column == 0) {
+            auto x = coefficient(eq, j, log_width, height, terms);
+            return j ? x : x + entry;
+        } else if constexpr (Column == 1) {
+            const auto *point = eq + uint64_t(terms) * ((1u << log_width) + height);
+            return coefficient(point, j, log_width, height, fused);
+        } else {
+            if (previous) return bind(previous + 2ull*j, r);
+            if (span == 1) return j < live ? increment<F>(rows[j]) : F{};
+            const unsigned start = j * span;
+            jolt::SmallScalarAccumulator<F> sum{};
+            for (unsigned k = 0; k < span && start + k < live; ++k) {
+                const auto [pre, post] = update(rows[start+k]);
+                if (post > pre) sum.add_product(weights[k], post - pre);
+                else if (pre > post) sum.add_product(-weights[k], pre - post);
+            }
+            return sum.reduce();
+        }
+    }
+
+    template<unsigned Column>
+    __device__ Pair<F> pair(unsigned j) const {
+        Pair<F> p{value<Column>(2*j), value<Column>(2*j+1)};
+        if constexpr (Column == 2) {
+            if (cache) {
+                cache[2*j] = p.lo;
+                cache[2*j+1] = p.hi;
+            }
+        }
+        if (dst) {
+            const uint64_t i = uint64_t(Column) * len + 2*j;
+            dst[i] = p.lo;
+            dst[i+1] = p.hi;
+        }
+        return p;
+    }
+};
 
 // Evaluate at 0, 2, ..., degree. The gather runs the same binds, but the
 // host samples those columns after concatenating the workers' shards.
-template<int Max, class F>
-__device__ void cycle(jolt::Selectors<F> ra, unsigned degree, bool fused, unsigned fold,
-                      bool gather, const F *extra, F *bound, F *partials) {
+template<int Max, class F, class Extra>
+__device__ void cycle(jolt::Selectors<F> ra, unsigned degree, bool fused,
+                      bool gather, Extra extra, F *partials) {
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     const uint64_t pairs = ra.len / 2;
     F samples[Max]{};
     if (j < pairs) {
-        auto c = pair(extra, bound, j, fold, ra.r);
+        auto c = extra.template pair<0>(j);
         if (!gather) {
             samples[0] = c.lo;
             const F delta = c.hi - c.lo;
@@ -159,8 +228,8 @@ __device__ void cycle(jolt::Selectors<F> ra, unsigned degree, bool fused, unsign
             }
         }
         if (fused) {
-            auto a = pair(extra, bound, j+pairs, fold, ra.r);
-            auto b = pair(extra, bound, j+2*pairs, fold, ra.r);
+            auto a = extra.template pair<1>(j);
+            auto b = extra.template pair<2>(j);
             if (!gather) {
                 samples[0] = samples[0] + a.lo*b.lo;
                 const F da = a.hi-a.lo, db = b.hi-b.lo;
@@ -200,11 +269,24 @@ __device__ void cycle(jolt::Selectors<F> ra, unsigned degree, bool fused, unsign
 }
 
 #define BYTECODE(F, suffix)                                                                                   \
-    extern "C" __global__ void bytecode_coefficients__##suffix(                                               \
-        const uint8_t *rows, uint32_t live, uint32_t len, const F *eq, uint32_t log_width,                    \
-        uint32_t terms, uint32_t fused, F entry, F *out) {                                                    \
-        bytecode::coefficients(rows,live,len,eq,log_width,terms,fused,entry,out);                             \
-    }                                                                                                         \
+    extern "C" __global__ void bytecode_bind_factors__##suffix(                                              \
+        const F *src, uint32_t width, uint32_t height, uint32_t count, F r, F *dst) {                        \
+        bytecode::bind_factors(src,width,height,count,r,dst);                                                \
+    }                                                                                                        \
+    extern "C" __global__ void bytecode_factored__##suffix(                                                  \
+        const uint32_t *pc, uint32_t live, uint32_t cols, uint32_t bits, const F *branches,                  \
+        const F *src, F *dst, uint32_t len, uint32_t width, uint32_t mode, F r,                              \
+        uint32_t degree, const uint8_t *rows, const F *eq, uint32_t log_width, uint32_t terms,               \
+        uint32_t fused, F entry, const F *weights, uint32_t span, uint32_t flags,                            \
+        F *extra, F *partials) {                                                                             \
+        const jolt::Selectors<F> ra{{nullptr,pc,nullptr,live},{0,cols,0,bits},branches,src,dst,              \
+                                      len,width,mode,r};                                                     \
+        const bytecode::Factored<F> factors{reinterpret_cast<const jolt::TraceRow *>(rows),live,             \
+                                            len,eq,log_width,terms,fused,entry,weights,span,                 \
+                                            flags & 1 ? extra : nullptr, flags & 4 ? src : nullptr,          \
+                                            flags & 2 ? dst : nullptr, r};                                   \
+        bytecode::cycle<bytecode::max_degree>(ra,degree,fused,false,factors,partials);                       \
+    }                                                                                                        \
     extern "C" __global__ void bytecode_cycle__##suffix(                                                      \
         const uint32_t *pc, uint32_t live, uint32_t cols, uint32_t bits, const F *branches,                   \
         const F *src, F *dst, uint32_t len, uint32_t width, uint32_t mode, F r,                               \
@@ -212,7 +294,8 @@ __device__ void cycle(jolt::Selectors<F> ra, unsigned degree, bool fused, unsign
         const F *extra, F *bound, F *partials) {                                                              \
         const jolt::Selectors<F> ra{{nullptr,pc,nullptr,live},{0,cols,0,bits},branches,src,dst,               \
                                       len,width,mode,r};                                                      \
-        bytecode::cycle<bytecode::max_degree>(ra,degree,fused,fold,gather,extra,bound,partials);              \
+        const bytecode::Dense<F> dense{extra,bound,len,fold,r};                                              \
+        bytecode::cycle<bytecode::max_degree>(ra,degree,fused,gather,dense,partials);                         \
     }                                                                                                         \
     extern "C" __global__ void bytecode_clear__##suffix(uint64_t *sums, uint32_t n) {                         \
         const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;                                             \

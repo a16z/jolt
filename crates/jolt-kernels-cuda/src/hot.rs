@@ -8,10 +8,11 @@ use jolt_riscv::JoltTraceRow;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::LookupKernels;
+use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::ram_rw::RamWorker;
 use crate::rounds::THREADS;
-use crate::slot::Decline;
+use crate::slot::{Decline, Plan, PlanContext};
 use crate::Scalar;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,9 +72,47 @@ impl Hot {
     pub fn len(&self) -> usize {
         self.pc.len()
     }
+}
 
-    pub fn bytes(live: usize) -> usize {
-        (2 * live + 1) * size_of::<u32>()
+pub(crate) enum HotSource {
+    Lookup,
+    Addresses,
+    Both,
+}
+
+impl HotSource {
+    pub(crate) fn cache_bytes(&self, live: usize, lookup_cached: bool, hot_cached: bool) -> usize {
+        let indices = if !lookup_cached && !matches!(self, Self::Addresses) {
+            Lookup::bytes_without_pc(live)
+        } else {
+            0
+        };
+        // Either cold path produces the PC. RAM validation also needs one flag.
+        let pc = !hot_cached && !lookup_cached;
+        let ram = !hot_cached && !matches!(self, Self::Lookup);
+        let words = usize::from(pc) * live + usize::from(ram) * (live + 1);
+        indices + words * size_of::<u32>()
+    }
+}
+
+impl PlanContext<'_> {
+    pub(crate) fn one_hot(self, source: HotSource, scratch: usize) -> Result<Plan, Decline> {
+        self.one_hot_with(source, |_| scratch)
+    }
+
+    pub(crate) fn one_hot_with(
+        self,
+        source: HotSource,
+        scratch: impl Fn(usize) -> usize,
+    ) -> Result<Plan, Decline> {
+        let local = self.rows.cycles() / self.workers;
+        let physical = self.rows.physical_cycles();
+        let lookup = self.lookup;
+        let hot = self.hot;
+        self.trace_with(|i| {
+            let live = physical.saturating_sub(i * local).min(local);
+            source.cache_bytes(live, lookup, hot) + scratch(live)
+        })
     }
 }
 

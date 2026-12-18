@@ -16,7 +16,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::BytecodeKernels;
 use crate::bytecode_cycle::CycleTables;
-use crate::hot::Hot;
+use crate::hot::{Hot, HotSource};
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, download, upload, Buffer, BUCKET_SLOTS, THREADS};
@@ -136,10 +136,7 @@ impl DeviceKernel<Relation> for BytecodeAddress {
             + shape.slots() * size_of::<u64>();
         let rounds = ProductTables::scratch(shape.cells(), STAGES + 1) * size_of::<Device>();
         let scratch = 2 * shape.cells() * size_of::<Device>() + scatter.max(rounds);
-        let physical = cx.rows.physical_cycles();
-        cx.trace_with(|worker| {
-            scratch + Hot::bytes(physical.saturating_sub(worker * local).min(local))
-        })
+        cx.one_hot(HotSource::Addresses, scratch)
     }
 
     fn prepare(
