@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797564086116,
+  "lastUpdate": 1797566701915,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -287122,6 +287122,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888132,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1815276cf91bc381c058b938ff576e47ba33de16",
+          "message": "feat(cuda): scan Spartan shift over resident trace shards (#2606)\n\n* feat(cuda): scan Spartan shift over resident trace shards\n\nShare the optimized prefix-suffix rounds with a CUDA scanner that builds four Q columns and regenerates the five PC and flag columns at the dense transition. Keep padding implicit on device and combine the per-worker reductions in shard order.\n\n* Account for each enclosed upload separately in stage timings\n\nPR #1618 can upload more than once in a single stage with two workers. Subtract only the duration of the current event from its enclosing member and stage.\n\n* Build nonwrapping successor tables by shifting equality evaluations\n\nFor every Boolean column j > 0 the unique predecessor is j - 1. Copying those evaluations reuses the existing equality builder and preserves the zero entry and arbitrary scaling.\n\n* Fuse Spartan shift host binds and defer dense gamma mixing\n\nKeep prefix carries as two scalars at index zero and reuse both suffix factors across the scanner calls. Fold the contiguous rows into independent chunks while summing their constant and quadratic terms. This leaves gamma weighting outside the dense inner loop and preserves both final equality pins.\n\n* Give a missing CPU shift slot a diagnostic\n\n* refactor(cuda): map CUDA fold failures through one helper\n\nThe shift and claim-reduction scanners each built the same\nSumcheckKernelError::ComputeBackend value from a CudaError inline. Add\nround_error next to device_error in slot.rs, which already owns the\nKernelError mapping, and call it from both fold paths so the backend label\nand message have one owner. Behaviour is unchanged.\n\n* refactor(jolt-riscv): name the no-op bytecode PC in the row layout\n\nThe device header generator wrote the no-op rule as the literal\n`pc() == 0`, while the other decoded accessors take their constants from\njolt_riscv::trace_row::layout. Export NOOP_PC from the layout, use it in\nJoltTraceRow::is_noop, the constructor's IsNoop check and the canonical\nno-op row, and emit it from the generator. The generated trace_row.cuh is\nbyte-identical.\n\n* docs(jolt-riscv): name NOOP_PC in the meta-word layout doc\n\nThe doc on the meta-word constants still derived IsNoop from the literal\n`bytecode_pc == 0`, while is_noop, the constructor check and the device header\ngenerator now take the no-op PC from layout::NOOP_PC. Name the constant there\ntoo, so no non-test code in jolt-riscv restates the literal.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T18:46:51-08:00",
+          "tree_id": "58f9c14ef2f46c9fb38f3d6befb11465b9885328",
+          "url": "https://github.com/a16z/jolt/commit/1815276cf91bc381c058b938ff576e47ba33de16"
+        },
+        "date": 1797566688677,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.0931,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888288,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.6064,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463820,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464764,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463840,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8601,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464104,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 889184,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.9448,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463872,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.2531,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463544,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.2118,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 133596,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 2.103,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 887416,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6696,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463884,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.493,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463960,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 28.1619,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 464172,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.9756,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463824,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 39.2454,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 745292,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 19.5053,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 607548,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 81.2672,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629396,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.9947,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464148,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.4384,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464232,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.4312,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 889116,
             "unit": "KB",
             "extra": ""
           }
