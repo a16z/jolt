@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
-use jolt_field::Zero;
+use jolt_field::{One, Zero};
 use jolt_kernels::__device::{ValueScanner, ValueStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{EqPolynomial, TensorEqTable};
@@ -15,14 +15,13 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ValueKernels;
 use crate::prefix::dimension;
-use crate::ram::address_eq_fields;
+use crate::ram::{address_eq_fields, address_eq_weights, address_log_width};
 use crate::reg_rw::RegWorker;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, dense_rows, download, round_error, upload, BindPrefix, Buffer, HOST_PAIRS, TERMS,
-    THREADS,
+    combine, dense_rows, download, upload, BindPrefix, Buffer, HOST_PAIRS, TERMS, THREADS,
 };
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RamVal;
@@ -48,6 +47,15 @@ fn blocks(live: usize) -> usize {
     live.div_ceil(2 * THREADS as usize).max(1)
 }
 
+fn lt_fields(high: usize, low: usize) -> usize {
+    2 * high + low
+}
+
+fn table_fields(live: usize) -> [usize; 2] {
+    let len = dense_len(live);
+    [2 * len, 2 * len.div_ceil(2)]
+}
+
 fn plan_value(cx: PlanContext, log_t: usize, address: usize) -> Result<Plan, Decline> {
     let cycles = cx.rows.cycles();
     if log_t > 32 || cycles != 1usize << log_t {
@@ -62,14 +70,13 @@ fn plan_value(cx: PlanContext, log_t: usize, address: usize) -> Result<Plan, Dec
     if high < cx.workers || local > u32::MAX as usize {
         return Err(Decline::UnsupportedShape("value LT shard"));
     }
-    let lt = low + 2 * (high / cx.workers);
+    let lt = lt_fields(high / cx.workers, low);
     let physical = cx.rows.physical_cycles();
     cx.trace_with(|worker| {
         let live = physical.saturating_sub(worker * local).min(local);
-        let len = dense_len(live);
-        let tables = 2 * (len + len.div_ceil(2));
+        let [data, spare] = table_fields(live);
         let reduction = partial_fields(live) + FIRST_TERMS;
-        (tables + reduction + lt + address + log_t) * size_of::<Device>()
+        (data + spare + reduction + lt + address + log_t) * size_of::<Device>()
     })
 }
 
@@ -151,7 +158,7 @@ pub(crate) enum ValRequest {
     Start {
         source: Source,
         weights: Arc<[Scalar]>,
-        gamma: Scalar,
+        lt_offset: Scalar,
         high: usize,
         first: usize,
     },
@@ -167,16 +174,18 @@ impl ValueScanner<Scalar> for CudaValueScanner {
         &self,
         address: &[Scalar],
         cycle: &[Scalar],
-        gamma: Scalar,
+        lt_offset: Scalar,
     ) -> Result<[Scalar; TERMS], KernelError<Scalar>> {
         let weights: Arc<[Scalar]> = match self.source {
             Source::Ram { .. } => {
-                let eq = TensorEqTable::new(address);
-                eq.e_in()
-                    .iter()
-                    .chain(eq.e_out())
-                    .chain(cycle)
-                    .copied()
+                let vars = address.len();
+                let eq = TensorEqTable::new_with_scaling_and_split(
+                    address,
+                    Scalar::one(),
+                    vars - address_log_width(vars),
+                );
+                address_eq_weights(&eq)
+                    .chain(cycle.iter().copied())
                     .collect()
             }
             Source::Registers => {
@@ -191,7 +200,7 @@ impl ValueScanner<Scalar> for CudaValueScanner {
             weights: Arc::clone(&weights),
             high,
             first: worker * high,
-            gamma,
+            lt_offset,
         });
         let [zero, two, three, invalid] = self
             .trace
@@ -231,7 +240,7 @@ impl ValueScanner<Scalar> for CudaValueScanner {
             return Ok(ValueStep::Samples(combine(shards).map_err(round_error)?));
         }
         let mut inc = Vec::with_capacity(rows);
-        let mut ra = Vec::with_capacity(rows);
+        let mut selector = Vec::with_capacity(rows);
         let mut lt = Vec::with_capacity(rows);
         for shard in shards {
             if shard.len() != 3 * local {
@@ -239,13 +248,13 @@ impl ValueScanner<Scalar> for CudaValueScanner {
                     reason: "wrong value shard length",
                 });
             }
-            for &[i, a, l] in shard.as_chunks::<3>().0 {
+            for &[i, s, l] in shard.as_chunks::<3>().0 {
                 inc.push(i);
-                ra.push(a);
+                selector.push(s);
                 lt.push(l);
             }
         }
-        Ok(ValueStep::Columns { inc, ra, lt })
+        Ok(ValueStep::Columns { inc, selector, lt })
     }
 }
 
@@ -282,10 +291,17 @@ struct Tables {
     out: Buffer,
 }
 
-fn invalid() -> CudaError {
+fn missing() -> CudaError {
     CudaError::Contract {
         operation: "value tables",
         violation: Violation::MissingAllocation,
+    }
+}
+
+fn size_error(from: usize, to: usize) -> CudaError {
+    CudaError::Contract {
+        operation: "value dimensions",
+        violation: Violation::LengthMismatch { from, to },
     }
 }
 
@@ -324,26 +340,22 @@ impl ValWorker {
                 weights,
                 first,
                 high,
-                gamma,
+                lt_offset,
             } => {
                 let live = trace.len() / size_of::<JoltTraceRow>();
                 if !high.is_power_of_two() {
-                    return Err(invalid());
+                    return Err(size_error(high, high.next_power_of_two()));
                 }
                 let (selector, offset) = match source {
-                    Source::Ram { lowest, log_k } if log_k < 32 => {
-                        let log_width = log_k.div_ceil(2);
-                        let offset = address_eq_fields(log_k);
-                        (
-                            Selector::Ram {
-                                lowest,
-                                words: 1 << log_k,
-                                log_width: dimension(log_width)?,
-                            },
-                            offset,
-                        )
-                    }
-                    Source::Ram { .. } => return Err(invalid()),
+                    Source::Ram { lowest, log_k } if log_k < 32 => (
+                        Selector::Ram {
+                            lowest,
+                            words: 1 << log_k,
+                            log_width: dimension(address_log_width(log_k))?,
+                        },
+                        address_eq_fields(log_k),
+                    ),
+                    Source::Ram { log_k, .. } => return Err(size_error(log_k, 31)),
                     Source::Registers => {
                         let rd = match registers.take_destinations(id, live)? {
                             Some(rd) => rd,
@@ -353,33 +365,37 @@ impl ValWorker {
                         (Selector::Registers(rd), REGISTERS)
                     }
                 };
-                let log_t = weights.len().checked_sub(offset).ok_or_else(invalid)?;
+                let log_t = weights.len().saturating_sub(offset);
                 if !(2..=32).contains(&log_t) {
-                    return Err(invalid());
+                    return Err(size_error(weights.len(), offset + log_t.clamp(2, 32)));
                 }
                 let low = 1usize << CudaValueScanner::low_vars(log_t);
-                if first
-                    .checked_add(high)
-                    .is_none_or(|end| end > (1usize << log_t) / low)
-                {
-                    return Err(invalid());
+                let domain = (1usize << log_t) / low;
+                let end = first.saturating_add(high);
+                if end > domain {
+                    return Err(size_error(end, domain));
                 }
                 let rows = high * low;
-                if live > rows || rows > u32::MAX as usize {
-                    return Err(invalid());
+                if live > rows {
+                    return Err(size_error(live, rows));
+                }
+                if rows > u32::MAX as usize {
+                    return Err(size_error(rows, u32::MAX as usize));
                 }
                 let native = Native {
                     prefix: BindPrefix::default(),
                     address: upload(stream, &weights)?,
                     selector,
                 };
-                let mut lt = Buffer::alloc(stream, 2 * high + low)?;
+                let mut lt = Buffer::alloc(stream, lt_fields(high, low))?;
                 let n = blocks(live);
                 let mut partials = Buffer::alloc(stream, partial_fields(live))?;
                 let high = dimension(high)?;
                 let low = dimension(low)?;
-                // SAFETY: the cycle point follows the address weights.
-                // Each shard covers a contiguous range of high indices.
+                // SAFETY: the address weights hold offset + log_t fields and
+                // lt the 2*high + low fields the kernel writes. The checks
+                // above keep first + high inside the high domain and both
+                // shifts below 32.
                 unsafe {
                     self.kernels.val_lt.launch(
                         stream,
@@ -390,12 +406,19 @@ impl ValWorker {
                         dimension(first)?,
                         high,
                         low.ilog2(),
-                        gamma,
+                        lt_offset,
                         &mut lt,
                     )?;
                 }
-                // SAFETY: the validated factors cover both rows in each live
-                // pair, including an odd prefix's implicit zero partner.
+                // SAFETY: trace holds live complete rows. live <= rows, an
+                // even count, keeps every LT read in the table, including an
+                // odd prefix's zero partner. The address weights hold offset
+                // fields. RAM rows index both factors only for mapped words
+                // below words, and register rows index the weights only for
+                // destinations below words. rd is null (an empty buffer) or
+                // holds one byte per live row, which
+                // RegWorker::take_destinations checks. partials holds four
+                // fields per block.
                 unsafe {
                     let grid = Grid::new(dimension(n)?, THREADS);
                     match &native.selector {
@@ -432,6 +455,7 @@ impl ValWorker {
                         )?,
                     }
                 }
+                let [data, spare] = table_fields(live);
                 let mut tables = Tables {
                     native: Some(native),
                     live,
@@ -440,8 +464,8 @@ impl ValWorker {
                     high,
                     low,
                     partials,
-                    data: Buffer::alloc(stream, 2 * dense_len(live))?,
-                    spare: Buffer::alloc(stream, 2 * dense_len(live).div_ceil(2))?,
+                    data: Buffer::alloc(stream, data)?,
+                    spare: Buffer::alloc(stream, spare)?,
                     out: Buffer::alloc(stream, FIRST_TERMS)?,
                 };
                 let values = tables.reduce(&self.kernels, stream, n, FIRST_TERMS)?;
@@ -449,7 +473,7 @@ impl ValWorker {
                 Ok(values)
             }
             ValRequest::Bind { source, r, rows } => {
-                let tables = self.tables.get_mut(&(id, source)).ok_or_else(invalid)?;
+                let tables = self.tables.get_mut(&(id, source)).ok_or_else(missing)?;
                 let result = tables.bind(&self.kernels, stream, trace, r, rows)?;
                 if rows <= GATHER_ROWS {
                     let _ = self.tables.remove(&(id, source));
@@ -470,8 +494,11 @@ impl Tables {
         r: Scalar,
         rows: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
-        if rows < 2 || self.rows != 2 * rows {
-            return Err(invalid());
+        if rows < 2 {
+            return Err(size_error(rows, 2));
+        }
+        if self.rows != 2 * rows {
+            return Err(size_error(2 * rows, self.rows));
         }
         let gather = if rows <= GATHER_ROWS { rows } else { 0 };
         let size = dimension(rows)?;
@@ -501,9 +528,12 @@ impl Tables {
         let bound = self.live.div_ceil(2);
         let grid = Grid::new(dimension(blocks(bound.max(gather)))?, THREADS);
         let live = dimension(self.live)?;
-        // SAFETY: the native pass validated every address. Each window
-        // produces one row, stored only once it fits. Gather also emits
-        // padding into the reserved three-field rows in partials.
+        // SAFETY: the first bind reads the same rows, address weights and
+        // rd as the native launch, which validated every address. Each
+        // window produces one row, stored only once it fits, and later
+        // binds write ceil(live/2) rows in a separate buffer. Gather writes
+        // three fields per row, including padding, in the reserved
+        // partials buffer.
         unsafe {
             if let Some(native) = self.native.as_mut() {
                 let physical = dimension(trace.len() / size_of::<JoltTraceRow>())?;

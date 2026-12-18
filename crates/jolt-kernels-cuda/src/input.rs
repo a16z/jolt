@@ -19,11 +19,11 @@ use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, dense_rows, download, reduction_chunks, round_error, BindPrefix, Buffer, RoundPlan,
-    RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+    combine, dense_rows, download, reduction_chunks, BindPrefix, Buffer, RoundPlan, RoundScratch,
+    HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
 };
 use crate::shift::Shift;
-use crate::slot::{Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input.fatbin"));
@@ -122,6 +122,7 @@ pub(crate) struct InputRequest {
     gamma: Scalar,
     pairs: usize,
     need_one: bool,
+    gather: bool,
 }
 
 impl InstructionInputScanner<Scalar> for CudaInputScanner {
@@ -141,11 +142,13 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
             });
         }
         let pairs = inner.len() * outer.len() / workers;
+        let gather = pairs <= HOST_PAIRS;
         let request = |pass| InputRequest {
             pass,
             gamma,
             pairs,
             need_one,
+            gather,
         };
         let mut shards = if let Some(&r) = challenges.last() {
             self.0.input((0..workers).map(|_| request(Pass::Bind(r))))
@@ -155,7 +158,7 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
                 .input(plans.into_iter().map(|plan| request(Pass::Native(plan))))
         }
         .map_err(round_error)?;
-        let dense = if pairs <= HOST_PAIRS {
+        let dense = if gather {
             let mut columns = std::array::from_fn(|_| Vec::with_capacity(2 * pairs * workers));
             for shard in &mut shards {
                 let rows = shard.len().saturating_sub(TERMS) / COLUMNS;
@@ -229,6 +232,7 @@ impl InputWorker {
             gamma,
             pairs,
             need_one,
+            gather,
         } = request;
         let stream = context.stream(Lane::Compute);
         let live = rows.len() / size_of::<JoltTraceRow>();
@@ -389,7 +393,7 @@ impl InputWorker {
             download(stream, &scratch.out, terms as usize)?
         };
         values.resize(TERMS, Scalar::zero());
-        if pairs <= HOST_PAIRS {
+        if gather {
             let tables = self.tables.remove(&id).ok_or(CudaError::Contract {
                 operation: "instruction input gather",
                 violation: Violation::MissingAllocation,

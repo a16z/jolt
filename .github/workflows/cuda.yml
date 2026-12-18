@@ -10,6 +10,7 @@ on:
       - "crates/jolt-cuda-build/**"
       - "crates/jolt-kernels-cuda/**"
       - "crates/jolt-kernels/**"
+      - "crates/jolt-lookup-tables/**"
       - "crates/jolt-prover/**"
       - "crates/jolt-riscv/**"
       - "crates/jolt-witness/**"
@@ -97,7 +98,9 @@ jobs:
           cat /tmp/nvcc.log
           grep -Eq 'error: .*"empty".*linkage' /tmp/nvcc.log
       - name: Run host-only tests
-        run: cargo nextest run --locked -p jolt-cuda-build -p jolt-cuda -p jolt-kernels-cuda --features gpu-tests,cuda -E 'not test(/(^|::)gpu::/)' --cargo-quiet
+        run: |
+          cargo nextest run --locked -p jolt-cuda-build -p jolt-cuda -p jolt-kernels-cuda --features gpu-tests,cuda -E 'not test(/(^|::)gpu::/)' --cargo-quiet
+          cargo nextest run --locked -p jolt-kernels-cuda --features cuda,akita -E 'not test(/(^|::)gpu::/)' --cargo-quiet
       - name: Probe reports no device
         run: |
           set +e

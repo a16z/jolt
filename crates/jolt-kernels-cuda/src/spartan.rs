@@ -6,21 +6,23 @@ use jolt_field::{Ring, Zero};
 use jolt_kernels::__device::SpartanRound;
 use jolt_kernels::SumcheckKernelError;
 use jolt_poly::GruenSplitEqPolynomial;
+use jolt_riscv::trace_row::layout::NOOP_PC;
 use jolt_riscv::JoltTraceRow;
 
 use crate::abi::{OuterKernels, ProductKernels};
-use crate::outer::{self, INPUTS, NODES};
+use crate::outer::{self, RowKernel};
 use crate::resident::ResidentTrace;
 use crate::rounds::{
-    combine, dense_rows, download, reduction_chunks, round_error, upload, BindPrefix, Buffer,
-    Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+    combine, dense_rows, download, reduction_chunks, upload, BindPrefix, Buffer, Factors,
+    RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
 };
+use crate::slot::round_error;
 use crate::uniskip::Next;
 use crate::Scalar;
 
 impl Next {
     fn noop(self) -> u32 {
-        u32::from(self.bits as u32 == 0)
+        u32::from(self.bits as u32 == NOOP_PC)
     }
 }
 
@@ -94,7 +96,7 @@ pub(crate) enum Scan {
     OuterRows {
         next: Next,
         eq: Factors,
-        uniskip: bool,
+        kernel: RowKernel,
     },
     Prepare {
         next: Next,
@@ -232,8 +234,9 @@ impl SpartanWorker {
         let stream = context.stream(Lane::Compute);
         let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
         let (terms, columns) = match &scan {
-            Scan::OuterRows { eq, uniskip, .. } => {
-                (eq.terms, if *uniskip { NODES } else { INPUTS })
+            Scan::OuterRows { eq, kernel, .. } => {
+                kernel.check(eq)?;
+                (eq.terms, kernel.columns())
             }
             Scan::Round { pairs, .. } => (*pairs, 0),
             Scan::Prepare { local, .. } => (*local, 0),
@@ -245,7 +248,9 @@ impl SpartanWorker {
             violation: Violation::LaunchDimension { len: terms },
         })?;
         let (blocks, groups, threads) = match &scan {
-            Scan::OuterRows { eq, uniskip, .. } => outer::grid(n, eq.width as u32, *uniskip),
+            Scan::OuterRows { eq, kernel, .. } => {
+                outer::grid(n, eq.width as u32, matches!(kernel, RowKernel::Uniskip(_)))
+            }
             _ => (n.div_ceil(THREADS), 1, THREADS),
         };
         let grid = Grid::new(blocks * groups, threads);
@@ -290,21 +295,27 @@ impl SpartanWorker {
         };
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
         let reserve = match &scan {
-            Scan::OuterRows { uniskip: true, .. } => Some(outer::dense_cycles(terms)),
+            Scan::OuterRows {
+                kernel: RowKernel::Uniskip(_),
+                ..
+            } => Some(outer::dense_cycles(terms)),
             Scan::ProductUniskip { .. } => Some(dense_cycles(terms) / 2),
             _ => None,
         };
         match scan {
-            Scan::OuterRows { next, eq, uniskip } => {
+            Scan::OuterRows { next, eq, kernel } => {
                 let weights = upload(stream, &eq.values)?;
                 let width = eq.width as u32;
-                // SAFETY: live bounds all row reads. Factors::shards supplies
-                // one width per scale and terms/width high weights. Each
-                // block emits one partial per column in its group. Fp128
-                // uses two interleaved groups of 256-thread blocks.
+                // SAFETY: live bounds all row reads. RowKernel::check gave eq
+                // the five (uni-skip) or two (openings) width-sized factors
+                // the launched kernel reads, then terms/width high weights.
+                // Each block emits one partial per column in its group.
+                // BN254 openings have one block per outer weight in each
+                // group. Fp128 uses two interleaved groups of 256-thread
+                // blocks.
                 unsafe {
-                    if uniskip {
-                        self.outer.outer_uniskip.launch(
+                    match kernel {
+                        RowKernel::Uniskip(_) => self.outer.outer_uniskip.launch(
                             stream,
                             grid,
                             rows,
@@ -315,9 +326,8 @@ impl SpartanWorker {
                             &weights,
                             width,
                             &mut partials,
-                        )?;
-                    } else {
-                        self.outer.outer_openings.launch(
+                        )?,
+                        RowKernel::Openings(_) => self.outer.outer_openings.launch(
                             stream,
                             grid,
                             rows,
@@ -328,7 +338,7 @@ impl SpartanWorker {
                             &weights,
                             width,
                             &mut partials,
-                        )?;
+                        )?,
                     }
                 }
             }
@@ -372,8 +382,10 @@ impl SpartanWorker {
             Scan::ProductUniskip { next, eq, weights } => {
                 let coefficients = upload(stream, weights.as_flattened())?;
                 let factors = upload(stream, &eq.values)?;
-                // SAFETY: the two weight rows are fixed size. The split
-                // factors cover all n cycles and each block writes two sums.
+                // SAFETY: live bounds every row read, including the
+                // successor. The two weight rows are fixed size.
+                // Factors::shards supplies width inner and n/width outer
+                // weights, and each block writes two sums.
                 unsafe {
                     self.product.product_uniskip.launch(
                         stream,
@@ -533,6 +545,11 @@ impl SpartanWorker {
                     } else {
                         // SAFETY: each bind halves the previous pair count.
                         // The prefix initialized data and spare fits 4*terms.
+                        // RoundPlan stored this level's 2^log_width inner and
+                        // terms >> log_width outer weights at eq.inner and
+                        // eq.outer. Each block emits at most three partials,
+                        // and partials was sized for the first and largest
+                        // round.
                         unsafe {
                             self.outer.outer_round.launch(
                                 stream,

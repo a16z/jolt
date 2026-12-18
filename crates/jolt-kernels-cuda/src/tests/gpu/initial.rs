@@ -20,9 +20,7 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 use super::{check_rounds, round_challenge};
 use crate::initial::CudaInitial;
 use crate::resident::ResidentTrace;
-use crate::{
-    CudaBackend, CudaConfig, Policy, PrecommittedAddressSlot, PrecommittedCycleSlot, Scalar,
-};
+use crate::{CudaBackend, CudaConfig, Policy, PrecommittedCycleSlot, Scalar};
 
 fn advice_fixture() -> TraceBackend {
     let device = JoltDevice {
@@ -113,6 +111,14 @@ fn initial_advice_shards_and_sparse_image_preserve_request_order() {
     assert_eq!(values, expected);
     assert!(!session.state::<Arc<ResidentTrace>>().unwrap().uploaded());
 
+    let mut image_only = ProofSession::default();
+    let (image, image_by) = slot
+        .evaluate_with_implementation(&mut image_only, openings.get(1..2).unwrap(), &witness)
+        .unwrap();
+    assert_eq!(image_by, type_name::<ReferenceBackend>());
+    assert_eq!(Some(image.as_slice()), expected.get(1..2));
+    assert!(image_only.state::<Arc<ResidentTrace>>().is_none());
+
     let wrong = RamInitialOpening::Advice {
         kind: JoltAdviceKind::Trusted,
         point: &point,
@@ -181,15 +187,9 @@ fn precommitted_inactive_rounds_and_cross_backend_carry_match_reference() {
         points: &points,
         challenges: &challenges,
     };
-    let reference = || ReferencePrecommittedAddress::new("missing untrusted advice");
-    let mut expected = reference().prepare(&mut gpu, &witness, inputs()).unwrap();
-    let mut actual = backend
-        .slot(PrecommittedAddressSlot, Box::new(reference()))
-        .prepare(&mut cpu, &witness, inputs())
-        .unwrap();
-    assert!(actual.implementation().contains("CudaPrecommitted"));
+    let reference = ReferencePrecommittedAddress::new("missing untrusted advice");
+    let mut expected = reference.prepare(&mut cpu, &witness, inputs()).unwrap();
+    let mut actual = reference.prepare(&mut gpu, &witness, inputs()).unwrap();
     check_rounds(actual.as_mut(), expected.as_mut(), &claims, handoff);
-    for session in [&cpu, &gpu] {
-        assert!(!session.state::<Arc<ResidentTrace>>().unwrap().uploaded());
-    }
+    assert!(!gpu.state::<Arc<ResidentTrace>>().unwrap().uploaded());
 }

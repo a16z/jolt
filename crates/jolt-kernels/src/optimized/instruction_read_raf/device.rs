@@ -9,7 +9,8 @@ use crate::MaybeAllocative;
 
 pub const READ_RAF_CHUNK: usize = CHUNK_SIZE;
 
-/// Six RAF lanes, then the selected tables' suffixes in canonical order.
+/// RAF lanes `shift_half`, `left`, `right`, `shift_full`, `identity` and `upper_all_ones`,
+/// then the selected tables' suffixes in canonical order.
 /// Each lane is indexed by the current high-to-low address digit.
 pub struct ReadRafPhase<F>(pub Vec<F>);
 

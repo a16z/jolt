@@ -83,6 +83,7 @@ kernels! {
         /// groups on an even grid of 256-thread blocks. Emit one partial
         /// per block per wire in its group.
         fn outer_openings(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// Shared by the Spartan outer and product rounds.
         /// Cover pairs with one thread per pair in blocks of whole warps.
         /// log_width is below 32 and 2^log_width divides pairs. eq has 2^log_width
         /// inner elements at inner and pairs/2^log_width outer elements at outer.
@@ -123,6 +124,8 @@ kernels! {
     }
 }
 
+// Product rounds and reductions launch OuterKernels::outer_round and
+// outer_reduce.
 kernels! {
     pub struct ProductKernels<F: CudaField> {
         /// One thread per cycle, with live complete rows and a successor bit.
@@ -194,11 +197,11 @@ kernels! {
     pub struct OutputKernels<F: CudaField> {
         /// One whole-warp block per low address. The grid width times
         /// height is at most 2^31. Values and image each hold that many
-        /// fields. Inputs holds height high weights followed by io_len
+        /// fields. Inputs holds height high weights followed by val_io_len
         /// public words. Cuts are ordered in 0..=height with at most one
         /// row at each boundary. Write three rows of grid width elements
         /// to out. All buffers are disjoint.
-        fn output_project(values: DevicePtr<F>, height: u32, first: u32, begin: u32, end: u32, past: u32, inputs: DevicePtr<F>, io_start: u32, io_len: u32, image: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        fn output_project(values: DevicePtr<F>, height: u32, first: u32, begin: u32, end: u32, past: u32, inputs: DevicePtr<F>, val_io_start: u32, val_io_len: u32, image: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// One whole-warp block per high address. Image holds grid width
         /// times width elements, at most 2^31. Scratch is disjoint and
         /// holds one output per block followed by width input weights.
@@ -237,7 +240,7 @@ kernels! {
         /// Read log_t cycle coordinates at weights[offset..]. Cover
         /// the shard first..first+high and 2^log_low low indices. Write
         /// 2*high + 2^log_low fields. Both axis shifts are below 32.
-        fn val_lt(weights: DevicePtr<F>, offset: u32, log_t: u32, first: u32, high: u32, log_low: u32, gamma: F, table: DevicePtrMut<F>);
+        fn val_lt(weights: DevicePtr<F>, offset: u32, log_t: u32, first: u32, high: u32, log_low: u32, lt_offset: F, table: DevicePtrMut<F>);
         /// Cover terms. The LT buffer holds two high tables followed by low
         /// fields. At stride 1, terms=high, low >= 2 and the last low pair
         /// collapses into high. Otherwise stride is even and terms*stride
@@ -292,12 +295,20 @@ kernels! {
         /// One C-thread block per window of power-of-two width in 32..=512
         /// (round up). Header begins with C distinct register ids below K
         /// covering all touched registers. C is a multiple of 32 in 32..=K.
-        /// Low holds width weights and width suffix sums. Write 2*C boundary
-        /// words, C/32 occupancy masks and 4*C+1 fields per group.
+        /// Low holds width weights and width suffix sums. Each group has 2*C
+        /// boundary words, C/32 occupancy masks and 4*C+1 fields, including
+        /// one increment. Write the increment, all occupancy masks, and the
+        /// boundaries and fields of occupied columns. Zero those of
+        /// unoccupied columns only if there are at most two windows: the
+        /// host reads groups back whole, with canonical checks, right after
+        /// this launch only then.
         fn reg_materialize(rows: DevicePtr<u8>, live: u32, header: DevicePtr<u32>, width: u32, low: DevicePtr<F>, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>);
         /// Same group layout as reg_materialize, groups > 0. Group i maps
         /// to allocated row i*step, step > 0. Launch ceil(groups/2) C-thread
-        /// blocks, each overwriting its pair's left row. Disjoint buffers.
+        /// blocks, each overwriting its pair's left row as reg_materialize
+        /// writes a group. Zero unoccupied columns only if groups <= 4, the
+        /// most groups a bind followed by a whole-group readback receives.
+        /// Disjoint buffers.
         fn reg_bind(groups: u32, step: u32, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>, r: F);
         /// Same strided groups as reg_bind, groups > 0. Launch
         /// ceil(groups/2) C-thread blocks. Split eq factors cover the pairs
@@ -322,6 +333,7 @@ kernels! {
 }
 
 pub const READ_RAF_RUN: u32 = 4096;
+pub const READ_RAF_SLOTS: usize = 5;
 
 kernels! {
     pub struct ReadRafKernels<F: CudaField> {
@@ -333,7 +345,8 @@ kernels! {
         /// Bins is even in 2..=128. Hist has 272*bins cleared entries at offset.
         fn read_count(bits: DevicePtr<u64>, flags: DevicePtr<u8>, base: u32, n: u32, layout: DevicePtr<u64>, bins: u32, reuse: u64, offset: u32, hist: DevicePtrMut<u32>);
         /// One 256-thread block. Consume and clear keys = 272*bins counts
-        /// at offset. Write keys+1 offsets, keys+1 job boundaries, and keys cursors.
+        /// at offset. Write keys+1 offsets, keys+1 job boundaries, and keys
+        /// cursors. Each job handles up to READ_RAF_RUN rows.
         fn read_offsets(keys: u32, offset: u32, hist: DevicePtrMut<u32>, plan: DevicePtrMut<u32>);
         /// Same window, reuse mask and layout as read_count. Plan holds offsets for
         /// shift in 120,112,...,0. Count the following phase into cleared hist.
@@ -343,9 +356,12 @@ kernels! {
         /// and metadata are disjoint and 16-byte aligned.
         fn read_seed(bits: DevicePtr<u64>, flags: DevicePtr<u8>, base: u32, n: u32, layout: DevicePtr<u64>, bins: u32, reuse: u64, offset: u32, hist: DevicePtrMut<u32>, plan: DevicePtrMut<u32>, shift: u32, eq: DevicePtr<F>, log_width: u32, weights: DevicePtrMut<F>, metadata: DevicePtrMut<F>);
         /// One block of whole warps per job, with the plan, eq, shift and sorted
-        /// payload from read_seed. Layout has 128 entries with at most five
-        /// suffixes per table, inside lanes. Clear 2*LIMBS*272*lanes sums before
-        /// the first window. At most 2^30 rows across windows.
+        /// payload from read_seed. Layout has 128 entries. Entry 1+t holds the
+        /// compact index c of selected table t, and entry 64+c holds that
+        /// table's suffix count (at most READ_RAF_SLOTS) in bits 0-2, its first
+        /// lane in bits 3-15 and its suffix opcodes in the bytes from bit 16.
+        /// Each table's suffix range lies inside lanes. Clear 2*LIMBS*272*lanes
+        /// sums before the first window. At most 2^30 rows across windows.
         fn read_bins(shift: u32, canonical: u32, lanes: u32, bins: u32, plan: DevicePtr<u32>, weights: DevicePtr<F>, metadata: DevicePtr<F>, eq: DevicePtr<F>, layout: DevicePtr<u64>, sums: DevicePtrMut<u64>);
         /// Read 2*LIMBS halves per output, each summed over at most 2^32 rows.
         fn read_finish(sums: DevicePtr<u64>, n: u32, out: DevicePtrMut<F>);

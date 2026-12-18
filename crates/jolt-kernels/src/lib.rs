@@ -97,6 +97,8 @@ pub mod __device {
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
         StreamingInstructionInput,
     };
+    pub use crate::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel;
+    pub use crate::optimized::instruction_read_raf::claim_byte as read_raf_claim_byte;
     pub use crate::optimized::instruction_read_raf::device::{
         ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
     };
@@ -106,6 +108,7 @@ pub mod __device {
     pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::ra_scanner::{RaScanner, RaStep};
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
+    pub use crate::optimized::ram_ra_claim_reduction::StreamingRamRaClaimReduction;
     pub use crate::optimized::ram_ra_virtualization::RamRaVirtualizationKernel;
     pub use crate::optimized::ram_raf_evaluation::RamRafScanner;
     pub use crate::optimized::ram_read_write::device::{
@@ -120,11 +123,9 @@ pub mod __device {
     };
     #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_outer::device::OuterScanner;
-    #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_outer::{OptimizedOuterRemainder, OptimizedOuterUniskip};
     #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_product::device::ProductScanner;
-    #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_product::{
         OptimizedProductRemainder, OptimizedProductUniskip,
     };

@@ -1,18 +1,20 @@
 //! Streaming instruction input virtualization: the eager kernel's rounds
-//! after a crossover, preceded by rounds that read the witness's resident
-//! rows in task-partitioned passes instead of materializing the eager
-//! kernel's first-bind state at `T/2` (five operand tables and the packed
-//! flag words). Round 0 evaluates native integer row pairs. Round `j ≥ 1`
+//! after a crossover, preceded by rounds an [`InstructionInputScanner`]
+//! serves without materializing the eager kernel's first-bind state at
+//! `T/2` (five operand tables and the packed flag words). The scanner picks
+//! the crossover round, whose scan also returns the tables the eager kernel
+//! binds from there.
+//!
+//! The CPU scanner reads the witness's resident rows in task-partitioned
+//! passes. Round 0 evaluates native integer row pairs. Round `j ≥ 1`
 //! contracts each column over the low and high halves of its
 //! `2^(j+1)`-cycle pairs with `eq(r_1..r_j, ·)` (LowToHigh binding gives
 //! `f^(j)(y) = Σ_b eq(r, b)·f(2^j·y + b)`). The first round whose tables fit
-//! the kernel's [`DenseCap`] fills them in the pass that yields its message,
-//! and the eager kernel binds them from there.
-//!
-//! The passes and the tables stop at the rows' constant suffix, as the eager
-//! kernel's do: a pass visits the pairs of the split-eq groups that hold a
-//! cycle before the suffix and weighs the later pairs once, and the eager
-//! kernel reads the suffix as its tail.
+//! the scanner's [`DenseCap`] fills them in the pass that yields its
+//! message. The CPU scanner's passes and tables stop at the rows' constant
+//! suffix, as the eager kernel's do: a pass visits the pairs of the split-eq
+//! groups that hold a cycle before the suffix and weighs the later pairs
+//! once, and the eager kernel reads the suffix as its tail.
 
 use jolt_claims::protocols::jolt::relations::instruction::InstructionInputOutputClaims;
 use jolt_field::JoltField;
@@ -107,6 +109,11 @@ pub trait InstructionInputScanner<F: JoltField>: Send + MaybeAllocative + 'stati
     /// Return the constant and leading coefficients of the weighted quadratic,
     /// and its value at one when `need_one` is set. At crossover also return
     /// the current columns.
+    ///
+    /// The scanner picks the crossover. The kernel calls `scan` once per
+    /// round, in round order, and not again once it has returned columns.
+    /// `challenges` holds every bound challenge, so a scanner that keeps
+    /// bound tables between calls needs only the last.
     fn scan(
         &self,
         challenges: &[F],
@@ -124,8 +131,12 @@ pub struct InstructionInputScan<F> {
 
 #[doc(hidden)]
 pub struct InstructionInputTables<F> {
-    /// Interleaved flag and operand columns in output claim order.
+    /// Interleaved flag and operand columns in output claim order:
+    /// equal-length prefixes, in cycle order, of the current round's
+    /// `2·|e_in|·|e_out|` entries. The kernel rejects longer or unequal
+    /// columns.
     pub columns: [Vec<F>; NUM_TABLES],
+    /// The value of every entry past the prefix.
     pub tail: [F; NUM_TABLES],
 }
 
