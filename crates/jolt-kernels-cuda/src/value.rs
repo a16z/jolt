@@ -165,6 +165,7 @@ pub(crate) enum ValRequest {
         source: Source,
         r: Scalar,
         rows: usize,
+        gather: bool,
     },
 }
 
@@ -221,13 +222,15 @@ impl ValueScanner<Scalar> for CudaValueScanner {
                 reason: "value gather crossed a worker boundary",
             });
         }
+        let gather = local <= GATHER_ROWS;
         let requests = (0..workers).map(|_| ValRequest::Bind {
             source: self.source,
             r,
             rows: local,
+            gather,
         });
         let shards = self.trace.value(requests).map_err(round_error)?;
-        if local > GATHER_ROWS {
+        if !gather {
             return Ok(ValueStep::Samples(combine(shards).map_err(round_error)?));
         }
         let mut inc = Vec::with_capacity(rows);
@@ -467,10 +470,15 @@ impl ValWorker {
                 let _ = self.tables.insert((id, source), tables);
                 Ok(values)
             }
-            ValRequest::Bind { source, r, rows } => {
+            ValRequest::Bind {
+                source,
+                r,
+                rows,
+                gather,
+            } => {
                 let tables = self.tables.get_mut(&(id, source)).ok_or_else(missing)?;
-                let result = tables.bind(&self.kernels, stream, trace, r, rows)?;
-                if rows <= GATHER_ROWS {
+                let result = tables.bind(&self.kernels, stream, trace, r, rows, gather)?;
+                if gather {
                     let _ = self.tables.remove(&(id, source));
                 }
                 Ok(result)
@@ -488,6 +496,7 @@ impl Tables {
         trace: &DeviceRows,
         r: Scalar,
         rows: usize,
+        gather: bool,
     ) -> Result<Vec<Scalar>, CudaError> {
         if rows < 2 {
             return Err(size_error(rows, 2));
@@ -495,7 +504,10 @@ impl Tables {
         if self.rows != 2 * rows {
             return Err(size_error(2 * rows, self.rows));
         }
-        let gather = if rows <= GATHER_ROWS { rows } else { 0 };
+        if gather && 3 * rows > self.partials.len() {
+            return Err(size_error(3 * rows, self.partials.len()));
+        }
+        let gathered = if gather { rows } else { 0 };
         let size = dimension(rows)?;
         let (terms, log_low, stride) = match size.cmp(&self.high) {
             Ordering::Greater => {
@@ -521,14 +533,14 @@ impl Tables {
             )?;
         }
         let bound = self.live.div_ceil(2);
-        let grid = Grid::new(dimension(blocks(bound.max(gather)))?, THREADS);
+        let grid = Grid::new(dimension(blocks(bound.max(gathered)))?, THREADS);
         let live = dimension(self.live)?;
         // SAFETY: the first bind reads the same rows, address weights and
         // rd as the native launch, which validated every address. Each
         // window produces one row, stored only once it fits, and later
         // binds write ceil(live/2) rows in a separate buffer. Gather writes
-        // three fields per row, including padding, in the reserved
-        // partials buffer.
+        // three fields per row, including padding, in partials, which the
+        // check above sized for them.
         unsafe {
             if let Some(native) = self.native.as_mut() {
                 let physical = dimension(trace.len())?;
@@ -558,7 +570,7 @@ impl Tables {
                         &self.spare,
                         width,
                         u32::from(store),
-                        dimension(gather)?,
+                        dimension(gathered)?,
                         &mut self.data,
                         &mut self.partials,
                     )?,
@@ -580,7 +592,7 @@ impl Tables {
                         &self.spare,
                         width,
                         u32::from(store),
-                        dimension(gather)?,
+                        dimension(gathered)?,
                         &mut self.data,
                         &mut self.partials,
                     )?,
@@ -599,7 +611,7 @@ impl Tables {
                     log_low,
                     stride,
                     r,
-                    dimension(gather)?,
+                    dimension(gathered)?,
                     &mut self.spare,
                     &mut self.partials,
                 )?;
@@ -608,7 +620,7 @@ impl Tables {
         }
         self.live = bound;
         self.rows = rows;
-        if gather > 0 {
+        if gather {
             return download(stream, &self.partials, 3 * rows);
         }
         self.reduce(kernels, stream, blocks(bound), TERMS)
