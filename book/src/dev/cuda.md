@@ -90,27 +90,6 @@ contributions in the address rounds and folds the cycle columns. It also
 reduces the table and RAF flag openings. The host assembles the round
 polynomials and computes the RA openings from the folded columns.
 
-Nine scanner seams are device-only. The optimized CPU kernels of the
-instruction reduction, Spartan outer, Spartan product, RAM read/write
-checking, RAM output check, RAM RAF evaluation, RAM value checking,
-register read/write checking, register value evaluation and instruction
-read RAF keep their own passes, so no CPU scanner implements the
-five-column `ClaimReductionScanner`, `OuterScanner`, `ProductScanner`,
-`RamReadWriteScanner`, `RamOutputScanner`, `RamRafScanner`,
-`RegisterScanner`, `ReadRafScanner` or the `ValueScanner` that RAM value
-checking and register value evaluation share. Only the GPU tests
-`instruction_rounds_and_claims_match_reference_for_all_tags`,
-`outer_front_rounds_and_openings_match_reference`,
-`product_uniskip_rounds_and_openings_match_reference`,
-`sparse_ram_binds_and_gather_match_reference`,
-`output_rounds_and_opening_match_reference_without_trace_upload`,
-`ram_raf_matches_reference_with_collisions_across_shards`,
-`ram_value_binds_odd_prefixes_across_shards`,
-`register_window_binds_and_operand_openings_match_reference`,
-`register_value_reads_rows_without_a_device_handoff` and
-`read_raf_matches_reference_across_partial_and_empty_shards`, which compare
-them with the reference tier, and the Strict end-to-end proofs check them.
-
 Booleanity uses the instruction lookup indices, bytecode PCs and packed RAM
 addresses retained by stage 5. A worker builds missing columns from the
 resident rows. Instruction and bytecode padding select address zero. RAM
@@ -119,6 +98,30 @@ and runs the optimized address rounds. In the stage 6b cycle phase the
 workers expand branch weights lazily and fuse binding with evaluation.
 At 32 pairs per worker the host gathers the bound columns and finishes
 the dense rounds. Even columns with zero batching weight are opened.
+
+Eleven scanner seams are device-only. The optimized CPU kernels of the
+instruction reduction, Spartan outer, Spartan product, RAM read/write
+checking, RAM output check, RAM RAF evaluation, RAM value checking,
+register read/write checking, register value evaluation, instruction read
+RAF and both Booleanity phases keep their own passes, so no CPU scanner
+implements the five-column `ClaimReductionScanner`, `OuterScanner`,
+`ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
+`RamRafScanner`, `RegisterScanner`, `ReadRafScanner`, `BooleanityScanner`,
+`BooleanityCycleScanner` or the `ValueScanner` that RAM value checking and
+register value evaluation share. Only the GPU tests
+`instruction_rounds_and_claims_match_reference_for_all_tags`,
+`outer_front_rounds_and_openings_match_reference`,
+`product_uniskip_rounds_and_openings_match_reference`,
+`sparse_ram_binds_and_gather_match_reference`,
+`output_rounds_and_opening_match_reference_without_trace_upload`,
+`ram_raf_matches_reference_with_collisions_across_shards`,
+`ram_value_binds_odd_prefixes_across_shards`,
+`register_window_binds_and_operand_openings_match_reference`,
+`register_value_reads_rows_without_a_device_handoff`,
+`read_raf_matches_reference_across_partial_and_empty_shards` and
+`booleanity_phases_match_reference_with_cold_rows_and_shard_padding`, which
+compare them with the reference tier, and the Strict end-to-end proofs check
+them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
