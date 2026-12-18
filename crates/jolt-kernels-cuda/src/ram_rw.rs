@@ -3,7 +3,7 @@ use std::sync::Arc;
 use jolt_cuda::{AbiType, CudaError, Violation};
 use jolt_kernels::__device::{DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner};
 use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::GruenSplitEqPolynomial;
+use jolt_poly::{split_eq_vars, GruenSplitEqPolynomial};
 use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking;
 use jolt_witness::JoltWitnessPlane;
 
@@ -51,7 +51,7 @@ impl DeviceKernel<Relation> for RamRw {
         }
         let workers = cx.workers;
         let local = cx.rows.cycles() / workers;
-        if local < 2 || 1usize << (log_t / 2) < workers {
+        if local < 2 || 1usize << split_eq_vars(log_t).0 < workers {
             return Err(Decline::BelowMinimumSize);
         }
         let words = 1usize << log_k;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
-use jolt_field::{One, Zero};
+use jolt_field::Zero;
 use jolt_kernels::__device::{ValueScanner, ValueStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{EqPolynomial, TensorEqTable};
@@ -176,17 +176,9 @@ impl ValueScanner<Scalar> for CudaValueScanner {
         lt_offset: Scalar,
     ) -> Result<[Scalar; TERMS], KernelError<Scalar>> {
         let weights: Arc<[Scalar]> = match self.source {
-            Source::Ram { .. } => {
-                let vars = address.len();
-                let eq = TensorEqTable::new_with_scaling_and_split(
-                    address,
-                    Scalar::one(),
-                    vars - address_log_width(vars),
-                );
-                address_eq_weights(&eq)
-                    .chain(cycle.iter().copied())
-                    .collect()
-            }
+            Source::Ram { .. } => address_eq_weights(&TensorEqTable::new(address))
+                .chain(cycle.iter().copied())
+                .collect(),
             Source::Registers => {
                 let mut eq = EqPolynomial::<Scalar>::evals(address, None);
                 eq.extend_from_slice(cycle);

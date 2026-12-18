@@ -12,7 +12,7 @@ use jolt_kernels::__device::{
     OptimizedBooleanityCycle, OptimizedHammingWeightClaimReduction,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::TensorEqTable;
+use jolt_poly::{split_eq_vars, TensorEqTable};
 use jolt_verifier::stages::stage6a::booleanity::BooleanityAddressPhase;
 use jolt_verifier::stages::stage6b::booleanity::Booleanity;
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
@@ -81,7 +81,7 @@ impl Histogram {
             return Err(Decline::UnsupportedShape("one-hot trace domain"));
         }
         let local = cycles / cx.workers;
-        let high = 1usize << (log_t / 2);
+        let high = 1usize << split_eq_vars(log_t).0;
         if local < MIN_CYCLES || high < cx.workers {
             return Err(Decline::BelowMinimumSize);
         }
@@ -358,7 +358,7 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
             return Err(Decline::UnsupportedShape("booleanity cycle domain"));
         }
         let local = cycles / cx.workers;
-        if local < MIN_CYCLES || 1usize << (dims.log_t / 2) < cx.workers {
+        if local < MIN_CYCLES || 1usize << split_eq_vars(dims.log_t).0 < cx.workers {
             return Err(Decline::BelowMinimumSize);
         }
         let fields = cycle_fields(Shape::from(dims), dims.log_t, cx.workers)?;

@@ -5,7 +5,7 @@ use std::vec::IntoIter;
 use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, CudaError, CudaField, DeviceBuffer, Stream, Violation};
 use jolt_field::Zero;
-use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial};
+use jolt_poly::{split_eq_vars, EqPolynomial, GruenSplitEqPolynomial};
 
 use crate::prefix::dimension;
 use crate::Scalar;
@@ -174,7 +174,7 @@ impl RoundScratch {
     }
 
     pub(crate) fn fields_for(rounds: usize, workers: usize, terms: usize) -> usize {
-        let outer = 1usize << (rounds / 2);
+        let outer = 1usize << split_eq_vars(rounds).0;
         let pairs = 1usize << (rounds - 1);
         let weights = 2 * (pairs / outer + outer / workers);
         weights + terms * (1 + (pairs / workers).div_ceil(THREADS as usize))

@@ -10,7 +10,7 @@ use jolt_kernels::__device::{
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_lookup_tables::tables::Suffixes;
 use jolt_lookup_tables::{LookupTableKind, XLEN};
-use jolt_poly::{GruenSplitEqPolynomial, TensorEqTable};
+use jolt_poly::{split_eq_vars, GruenSplitEqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage5::InstructionReadRaf;
 use jolt_witness::JoltWitnessPlane;
 
@@ -218,7 +218,7 @@ impl DeviceKernel<Relation> for ReadRaf {
         }
         let columns = virtuals + 1;
         let local = cycles / workers;
-        let high = 1usize << (log / 2);
+        let high = 1usize << split_eq_vars(log).0;
         if local / 2 <= HOST_PAIRS || high < workers {
             return Err(Decline::BelowMinimumSize);
         }

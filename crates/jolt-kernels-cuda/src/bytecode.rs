@@ -9,7 +9,7 @@ use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, S
 use jolt_field::{One, Zero};
 use jolt_kernels::__device::{BytecodeAddressInput, BytecodeAddressScanner};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::{EqPolynomial, TensorEqTable};
+use jolt_poly::{split_eq_vars, EqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage6a::bytecode_read_raf::BytecodeReadRafAddressPhase;
 use jolt_witness::JoltWitnessPlane;
 
@@ -42,7 +42,7 @@ pub(crate) struct Shape {
 }
 
 fn outer_vars(cycles: usize) -> usize {
-    cycles.ilog2() as usize / 2
+    split_eq_vars(cycles.ilog2() as usize).0
 }
 
 pub(crate) fn split(cycles: usize, workers: usize) -> (usize, usize) {
