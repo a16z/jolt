@@ -172,25 +172,42 @@ fn read_write_order<F: JoltField>(
     Ok(order)
 }
 
+/// One register's entry in a handed-over row, which
+/// `CycleState::from_groups` turns into a sparse entry.
 #[doc(hidden)]
 pub struct BoundRegister<F> {
+    /// The register's integer value entering and leaving the row's window of
+    /// cycles. The sparse bind and round sums take an absent neighbour's
+    /// value from these.
     pub before: u64,
     pub after: u64,
+    /// The bound register value column.
     pub value: F,
+    /// The bound `rs1` and `rs2` read selectors and `rd` write selector.
     pub rs1: F,
     pub rs2: F,
     pub wa: F,
 }
 
+/// One bound cycle row of [`RegisterScan::Groups`].
 #[doc(hidden)]
 pub struct RegisterGroup<F> {
+    /// The bound `rd` increment.
     pub inc: F,
+    /// One entry per register, indexed by register number: `Some` for every
+    /// register that a cycle of the row's window reads or writes. A `None`
+    /// register keeps one value across the window, which the kernel reads as
+    /// the `before` or `after` of the other row of its pair, and contributes
+    /// nothing when absent from both.
     pub registers: Vec<Option<BoundRegister<F>>>,
 }
 
 #[doc(hidden)]
 pub enum RegisterScan<F> {
     Endpoints([F; 2], Option<F>),
+    /// The kernel checks only the shape, `2·pairs` rows of
+    /// `2^REGISTER_ADDRESS_BITS` entries; a row that breaks the contract on
+    /// [`RegisterGroup`] and [`BoundRegister`] corrupts the remaining rounds.
     Groups(Vec<RegisterGroup<F>>),
 }
 
