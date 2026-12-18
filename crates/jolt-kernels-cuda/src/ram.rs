@@ -6,8 +6,15 @@ use jolt_cuda::{Context, CudaError, Lane, Violation};
 use crate::rounds::{upload, Buffer};
 use crate::Scalar;
 
+/// Inner variables of the RAM address equality table that the value scan
+/// splits on the host and indexes on the device.
+pub(crate) fn address_log_width(log_k: usize) -> usize {
+    log_k.div_ceil(2)
+}
+
 pub(crate) fn address_eq_fields(log_k: usize) -> usize {
-    (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2))
+    let log_width = address_log_width(log_k);
+    (1usize << log_width) + (1usize << (log_k - log_width))
 }
 
 /// Worker zero owns the immutable final image for both stage 2 RAM checks.

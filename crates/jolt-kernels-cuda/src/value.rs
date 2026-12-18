@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
-use jolt_field::Zero;
+use jolt_field::{One, Zero};
 use jolt_kernels::__device::{ValueScanner, ValueStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{EqPolynomial, TensorEqTable};
@@ -15,7 +15,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ValueKernels;
 use crate::prefix::dimension;
-use crate::ram::address_eq_fields;
+use crate::ram::{address_eq_fields, address_log_width};
 use crate::reg_rw::RegWorker;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, download, round_error, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
@@ -162,7 +162,12 @@ impl ValueScanner<Scalar> for CudaValueScanner {
     ) -> Result<[Scalar; TERMS], KernelError<Scalar>> {
         let weights: Arc<[Scalar]> = match self.source {
             Source::Ram { .. } => {
-                let eq = TensorEqTable::new(address);
+                let vars = address.len();
+                let eq = TensorEqTable::new_with_scaling_and_split(
+                    address,
+                    Scalar::one(),
+                    vars - address_log_width(vars),
+                );
                 eq.e_in()
                     .iter()
                     .chain(eq.e_out())
@@ -321,18 +326,14 @@ impl ValWorker {
                     return Err(invalid());
                 }
                 let (selector, offset) = match source {
-                    Source::Ram { lowest, log_k } if log_k < 32 => {
-                        let log_width = log_k.div_ceil(2);
-                        let offset = address_eq_fields(log_k);
-                        (
-                            Selector::Ram {
-                                lowest,
-                                words: 1 << log_k,
-                                log_width: dimension(log_width)?,
-                            },
-                            offset,
-                        )
-                    }
+                    Source::Ram { lowest, log_k } if log_k < 32 => (
+                        Selector::Ram {
+                            lowest,
+                            words: 1 << log_k,
+                            log_width: dimension(address_log_width(log_k))?,
+                        },
+                        address_eq_fields(log_k),
+                    ),
                     Source::Ram { .. } => return Err(invalid()),
                     Source::Registers => {
                         let rd = match registers.take_destinations(id, live)? {
