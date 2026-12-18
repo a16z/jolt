@@ -515,9 +515,9 @@ impl<F: JoltField, S: BooleanityCycleScanner<F>> OptimizedBooleanityCycleKernel<
             .sum()
     }
 
-    /// The kernel over the state `tables(selectors, scale_tables)` builds
-    /// from the checked polynomials' selectors and scale tables, in layout
-    /// order.
+    /// The kernel over the tables `tables` builds from the checked
+    /// polynomials' selectors and scale tables, in layout order, and from the
+    /// gamma powers and split eq.
     fn prepare(
         witness: &dyn JoltWitnessPlane<F>,
         inputs: &ProverInputs<'_, F, Booleanity<F>>,
@@ -598,8 +598,9 @@ struct BooleanityChunks {
 mod bulk;
 mod streaming;
 
-/// The checked polynomials' address-folded rows: the default family, or the
-/// streaming family until the bind that gathers it dense.
+/// The checked polynomials' address-folded rows: a device scanner until it
+/// returns the bound columns dense, the default family, or the streaming
+/// family until the bind that gathers it dense.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum CycleTables<F: JoltField, S> {
     Scan(S),

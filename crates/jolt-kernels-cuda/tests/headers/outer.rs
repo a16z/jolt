@@ -1,10 +1,11 @@
 use super::{Fp128, GENERATED};
 use jolt_claims::protocols::composed::r1cs::{
     rv64::{
-        self, NUM_EQ_CONSTRAINTS, V_FLAG_HALT_PANIC, V_PRODUCT, V_RIGHT_INSTRUCTION_INPUT,
-        V_RIGHT_LOOKUP_OPERAND,
+        self, NUM_EQ_CONSTRAINTS, NUM_R1CS_INPUTS, V_FLAG_HALT_PANIC, V_PRODUCT,
+        V_RIGHT_INSTRUCTION_INPUT, V_RIGHT_LOOKUP_OPERAND,
     },
     SPARTAN_OUTER_FIRST_GROUP_ROWS, SPARTAN_OUTER_SECOND_GROUP_ROWS,
+    SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE,
 };
 use jolt_claims::protocols::jolt::geometry::spartan::SPARTAN_OUTER_R1CS_INPUTS;
 use jolt_claims::protocols::jolt::JoltVirtualPolynomial as Input;
@@ -15,8 +16,14 @@ use jolt_poly::lagrange::{centered_domain_start, centered_lagrange_evals};
 use jolt_riscv::{CircuitFlags, JoltTraceRow};
 use std::fmt::Write as _;
 
+// One checked-in header serves every profile, so it takes the ordinary RV64
+// sizes that field-inline extends. HaltPanic is the last ordinary flag.
 const DOMAIN: usize = NUM_EQ_CONSTRAINTS.div_ceil(2);
 const WIRES: usize = V_FLAG_HALT_PANIC + 1;
+const _: () = assert!(
+    cfg!(feature = "field-inline")
+        || (DOMAIN == SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE && WIRES == NUM_R1CS_INPUTS + 1)
+);
 
 #[expect(
     clippy::expect_used,
