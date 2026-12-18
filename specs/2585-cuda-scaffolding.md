@@ -299,7 +299,7 @@ jolt-prover --cuda--> jolt-kernels-cuda --> jolt-kernels (__device seams), jolt-
 
   Callers cannot bypass these rules, and they hold on error paths: a failed handoff leaves the buffer with a lane whose stream orders its work, and `Drop` frees there. After a sticky error (see Errors) the frees fail with the context; `Drop` logs the failure and does not panic.
 - `CudaBackend::new` sets the pool's release threshold only when the caller has left the driver default. This is PR #1618's policy, with its test.
-- `PinnedBuffer<T>` is page-locked host memory for staging. Its copies complete before they return, so the host may refill it at once. The trace upload packs rows into two pinned halves, filling one while the other copies (see Residency).
+- `PinnedBuffer<T>` is page-locked host memory for staging. Its copies complete before they return, so the host may refill it at once. For a shard above 2^18 rows, the trace upload packs rows into two pinned halves, filling one while the other copies; smaller shards pack once and copy once (see Residency).
 - `CudaConfig::debug_poison` fills new allocations with `0xA5` for kernel development. Sanitizer initcheck is the CI mechanism.
 
 **Launch.** A kernel is declared once in a dependency-free `abi` module, in the set of kernels that one fatbin provides:
