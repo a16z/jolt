@@ -501,7 +501,8 @@ impl<F: JoltField> PrepareKernel<F, RamValCheck<F>> for StreamingRamValCheck {
             r_address,
             r_cycle,
         } = value_check_point(&inputs)?;
-        // Shared, not taken: the stage-5 RA claim reduction consumes the log.
+        // Shared, not taken: the stage-5 RA claim reduction, host or device,
+        // releases the log.
         let log = RamEventLog::shared(session, witness, log_t, 1usize << ram_log_k)?;
         let eq_address = eq_table(r_address);
         let lt = SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma);

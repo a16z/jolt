@@ -10,8 +10,6 @@ constexpr unsigned K = 128, ALL = 0xffffffffu;
 __device__ unsigned thread() { return blockIdx.x * blockDim.x + threadIdx.x; }
 __device__ unsigned stride() { return 4*blockDim.x + 1; }
 
-// The first K words initially hold the union of touched registers. The
-// host replaces it with the packed column-to-register map for materialize.
 __device__ void masks(const uint8_t *bytes, unsigned live, unsigned *out, uint8_t *rd) {
     __shared__ unsigned bits[4][3*K];
     const unsigned t = thread(), lane = t % 32;

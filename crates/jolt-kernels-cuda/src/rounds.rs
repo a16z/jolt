@@ -3,7 +3,6 @@ use std::vec::IntoIter;
 use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, CudaError, CudaField, DeviceBuffer, Stream, Violation};
 use jolt_field::Zero;
-use jolt_kernels::SumcheckKernelError;
 use jolt_poly::GruenSplitEqPolynomial;
 
 use crate::prefix::dimension;
@@ -190,13 +189,6 @@ impl Factors {
                     terms: inner.len() * chunk.len(),
                 }
             })
-    }
-}
-
-pub(crate) fn round_error(error: CudaError) -> SumcheckKernelError<Scalar> {
-    SumcheckKernelError::ComputeBackend {
-        backend: "cuda",
-        message: error.to_string(),
     }
 }
 

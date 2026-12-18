@@ -11,8 +11,9 @@ first upload to 39.5 ms on the same machine.
 
 ## What repeats
 
-- **Once per proof.** The first consumer of `ResidentTrace` uploads the
-  physical rows. Later consumers in the same `ProofSession` reuse them.
+- **Once per proof.** The first `ResidentTrace` consumer that needs rows
+  uploads the physical rows. Later consumers in the same `ProofSession`
+  reuse them.
   The first allocation is especially expensive on a new worker.
 - **Once per admitted slot.** `DeviceSlot::prepare` checks free memory
   even with a resident trace. This check accounted for 0.216 ms of

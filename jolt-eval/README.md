@@ -64,6 +64,8 @@ The `cuda_prover_time_s` objective enables the `cuda` feature, passes
 `latest_modular_{workload}_{scale}_cuda` artifact. It requires GPU 0 and the
 [CUDA build prerequisites](../book/src/dev/cuda.md).
 
+Key grammar, pinned:
+
 ```text
 telemetry:<workload>:<metric>
 <workload> ::= fibonacci | sha2-chain | sha3-chain | btreemap

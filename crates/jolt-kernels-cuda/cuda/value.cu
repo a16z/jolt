@@ -33,10 +33,8 @@ struct RamTrace {
         const auto &raw = reinterpret_cast<const jolt::TraceRow *>(rows)[i];
         const auto access = jolt::ram_word(raw, lowest, words);
         invalid |= access.invalid;
-        if (access.mapped) {
-            const unsigned width = 1u << log_width;
-            row.ra = address[access.word & (width-1)] * address[width + (access.word >> log_width)];
-        }
+        if (access.mapped)
+            row.ra = jolt::RoundEq<F>{address, address + (1u << log_width), log_width}(access.word);
         // RamInc is defined on stores even when their address is unmapped.
         if (raw.store()) row.inc = increment<F>(raw.ram_read_value(), raw.ram_write_value());
         return row;

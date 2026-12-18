@@ -1,7 +1,7 @@
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use jolt_cuda::{Context, CudaError, Lane, Violation};
+use jolt_poly::TensorEqTable;
 
 use crate::rounds::{upload, Buffer};
 use crate::Scalar;
@@ -17,7 +17,13 @@ pub(crate) fn address_eq_fields(log_k: usize) -> usize {
     (1usize << log_width) + (1usize << (log_k - log_width))
 }
 
-/// Worker zero owns the immutable final image for both stage 2 RAM checks.
+pub(crate) fn address_eq_weights(eq: &TensorEqTable<Scalar>) -> impl Iterator<Item = Scalar> + '_ {
+    eq.e_in().iter().chain(eq.e_out()).copied()
+}
+
+/// Worker zero's immutable final RAM image. RAM read/write checking reads it
+/// once it binds its last cycle variable, and the RAM output check's
+/// projection reuses it while it is stored.
 #[derive(Default)]
 pub(crate) struct RamFinal(HashMap<u64, Buffer>);
 
@@ -28,21 +34,8 @@ impl RamFinal {
         id: u64,
         values: &[Scalar],
     ) -> Result<(), CudaError> {
-        match self.0.entry(id) {
-            Entry::Vacant(entry) => {
-                let _ = entry.insert(upload(context.stream(Lane::Compute), values)?);
-            }
-            Entry::Occupied(entry) if entry.get().len() != values.len() => {
-                return Err(CudaError::Contract {
-                    operation: "final RAM image",
-                    violation: Violation::LengthMismatch {
-                        from: entry.get().len(),
-                        to: values.len(),
-                    },
-                });
-            }
-            Entry::Occupied(_) => {}
-        }
+        let image = upload(context.stream(Lane::Compute), values)?;
+        let _ = self.0.insert(id, image);
         Ok(())
     }
 
