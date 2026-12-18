@@ -133,20 +133,21 @@ rounds, finishes the remaining rounds and passes the bound columns to
 stage 7. These slots need no trace upload. A stage 7 address phase has
 at most eight variables, or 128 pairs, so the host runs it.
 
-Fifteen scanner seams are device-only. The optimized CPU kernels of the
+Sixteen scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, the increment reduction, Spartan outer, Spartan
 product, RAM read/write checking, RAM output check, RAM RAF evaluation,
 RAM value checking, register read/write checking, register value
 evaluation, instruction read RAF, both phases of Booleanity and bytecode
-read RAF, and instruction and RAM read-address virtualization keep their
-own passes, so no CPU scanner implements the five-column
-`ClaimReductionScanner`, the two-column `CycleScanner`, `OuterScanner`,
-`ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
-`RamRafScanner`, `RegisterScanner`, `ReadRafScanner`,
-`BooleanityScanner`, `BooleanityCycleScanner`, `BytecodeAddressScanner`,
-`BytecodeCycleScanner`, the `RaScanner` that both read-address
-virtualizations share, or the `ValueScanner` that RAM value checking and
-register value evaluation share. Only the GPU tests
+read RAF, instruction and RAM read-address virtualization, and the stage
+6b advice and committed-program reductions keep their own passes, so no
+CPU scanner implements the five-column `ClaimReductionScanner`, the
+two-column `CycleScanner`, `OuterScanner`, `ProductScanner`,
+`RamReadWriteScanner`, `RamOutputScanner`, `RamRafScanner`,
+`RegisterScanner`, `ReadRafScanner`, `BooleanityScanner`,
+`BooleanityCycleScanner`, `BytecodeAddressScanner`,
+`BytecodeCycleScanner`, `PrecommittedScanner`, the `RaScanner` that both
+read-address virtualizations share, or the `ValueScanner` that RAM value
+checking and register value evaluation share. Only the GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
 `product_uniskip_rounds_and_openings_match_reference`,
@@ -160,12 +161,17 @@ register value evaluation share. Only the GPU tests
 `booleanity_phases_match_reference_with_cold_rows_and_shard_padding`,
 `bytecode_phases_match_reference_with_padding_and_committed_values`,
 `instruction_ra_matches_reference_including_disabled_groups`,
-`ram_ra_virtualization_matches_reference_across_product_degrees` and
-`increment_rounds_match_reference_with_signed_deltas_and_shard_padding`,
+`ram_ra_virtualization_matches_reference_across_product_degrees`,
+`increment_rounds_match_reference_with_signed_deltas_and_shard_padding`
+and `precommitted_inactive_rounds_and_cross_backend_carry_match_reference`,
 which compare them with the reference tier, and the Strict end-to-end
 proofs check them. The one exception is the two-column `CycleScanner`: the
 CPU test `shared_cycle_rounds_match_reference` also drives its host rounds
-with a dense test scanner.
+with a dense test scanner. The precommitted GPU test covers untrusted
+advice. The Strict proofs schedule the advice members only in Dory builds
+and commit a program only in the Akita field-inline build, which the
+end-to-end script does not run, so no GPU run covers the bytecode or
+program-image members.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
@@ -209,10 +215,11 @@ toolchain. It proves two entries of the memory-ops guest with the optimized
 CPU backend and Strict CUDA: one whose run fills its 4,096-row domain, and
 one whose run ends past the midpoint of its domain, so two workers both get
 rows and padding rows follow. The second carries trusted and untrusted
-advice, so stage 4's advice evaluation runs on the device. It compares proof bytes in Dory clear and
-Akita, verifies Dory ZK proofs, and checks which kernel served every batch
-member. Its field-inline build proves the `field_ops` guest the same way in
-Dory clear.
+advice, so stage 4's advice evaluation runs on the device, and in Dory
+builds so do the stage 6b advice reductions. It compares proof bytes in
+Dory clear and Akita, verifies Dory ZK proofs, and checks which kernel
+served every batch member. Its field-inline build proves the `field_ops`
+guest the same way in Dory clear.
 The default run uses one GPU with one worker and then two workers, then
 runs the profiler's GPU tests: one admitted run and one capacity decline.
 Use `--two-devices` for one worker on each of GPUs 0 and 1.
