@@ -1,6 +1,6 @@
 use std::{
     fmt::{Debug, Formatter, Result as FmtResult},
-    mem::{align_of, size_of, MaybeUninit},
+    mem::{align_of, size_of, ManuallyDrop, MaybeUninit},
     ops::Deref,
     ptr::NonNull,
     slice,
@@ -179,6 +179,23 @@ impl TraceRows {
         }
     }
 
+    /// Recovers the rows as a `Vec`. Storage from [`Self::from_vec`] is
+    /// returned as the original allocation; page-aligned storage is copied.
+    pub(crate) fn into_vec(self) -> Vec<JoltTraceRow> {
+        match self.kind {
+            StorageKind::StandardVec => {
+                let rows = ManuallyDrop::new(self);
+                #[expect(unsafe_code, reason = "reconstructs Vec from TraceRows::from_vec")]
+                // SAFETY: `(ptr, len, cap)` came from `Vec::into_raw_parts`, and
+                // `ManuallyDrop` keeps `Drop` from freeing the allocation again.
+                unsafe {
+                    Vec::from_raw_parts(rows.ptr.as_ptr(), rows.len, rows.cap)
+                }
+            }
+            StorageKind::PageAligned => self.as_slice().to_vec(),
+        }
+    }
+
     #[inline]
     pub(crate) const fn capacity_bytes(&self) -> usize {
         self.cap * ROW_BYTES
@@ -296,5 +313,27 @@ mod tests {
             slice::from_raw_parts(ptr.cast::<u8>().add(3 * ROW_BYTES), mapped - 3 * ROW_BYTES)
         };
         assert!(tail.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn into_rows_reuses_vec_storage_and_copies_page_aligned_rows() {
+        let mut rows: Vec<_> = (1..=3).map(sample_row).collect();
+        rows.reserve(ROWS_PER_PAGE);
+        let expected = rows.clone();
+        let (ptr, capacity) = (rows.as_ptr(), rows.capacity());
+        let recovered = TraceData::new(rows).into_rows();
+        assert_eq!(recovered, expected);
+        assert_eq!((recovered.as_ptr(), recovered.capacity()), (ptr, capacity));
+
+        let mut buffer = TraceRowBuffer::with_capacity(3);
+        for (slot, &row) in buffer.spare_capacity_mut().iter_mut().zip(&expected) {
+            let _ = slot.write(row);
+        }
+        #[expect(unsafe_code, reason = "test initialized 3 slots")]
+        // SAFETY: 3 slots initialized above.
+        unsafe {
+            buffer.set_len(3);
+        }
+        assert_eq!(TraceData::from_buffer(buffer).into_rows(), expected);
     }
 }

@@ -111,6 +111,20 @@ impl TraceData {
         Ok(())
     }
 
+    /// Recover all execution rows, including padding, for buffer reuse.
+    /// Any field-event sidecar is discarded. Rows built in a page-aligned
+    /// [`TraceRowBuffer`] are copied, since that allocation cannot back a `Vec`.
+    pub fn into_rows(self) -> Vec<JoltTraceRow> {
+        #[cfg(feature = "page-aligned-trace")]
+        {
+            self.rows.into_vec()
+        }
+        #[cfg(not(feature = "page-aligned-trace"))]
+        {
+            self.rows
+        }
+    }
+
     #[inline]
     pub fn rows(&self) -> &[JoltTraceRow] {
         #[cfg(feature = "page-aligned-trace")]
