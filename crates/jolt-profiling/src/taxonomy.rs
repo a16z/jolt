@@ -67,6 +67,10 @@
 //!   that field name for nothing else. A device slot also records
 //!   `gang_size`, then `plan_bytes` once it has a plan and `declined` when it
 //!   declines; `kernels` carries all three.
+//! - `RamInitialOpeningEvaluation::evaluate` ([`INITIAL_RAM_OPENING_SEAM_SPANS`])
+//!   carries `kernel`, the type of the `RamInitialOpeningEvaluation` that
+//!   served the batch. A device evaluator that admits or declines a batch
+//!   with advice also records the device slot fields.
 //!
 //! `summary.json`'s `devices` and `transfers` come from two events and one
 //! span's duration: a `cuda_device` event per worker carries its device

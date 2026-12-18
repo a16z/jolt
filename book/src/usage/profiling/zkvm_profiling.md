@@ -337,12 +337,15 @@ jq '.spans | to_entries | map(select(.value.instructions != null))
     | sort_by(-.value.instructions) | .[:10]
     | map({label: .key, count: .value.count, instructions: .value.instructions})' $S
 
-# The kernel type each batch member's prepare built
+# The kernel or evaluator type recorded on each span
 jq -r '.kernels[] | [.span, .kernel] | @tsv' $S
 ```
 
 `kernels` lists, under each batch member's `<Relation>::prepare` span label,
-the `SumcheckKernel` type (`std::any::type_name`) its prepare built. An
+the `SumcheckKernel` type (`std::any::type_name`) its prepare built. Under
+`RamInitialOpeningEvaluation::evaluate` it lists the
+`RamInitialOpeningEvaluation` type that evaluated stage 4's initial RAM
+openings, present when the proof has advice or a committed program image. An
 optional member that is absent from the proof, such as an advice phase when
 the guest takes no advice, has no entry. Two implementations of a relation
 show as different entries only when they are different kernel types: the eager

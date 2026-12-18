@@ -39,7 +39,7 @@
       "default": {}
     },
     "kernels": {
-      "description": "The kernels the run built: the distinct records, in trace order, over\nspans whose tracing target starts with `jolt_` and that carry a\n`kernel` field. Batch members' `<Relation>::prepare` spans carry it.",
+      "description": "The kernels and evaluators that served the run: the distinct records,\nin trace order, over spans whose tracing target starts with `jolt_` and\nthat carry a `kernel` field. Batch members' `<Relation>::prepare` spans\ncarry it, and so does stage 4's `RamInitialOpeningEvaluation::evaluate`.",
       "type": "array",
       "default": [],
       "items": {
@@ -300,7 +300,7 @@
           "minimum": 0
         },
         "kernel": {
-          "description": "The type of the `SumcheckKernel` the span built.",
+          "description": "The type that served the span: the kernel a `<Relation>::prepare`\nbuilt, or the `RamInitialOpeningEvaluation` that evaluated stage 4's\ninitial RAM openings.",
           "type": "string"
         },
         "plan_bytes": {
