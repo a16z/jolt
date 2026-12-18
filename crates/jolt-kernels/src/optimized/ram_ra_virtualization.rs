@@ -340,6 +340,7 @@ enum Selectors<F: JoltField, S> {
     Device { scanner: S, columns: usize },
 }
 
+#[doc(hidden)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub struct RamRaVirtualizationKernel<F: JoltField, S = Infallible> {
     rounds: RoundOrder,
