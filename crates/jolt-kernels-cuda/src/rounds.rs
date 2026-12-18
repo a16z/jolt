@@ -14,11 +14,11 @@ use crate::Scalar;
 pub(crate) type Buffer = DeviceBuffer<<Scalar as AbiType>::Device>;
 pub(crate) const HOST_PAIRS: usize = 128;
 
-/// Caps every dense table budget at this many rows. Tests lower it so
-/// traces of a few thousand cycles reach the deferred prefix widths and late
-/// table writes that the production budgets leave to shards of millions of
-/// cycles. nextest runs each test in its own process, so a cap set by one
-/// test never reaches another.
+/// Caps every dense table budget at this many rows. Tests lower it so small
+/// shards reach the deferred prefix widths and late table writes that the
+/// production budgets leave to shards of millions of cycles. nextest runs
+/// each test in its own process, so a cap set by one test never reaches
+/// another.
 #[cfg(test)]
 pub(crate) static DENSE_ROW_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
