@@ -370,7 +370,8 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 - Such a kernel moves those passes behind a scanner trait inside its `jolt-kernels` optimized module, for example `trait RegistersScanner<F>`. The kernel is generic over the scanner. CPU and CUDA share the optimized rounds, claims and derived-table pins (invariant 14).
 - The trait and a constructor taking a scanner are exported through `jolt_kernels::__device`.
 - `jolt-kernels-cuda` implements the scanner over `ResidentTrace`. Each worker computes partials over its own cycle shard, and the host adds them in worker order. Field sums are exact, so the tables equal the CPU scanner's. In clear builds so do the proof bytes; in `zk` builds invariant 1's fixed-challenge check and verification apply.
-- Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity, instruction read-RAF and RAM read-write checking.
+- Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity and RAM read-write checking.
+- Instruction read-RAF keeps the optimized rounds and claims on the host behind `ReadRafScanner`. The device runs its address-phase scans, cycle-column folds and flag reductions.
 
 **Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted slot that needs the trace.
 

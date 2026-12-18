@@ -59,8 +59,9 @@ __device__ void offsets(unsigned *hist, unsigned *jobs) {
     if (t==255) jobs[KEYS]=b[t];
 }
 
-// At most 2^31 rows contribute to any sum. Each u64 slot holds the
-// carry-free sum of a single 32-bit half-limb.
+// Each u64 slot sums one 32-bit half-limb, so 2^32 contributions cannot
+// overflow it. Every sum takes at most one contribution per row, and
+// ReadRaf::plan declines traces above 2^30 cycles.
 template<class F>
 __device__ void scatter(F v, unsigned i, uint64_t *sums) {
     auto *dst=reinterpret_cast<unsigned long long *>(sums)+i*(2*F::LIMBS);

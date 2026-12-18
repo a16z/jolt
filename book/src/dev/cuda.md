@@ -79,8 +79,9 @@ The optimized host kernel runs both sets of rounds and checks the openings.
 Instruction read RAF derives the 128-bit lookup indices and packed table
 and RAF flags from the resident rows. Each worker keeps its own physical
 prefix and reports which tables are present. The device reduces suffix
-contributions in the address rounds and folds the cycle columns. The host
-assembles the round polynomials and checks the openings.
+contributions in the address rounds and folds the cycle columns. It also
+reduces the table and RAF flag openings. The host assembles the round
+polynomials and computes the RA openings from the folded columns.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
