@@ -17,8 +17,8 @@ use crate::abi::RegRwKernels;
 use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
-    download, download_at, endpoint_terms, split_endpoints, Buffer, RoundPlan, RoundScratch, TERMS,
-    THREADS,
+    download, download_at, endpoint_terms, split_endpoints, Buffer, LastRound, RoundPlan,
+    RoundScratch, TERMS, THREADS,
 };
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -106,7 +106,8 @@ impl DeviceKernel<Relation> for RegRw {
         OptimizedRegistersReadWrite::with_scanner(session, inputs, |session, eq| {
             let trace = ResidentTrace::acquire(runtime, session, plan)?;
             let local = trace.cycles / trace.workers();
-            let plans = RoundPlan::through(eq, trace.workers(), 1).map_err(device_error)?;
+            let plans =
+                RoundPlan::through(eq, trace.workers(), LastRound::FINAL).map_err(device_error)?;
             let requests = plans
                 .into_iter()
                 .map(|plan| RegRequest::Start { plan, local, gamma });

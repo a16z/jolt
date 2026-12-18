@@ -11,7 +11,9 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::{BytecodeKernels, SelectorMode, BYTECODE_MAX_DEGREE};
 use crate::bytecode::{extend_factors, split, BytecodeWorker, STAGES};
 use crate::hot::{Hot, HotSource};
-use crate::one_hot::{self, Kernels, Layout, Shape, Tables, BYTECODE_BYTES, GATHER_PAIRS};
+use crate::one_hot::{
+    self, Kernels, Layout, Shape, Tables, BYTECODE_BYTES, GATHER_PAIRS, LAST_ROUND,
+};
 use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{dense_rows, download, upload, Buffer, THREADS};
@@ -185,7 +187,7 @@ impl BytecodeCycleScanner<Scalar> for CudaBytecodeCycle {
     ) -> Result<BytecodeCycleStep<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let pairs = pairs / workers;
-        let gather = pairs == GATHER_PAIRS;
+        let gather = LAST_ROUND.reached(pairs);
         let requests = (0..workers).map(|_| CycleRequest::Step {
             pairs,
             bind,

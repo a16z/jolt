@@ -19,7 +19,7 @@ use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
     combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, state_error,
-    BindPrefix, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    BindPrefix, Buffer, LastRound, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -66,7 +66,7 @@ impl DeviceKernel<Relation> for Input {
             ));
         }
         let local = cycles / cx.workers;
-        if local / 2 <= HOST_PAIRS {
+        if LastRound::HOST.reached(local / 2) {
             return Err(Decline::BelowMinimumSize);
         }
         if local > u32::MAX as usize {
@@ -140,7 +140,7 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
             });
         }
         let pairs = inner.len() * outer.len() / workers;
-        let gather = pairs <= HOST_PAIRS;
+        let gather = LastRound::HOST.reached(pairs);
         let request = |pass| InputRequest {
             pass,
             gamma,

@@ -15,7 +15,7 @@ use crate::abi::{SelectorMode, VirtualKernels, RA_CORNERS, RA_MAX_RAM_FACTORS};
 use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
 use crate::one_hot::{
-    self, Kernels, Layout, Shape, Tables, GATHER_PAIRS, INSTRUCTION_BYTES, RAM_BYTES,
+    self, Kernels, Layout, Shape, Tables, INSTRUCTION_BYTES, LAST_ROUND, RAM_BYTES,
 };
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
@@ -190,7 +190,7 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
             });
         }
         let scales: Arc<[Scalar]> = tables.into_iter().flatten().collect();
-        let plans = RoundPlan::through(eq, workers, GATHER_PAIRS).map_err(device_error)?;
+        let plans = RoundPlan::through(eq, workers, LAST_ROUND).map_err(device_error)?;
         let requests = plans.into_iter().map(|plan| VirtualRequest::Start {
             layout,
             plan,
@@ -211,7 +211,7 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
     ) -> Result<RaStep<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let local = pairs / workers;
-        let gather = local == GATHER_PAIRS;
+        let gather = LAST_ROUND.reached(local);
         let requests = (0..workers).map(|_| VirtualRequest::Scan {
             pairs: local,
             bind,

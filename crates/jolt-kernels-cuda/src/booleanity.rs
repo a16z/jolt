@@ -22,7 +22,7 @@ use crate::abi::{BooleanityKernels, SelectorMode};
 use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
 use crate::one_hot::{
-    self, Kernels as OneHot, Layout, Shape, Tables, BOOLEANITY_BYTES, GATHER_PAIRS,
+    self, Kernels as OneHot, Layout, Shape, Tables, BOOLEANITY_BYTES, LAST_ROUND,
 };
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
@@ -402,7 +402,7 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
             let tables: Arc<[Scalar]> = tables.into_iter().flatten().collect();
             let gamma: Arc<[Scalar]> = gamma.into();
             let plans =
-                RoundPlan::through(eq, trace.workers(), GATHER_PAIRS).map_err(device_error)?;
+                RoundPlan::through(eq, trace.workers(), LAST_ROUND).map_err(device_error)?;
             let requests = plans.into_iter().map(|plan| BooleanityRequest::Start {
                 layout,
                 plan,
@@ -434,7 +434,7 @@ impl BooleanityCycleScanner<Scalar> for CudaBooleanityCycle {
     ) -> Result<BooleanityCycleScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let pairs = pairs / workers;
-        let gather = pairs == GATHER_PAIRS;
+        let gather = LAST_ROUND.reached(pairs);
         let requests = (0..workers).map(|_| {
             BooleanityRequest::Round(CycleRound {
                 pairs,

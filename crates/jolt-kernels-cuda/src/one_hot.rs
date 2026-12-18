@@ -4,13 +4,14 @@ use jolt_kernels::__device::LazyBind;
 
 use crate::abi::{OneHotKernels, SelectorMode};
 use crate::prefix::dimension;
-use crate::rounds::{self, dense_rows, Buffer, THREADS};
+use crate::rounds::{self, dense_rows, Buffer, LastRound, THREADS};
 use crate::slot::Decline;
 use crate::Scalar;
 
 pub(crate) type Kernels = OneHotKernels<Scalar>;
 pub(crate) const GATHER_PAIRS: usize = 32;
 const GATHER_ROWS: usize = 2 * GATHER_PAIRS;
+pub(crate) const LAST_ROUND: LastRound = LastRound(GATHER_PAIRS);
 
 // With 4-bit selectors on a 2^28 shard these budgets write Booleanity
 // at width 64 and instruction RA at width 32, including the bind target.

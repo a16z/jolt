@@ -20,8 +20,8 @@ use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    dense_rows, download, reduction_chunks, state_error, upload, BindPrefix, Buffer, RoundPlan,
-    RoundScratch, BUCKET_SLOTS, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    dense_rows, download, reduction_chunks, state_error, upload, BindPrefix, Buffer, LastRound,
+    RoundPlan, RoundScratch, BUCKET_SLOTS, REDUCE_THREADS, THREADS,
 };
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -219,7 +219,7 @@ impl DeviceKernel<Relation> for ReadRaf {
         let columns = virtuals + 1;
         let local = cycles / workers;
         let high = 1usize << split_eq_vars(log).0;
-        if local / 2 <= HOST_PAIRS {
+        if LastRound::HOST.reached(local / 2) {
             return Err(Decline::BelowMinimumSize);
         }
         let eq = cycles / high + high / workers;
@@ -415,7 +415,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
         let round = CycleRound {
             need_zero,
             pairs: local,
-            gather: local <= HOST_PAIRS,
+            gather: LastRound::HOST.reached(local),
         };
         let count = self.columns;
         let requests: Vec<_> = match step {

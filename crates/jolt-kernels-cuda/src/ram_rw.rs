@@ -10,7 +10,9 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RamCell;
 use crate::output::Output;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine_endpoints, split_endpoints, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::rounds::{
+    combine_endpoints, split_endpoints, LastRound, RoundPlan, RoundScratch, TERMS, THREADS,
+};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -124,7 +126,7 @@ impl DeviceKernel<Relation> for RamRw {
         DeviceKernelImpl::prepare(session, witness, inputs.relation, |session, eq, image| {
             let trace = ResidentTrace::acquire(runtime, session, plan)?;
             let workers = trace.workers();
-            let plans = RoundPlan::through(eq, workers, 1).map_err(device_error)?;
+            let plans = RoundPlan::through(eq, workers, LastRound::FINAL).map_err(device_error)?;
             let counts = trace.ram_counts().ok_or_else(|| {
                 device_error(CudaError::Contract {
                     operation: "RAM trace upload",
@@ -232,7 +234,7 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
                     reason: "missing RAM worker-boundary bind",
                 })?;
                 let rows = self.trace.gather_ram(r).map_err(round_error)?;
-                let plan = RoundPlan::through(gruen, 1, 1)
+                let plan = RoundPlan::through(gruen, 1, LastRound::FINAL)
                     .map_err(round_error)?
                     .pop()
                     .ok_or_else(|| {

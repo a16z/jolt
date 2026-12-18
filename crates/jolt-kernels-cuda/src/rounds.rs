@@ -87,6 +87,22 @@ pub(crate) struct Level {
     pub outer: u32,
 }
 
+/// A split-eq scan's last device round: the first whose per-worker pair
+/// count is at most the given count. [`RoundPlan::through`] plans the
+/// scan's levels through it, and a scan that hands its tables to the host
+/// gathers in it.
+#[derive(Clone, Copy)]
+pub(crate) struct LastRound(pub(crate) usize);
+
+impl LastRound {
+    pub(crate) const HOST: Self = Self(HOST_PAIRS);
+    pub(crate) const FINAL: Self = Self(1);
+
+    pub(crate) const fn reached(self, pairs: usize) -> bool {
+        pairs <= self.0
+    }
+}
+
 /// Every low-to-high bind halves one of the two tables. Copy the unchanged
 /// table only once, retaining its offset for the rounds that reuse it.
 pub(crate) struct RoundPlan {
@@ -99,13 +115,13 @@ impl RoundPlan {
         eq: &GruenSplitEqPolynomial<Scalar>,
         workers: usize,
     ) -> Result<Vec<Self>, CudaError> {
-        Self::through(eq, workers, HOST_PAIRS)
+        Self::through(eq, workers, LastRound::HOST)
     }
 
     pub(crate) fn through(
         eq: &GruenSplitEqPolynomial<Scalar>,
         workers: usize,
-        last_pairs: usize,
+        last: LastRound,
     ) -> Result<Vec<Self>, CudaError> {
         let mut shards: Vec<_> = (0..workers)
             .map(|_| Self {
@@ -152,7 +168,7 @@ impl RoundPlan {
                     outer,
                 });
             }
-            if pairs <= last_pairs {
+            if last.reached(pairs) {
                 break;
             }
         }
@@ -394,7 +410,7 @@ mod tests {
     use jolt_field::Ring;
     use jolt_poly::{BindingOrder, GruenSplitEqPolynomial};
 
-    use super::{RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS};
+    use super::{LastRound, RoundPlan, RoundScratch, TERMS, THREADS};
     use crate::Scalar;
 
     #[test]
@@ -426,7 +442,7 @@ mod tests {
                             .eq(table.iter().copied().map(AbiType::to_device)));
                     }
                 }
-                if inner.len() * high <= HOST_PAIRS {
+                if LastRound::HOST.reached(inner.len() * high) {
                     break;
                 }
                 eq.round_mut().unwrap().bind(Scalar::from_u128(37));

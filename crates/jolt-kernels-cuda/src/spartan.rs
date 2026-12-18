@@ -13,7 +13,7 @@ use crate::outer::{self, RowKernel};
 use crate::resident::{DeviceRows, ResidentTrace};
 use crate::rounds::{
     combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, state_error, upload,
-    BindPrefix, Buffer, Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    BindPrefix, Buffer, Factors, LastRound, RoundPlan, RoundScratch, REDUCE_THREADS, THREADS,
 };
 use crate::slot::round_error;
 use crate::uniskip::Next;
@@ -147,7 +147,7 @@ impl ResidentTrace {
         need_one: bool,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
         let pairs = pairs / self.workers();
-        let gather = pairs <= HOST_PAIRS;
+        let gather = LastRound::HOST.reached(pairs);
         let requests = (0..self.workers()).map(|_| Scan::Round {
             bind,
             pairs,
