@@ -165,7 +165,7 @@ class FakeApis:
     def __init__(self, author="core-a", comments=(), reviews=(), labels=(), draft=False,
                  records=(), heads=(HEAD,), diff=PLAIN_DIFF, files=("crates/jolt-prover/src/lib.rs",),
                  counts=(1, 1, 1), risk=2, risks=None, answer_text=None,
-                 served_model="gpt-6.1-sol", trees=None,
+                 served_model="gpt-6.2-sol", trees=None,
                  reviewers=(), teams=(), assignees=(), state="open", base="main", merged_at=None,
                  mergeability=(True,)) -> None:
         # The pull request's file list, which follows its branch; the commits' trees do not move.
@@ -983,7 +983,7 @@ class AiMergeGateTests(unittest.TestCase):
             "<details>\n<summary>Per-path ratings (2 files)</summary>\n\n"
             "- docs/&lt;/details&gt;\\.md: risk-1 — Docs &lt;/details&gt;\\.\n"
             "- src/a\\.rs: risk-2 — Prover only\\.\n\n</details>\n\n"
-            "_gpt-6.1-sol, reasoning effort xhigh_"
+            "_gpt-6.2-sol, reasoning effort xhigh_"
         )
         [classification] = [run for run in apis.created if run["name"] == GATE.CLASSIFIER]
         self.assertEqual(classification["output"]["summary"], expected)
@@ -1003,7 +1003,7 @@ class AiMergeGateTests(unittest.TestCase):
             self.assertIn("[display clipped:", body)
             self.assertEqual(body.count("<details>"), 1)
             self.assertEqual(body.count("</details>"), 1)
-            self.assertIn("\n\n</details>\n\n_gpt-6.1-sol, reasoning effort xhigh_", body)
+            self.assertIn("\n\n</details>\n\n_gpt-6.2-sol, reasoning effort xhigh_", body)
         self.assertEqual(json.loads(GATE.LEDGER.fullmatch(apis.posted[-1].splitlines()[-1]).group(1)),
                          {HEAD: 1})
 
