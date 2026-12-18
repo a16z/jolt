@@ -1,11 +1,13 @@
 # CUDA prover kernels
 
 The CUDA backend starts from the optimized prover, including any streaming
-selection, and replaces the stage 3 registers claim reduction. It runs the
-two trace scans on the GPU. The CPU kernel still owns the rounds, output
-claims and derived-table checks. Dory uses BN254 Fr and Akita uses Fp128;
-neither the profile harness nor the `e2e_matrix` tests compile with both
-`cuda` and `bls12-381`.
+selection, and replaces the stage 2 instruction and stage 3 registers
+claim reductions. Each runs two scans over the same resident trace. The
+CPU kernels still own the rounds, output claims and derived-table checks.
+Instruction is the exception: here its rounds, claims and checks come from
+the prefix–suffix kernel that registers also uses, while CPU instruction
+proofs run an eager combined-table kernel.
+Dory uses BN254 Fr and Akita uses Fp128.
 The commitment and opening paths run on the host.
 
 The first admitted slot that needs trace rows uploads them once per
@@ -14,6 +16,8 @@ The worker overwrites the bytes it will send before each transfer. The
 device rows still belong to a single proof.
 
 ## Build and run
+
+The profiler and `e2e_matrix` cannot combine `cuda` with `bls12-381`.
 
 Use Linux, a CUDA driver supporting stream-ordered memory pools, and a GPU
 of compute capability 7.5 or newer. The default build targets
@@ -49,13 +53,14 @@ CPU backend and Strict CUDA: one whose run fills its 4,096-row domain, and
 one whose run ends past the midpoint of its domain, so two workers both get
 rows and padding rows follow. It compares proof bytes in Dory clear and
 Akita, verifies Dory ZK proofs, and checks which kernel served every batch
-member.
+member. Its field-inline build proves the `field_ops` guest the same way in
+Dory clear.
 The default run uses one GPU with one worker and then two workers, then
 runs the profiler's GPU tests: one admitted run and one capacity decline.
-Use `--two-devices` for one worker on each of GPUs 0 and 1. Neither mode
-runs the Strict CUDA proofs in field-inline builds; CI only lints those.
+Use `--two-devices` for one worker on each of GPUs 0 and 1.
 
 The report runs the script's default mode, the GPU tests and Compute Sanitizer.
+It repeats the kernel GPU tests in ZK, Akita and field-inline builds.
 The campaign runs the two-card matrix on the candidate before timing,
 and saves its output in `strict-e2e.log`. It needs two idle RTX
 5090s and the guest toolchain. Use CUDA 13.1 for this comparison. With
@@ -65,16 +70,20 @@ Each builds its own Jolt CLI and guest because #1618 predates the
 `jolt.success` instruction. Both run the same serialized inputs for 1,111
 and 4,446 SHA-256 iterations.
 The script forces the baseline's two Jacobian operations inline to avoid
-the sm_120 ptxas miscompilation. It runs three interleaved repetitions at
+the sm_120 ptxas miscompilation. It also adds the same output-claim timing
+spans to #1618 so both revisions charge opening work to the member that
+performs it. It runs three interleaved repetitions at
 2^22 and 2^24 cycles and writes the traces, summaries and `report.md` under
-`benchmark-runs/cuda-campaign-*/`. Each member time sums prepare, prove
-round, finish rounds and output claims, subtracting any nested trace upload before taking
-the median. Compare the candidate's one-GPU registers time with both the
-CPU and the one-GPU baseline on that host.
+`benchmark-runs/cuda-campaign-*/`. Member times sum preparation, first-round
+polynomial construction, proof rounds, finalization and output claims.
+Stage times use the stage's wall time. Both exclude any nested trace upload.
+Full prover time includes the upload. The one-GPU comparison counts paired
+wins against optimized CPU and reports the difference from #1618 as a share
+of candidate prover time.
 
 ### Separating driver calls from GPU work
 
-For the registers pilot, capture a single strict proof with Nsight Systems
+Capture a single strict proof with Nsight Systems
 (tested with 2025.4.1). Use the release binary and guest inputs from the
 same revision. Set `campaign` to the directory printed by the campaign
 script and use a fresh output prefix for each capture.
@@ -91,7 +100,7 @@ python3 scripts/cuda-overhead.py registers.sqlite \
     benchmark-runs/latest_modular_sha2_chain_24_cuda/summary.json
 ```
 
-The report checks the capture interval, kernel sequence and transfer
+The report checks the capture interval, stream usage and transfer
 bytes. Active H2D bandwidth counts only time the GPU spent copying trace
 chunks. The upload span also includes allocation, host staging and waits.
 Host and GPU intervals overlap. In particular, a readback call can spend

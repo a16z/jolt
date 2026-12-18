@@ -7,9 +7,11 @@ crates, the workspace crates they and their tests depend on directly,
 `jolt-algebra` and `jolt-utils` beneath those, the prover and profiler,
 the workspace manifest, lockfile, toolchain and Cargo configuration,
 shared test vectors, the `scripts/cuda-*.sh` scripts and the workflow
-itself. Markdown-only changes are excluded. Matching
-changes build the default architecture list, check the ABI fixture, run
-the host tests without a GPU and check the toolkit-free macOS build.
+itself. It also covers `jolt-lookup-tables`, whose lookup operands and
+outputs the device decoder restates. Markdown-only changes are excluded.
+Matching changes build the default architecture list, check the ABI
+fixture, run the host tests without a GPU and check the toolkit-free
+macOS build.
 The toolkit job lints the [CUDA overlay](cuda.md), profiler and proof
 matrix in clear, ZK and Akita builds, each with and without field-inline.
 The Rust workflow checks toolkit-free documentation and dependency

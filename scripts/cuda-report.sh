@@ -83,8 +83,8 @@ if ! "${nextest[@]}" -E "$gpu" >"$log" 2>&1; then
   exit 1
 fi
 grep -E '^ +(PASS|Summary) ' "$log" || cat "$log"
-for mode in zk akita; do
-  echo "Registers scanner ($mode)"
+for mode in zk akita field-inline; do
+  echo "Kernel overlay ($mode)"
   if ! cargo nextest run -p jolt-kernels-cuda --features "cuda,$mode" --cargo-quiet -E "$gpu" >"$log" 2>&1; then
     cat "$log"
     echo '```'
@@ -135,7 +135,7 @@ for tool in racecheck initcheck synccheck; do
   echo "$tool"
   sanitize "$tool" "$gpu"
 done
-# The sanitizer runs above load only the BN254 registers kernels.
+# The sanitizer runs above exercise the overlay over BN254.
 nextest=(cargo nextest run -p jolt-kernels-cuda --features "cuda,akita" --cargo-quiet --no-fail-fast)
 echo "memcheck (akita)"
 sanitize memcheck "$gpu" --track-stream-ordered-races all

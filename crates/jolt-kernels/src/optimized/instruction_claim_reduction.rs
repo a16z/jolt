@@ -1,8 +1,10 @@
 //! Optimized instruction claim reduction (stage 2).
 //!
-//! Combines five operands into `C(j) = Σ_i γ^i·o_i(j)` and binds only `C`.
-//! Gruen factoring avoids a dense eq table. One split-eq row walk recovers
-//! the five output claims at the bound point.
+//! The eager kernel combines five operands into `C(j) = Σ_i γ^i·o_i(j)` and
+//! binds only `C`. Gruen factoring avoids a dense eq table. One split-eq row
+//! walk recovers the five output claims at the bound point. `with_scanner`
+//! instead binds the five columns through the prefix–suffix kernel in
+//! `optimized::claim_reduction`.
 
 use crate::optimized::support::eq_round_error;
 use jolt_claims::protocols::jolt::relations::claim_reductions::instruction::InstructionClaimReductionOutputClaims;
@@ -13,7 +15,8 @@ use jolt_sumcheck::{ProveRounds, SumcheckError};
 #[cfg(feature = "parallel")]
 use jolt_utils::par_collect_windows;
 use jolt_verifier::stages::relations::{
-    ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints, SumcheckOutputPoints,
+    ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints,
+    SumcheckOutputPoints,
 };
 use jolt_verifier::stages::stage2::instruction_claim_reduction::InstructionClaimReduction;
 use jolt_witness::witnesses::{
@@ -26,6 +29,7 @@ use rayon::prelude::*;
 
 use std::sync::Arc;
 
+use super::claim_reduction::{ClaimReductionKernel, ClaimReductionScanner};
 use super::prefix_product::PrefixColumn;
 use super::stage2_openings::Stage2Openings;
 use super::support::{
@@ -68,6 +72,22 @@ impl InstructionOperandRow {
 pub struct OptimizedInstructionClaimReduction;
 
 impl OptimizedInstructionClaimReduction {
+    /// Bind the five columns by prefix and suffix when the backend can
+    /// reduce them in two scans without materializing the combined table.
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: ClaimReductionScanner<F, NUM_TABLES>>(
+        inputs: ProverInputs<'_, F, InstructionClaimReduction<F>>,
+        scanner: impl FnOnce(usize) -> Result<S, KernelError<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = InstructionClaimReduction<F>>>, KernelError<F>>
+    {
+        Ok(Box::new(ClaimReductionKernel::<F, S, NUM_TABLES>::new(
+            inputs.relation.rounds(),
+            inputs.relation.tau_low(),
+            inputs.challenges.gamma,
+            scanner,
+        )?))
+    }
+
     /// Construction allowance over `2^log_t` cycles, or `None` past
     /// `usize::MAX`. The fallible-collect bound covers the combined prefix
     /// table; parallel materialization fills its destination directly.
@@ -430,6 +450,36 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>>
     }
 }
 
+fn instruction_claims<F>(
+    [lookup_output, left_lookup_operand, right_lookup_operand, left_instruction_input, right_instruction_input]: [F; NUM_TABLES],
+) -> InstructionClaimReductionOutputClaims<F> {
+    InstructionClaimReductionOutputClaims {
+        lookup_output,
+        left_lookup_operand,
+        right_lookup_operand,
+        left_instruction_input,
+        right_instruction_input,
+    }
+}
+
+fn pin_instruction_eq<F: JoltField>(
+    relation: &InstructionClaimReduction<F>,
+    input_points: &SumcheckInputPoints<F, InstructionClaimReduction<F>>,
+    output_points: &SumcheckOutputPoints<F, InstructionClaimReduction<F>>,
+    challenges: &ConcreteSumcheckChallenges<F, InstructionClaimReduction<F>>,
+    scalar: F,
+) -> Result<(), SumcheckKernelError<F>> {
+    let id = JoltDerivedId::from(InstructionClaimReductionPublic::EqSpartan);
+    pin_derived_term(
+        relation,
+        id,
+        input_points,
+        output_points,
+        challenges,
+        scalar,
+    )
+}
+
 impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionClaimReductionKernel<F> {
     type Relation = InstructionClaimReduction<F>;
 
@@ -438,23 +488,13 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionClaimReductionKerne
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<InstructionClaimReductionOutputClaims<F>, SumcheckKernelError<F>> {
         self.progress.require_complete()?;
-        let [lookup_output, left_lookup_operand, right_lookup_operand, left_instruction_input, right_instruction_input] =
-            self.operand_claims()
-                .map_err(|_| SumcheckKernelError::InvariantViolation {
-                    reason: "instruction operand walk re-extraction failed after the rounds",
-                })?;
-        Ok(InstructionClaimReductionOutputClaims {
-            lookup_output,
-            left_lookup_operand,
-            right_lookup_operand,
-            left_instruction_input,
-            right_instruction_input,
+        self.operand_claims().map(instruction_claims).map_err(|_| {
+            SumcheckKernelError::InvariantViolation {
+                reason: "instruction operand walk re-extraction failed after the rounds",
+            }
         })
     }
 
-    /// Pin the fully-bound Gruen scalar to the verifier's
-    /// `derive_output_term(EqSpartan)`, exactly as the naive tier's
-    /// materialized eq table is pinned.
     fn validate_derived_tables(
         &self,
         relation: &Self::Relation,
@@ -463,14 +503,41 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionClaimReductionKerne
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
         self.progress.require_complete()?;
-        let id = JoltDerivedId::from(InstructionClaimReductionPublic::EqSpartan);
-        pin_derived_term(
+        pin_instruction_eq(
             relation,
-            id,
             input_points,
             output_points,
             challenges,
             self.gruen.current_scalar(),
+        )
+    }
+}
+
+impl<F: JoltField, S: ClaimReductionScanner<F, NUM_TABLES>> SumcheckKernel<F>
+    for ClaimReductionKernel<F, S, NUM_TABLES>
+{
+    type Relation = InstructionClaimReduction<F>;
+
+    fn output_claims(
+        &mut self,
+        _inputs: &SumcheckInputClaims<F, Self::Relation>,
+    ) -> Result<InstructionClaimReductionOutputClaims<F>, SumcheckKernelError<F>> {
+        self.bound_values().map(instruction_claims)
+    }
+
+    fn validate_derived_tables(
+        &self,
+        relation: &Self::Relation,
+        input_points: &SumcheckInputPoints<F, Self::Relation>,
+        output_points: &SumcheckOutputPoints<F, Self::Relation>,
+        challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
+    ) -> Result<(), SumcheckKernelError<F>> {
+        pin_instruction_eq(
+            relation,
+            input_points,
+            output_points,
+            challenges,
+            self.bound_eq()?,
         )
     }
 }

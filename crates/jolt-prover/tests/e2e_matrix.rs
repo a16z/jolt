@@ -655,13 +655,27 @@ mod matrix {
             for case in cases {
                 let guest = case.func.unwrap_or(case.name);
                 let (cpu, mut expected) = prove(&case, Backend::optimized());
-                let pilot = "RegistersClaimReduction::prepare";
-                let kernel = expected.get_mut(&(pilot, "kernel")).expect("CPU pilot");
+                let registers = "RegistersClaimReduction::prepare";
+                let instruction = "InstructionClaimReduction::prepare";
+                let kernel = expected
+                    .get_mut(&(registers, "kernel"))
+                    .expect("CPU registers");
                 let scanner = type_name::<CpuRegistersScanner>();
                 assert!(kernel.contains(scanner), "{kernel}");
                 *kernel = kernel.replace(
                     scanner,
                     "jolt_kernels_cuda::registers::CudaRegistersScanner",
+                );
+                let kernel = expected
+                    .get_mut(&(instruction, "kernel"))
+                    .expect("CPU instruction");
+                assert!(
+                    kernel.contains("OptimizedInstructionClaimReductionKernel"),
+                    "{kernel}"
+                );
+                *kernel = format!(
+                    "jolt_kernels::optimized::claim_reduction::ClaimReductionKernel<{}, jolt_kernels_cuda::instruction::CudaInstructionScanner, 5>",
+                    type_name::<Scalar>(),
                 );
 
                 for devices in gangs {
@@ -672,7 +686,9 @@ mod matrix {
                     })
                     .expect("open CUDA gang");
                     let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
-                    let _ = expected.insert((pilot, "gang_size"), devices.len().to_string());
+                    for span in [registers, instruction] {
+                        let _ = expected.insert((span, "gang_size"), devices.len().to_string());
+                    }
                     assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");
                     if !cfg!(feature = "zk") {
                         assert!(

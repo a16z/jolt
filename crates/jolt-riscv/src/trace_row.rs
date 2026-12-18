@@ -63,7 +63,6 @@ const VIRTUAL_SEQUENCE_PRESENT: u8 = 1 << 3;
 const INTEGER_RS1: u8 = 1 << 4;
 const INTEGER_RS2: u8 = 1 << 5;
 const INTEGER_RD: u8 = 1 << 6;
-const IMM_NEGATIVE: u8 = 1 << 7;
 
 const _: () = {
     assert!(META_INSTRUCTION_FLAGS_SHIFT + META_STORED_INSTRUCTION_FLAG_BITS <= u32::BITS);
@@ -205,7 +204,7 @@ pub struct JoltTraceRow {
     control: u8,
 }
 
-use layout::{LOAD, STORE};
+use layout::{IMM_NEGATIVE, LOAD, STORE};
 
 /// Physical offsets in the row and the logical decoding shared by native
 /// accessors and device header generators. No instruction sets both Load and
@@ -217,6 +216,7 @@ pub mod layout {
     use core::mem::offset_of;
 
     pub const SIZE: usize = size_of::<JoltTraceRow>();
+    pub const IMM_NEGATIVE: u8 = 1 << 7;
     pub const LOAD: u32 = 1 << CircuitFlags::Load as u32;
     pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
 
