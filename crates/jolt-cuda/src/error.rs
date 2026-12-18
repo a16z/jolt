@@ -227,6 +227,11 @@ pub enum Violation {
     UnknownService,
     #[error("the requested allocation is absent from this worker")]
     MissingAllocation,
+    /// A request does not follow the previous request on the same state: it
+    /// needs an earlier step that has not run, or repeats or skips one, such
+    /// as a bind challenge on a first round or none on a later round.
+    #[error("the request does not follow the state's previous request")]
+    OutOfOrder,
 }
 
 impl CudaError {

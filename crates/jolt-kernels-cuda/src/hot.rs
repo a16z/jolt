@@ -11,7 +11,7 @@ use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::ram_rw::RamWorker;
 use crate::resident::DeviceRows;
-use crate::rounds::THREADS;
+use crate::rounds::{state_error, THREADS};
 use crate::slot::{Decline, Plan, PlanContext};
 use crate::Scalar;
 
@@ -132,10 +132,7 @@ impl HotWorker {
     pub fn get(&self, id: u64) -> Result<&Hot, CudaError> {
         match self.0.get(&id) {
             Some(State::Ready(hot)) => Ok(hot),
-            _ => Err(CudaError::Contract {
-                operation: "one-hot rows",
-                violation: Violation::MissingAllocation,
-            }),
+            other => Err(state_error("one-hot rows", other)),
         }
     }
 

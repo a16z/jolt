@@ -18,8 +18,8 @@ use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
-    combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, BindPrefix, Buffer,
-    RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, state_error,
+    BindPrefix, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -396,14 +396,10 @@ impl InputWorker {
             download(stream, &scratch.out, terms as usize)?
         };
         if gather {
-            let tables = self
-                .tables
-                .remove(&id)
-                .filter(|tables| tables.prefix.is_none())
-                .ok_or(CudaError::Contract {
-                    operation: "instruction input gather",
-                    violation: Violation::MissingAllocation,
-                })?;
+            let tables = match self.tables.remove(&id) {
+                Some(tables) if tables.prefix.is_none() => tables,
+                other => return Err(state_error("instruction input gather", other)),
+            };
             values.extend(download(stream, &tables.data, COLUMNS * 2 * n as usize)?);
         }
         Ok(values)

@@ -20,8 +20,8 @@ use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    dense_rows, download, reduction_chunks, upload, BindPrefix, Buffer, RoundPlan, RoundScratch,
-    BUCKET_SLOTS, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    dense_rows, download, reduction_chunks, state_error, upload, BindPrefix, Buffer, RoundPlan,
+    RoundScratch, BUCKET_SLOTS, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -477,12 +477,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
     }
 }
 
-fn missing() -> CudaError {
-    CudaError::Contract {
-        operation: "instruction read-RAF state",
-        violation: Violation::MissingAllocation,
-    }
-}
+const STATE: &str = "instruction read-RAF state";
 
 fn size_error(from: usize, to: usize) -> CudaError {
     CudaError::Contract {
@@ -820,7 +815,10 @@ impl Cycle {
             return Err(size_error(live, 2 * pairs));
         }
         if (dense && bind.is_none()) || (gather && !store) {
-            return Err(missing());
+            return Err(CudaError::Contract {
+                operation: STATE,
+                violation: Violation::OutOfOrder,
+            });
         }
         if dense {
             std::mem::swap(&mut self.data, &mut self.spare);
@@ -948,8 +946,9 @@ impl ReadRafWorker {
                 Ok(values)
             }
             ReadRafRequest::Phase { shift, weights } => {
-                let Some(State::Address(scan)) = self.states.get_mut(&id) else {
-                    return Err(missing());
+                let scan = match self.states.get_mut(&id) {
+                    Some(State::Address(scan)) => scan,
+                    other => return Err(state_error(STATE, other)),
                 };
                 if scan.shift.checked_sub(8) != Some(shift) {
                     return Err(size_error(shift.saturating_add(8), scan.shift));
@@ -970,8 +969,9 @@ impl ReadRafWorker {
                 tables,
                 tail,
             } => {
-                let Some(State::Address(mut scan)) = self.states.remove(&id) else {
-                    return Err(missing());
+                let mut scan = match self.states.remove(&id) {
+                    Some(State::Address(scan)) => scan,
+                    other => return Err(state_error(STATE, other)),
                 };
                 if scan.shift != 0 {
                     return Err(size_error(scan.shift, 0));
@@ -1008,8 +1008,9 @@ impl ReadRafWorker {
                 Ok(values)
             }
             ReadRafRequest::Bind { round, r } => {
-                let Some(State::Cycle(cycle)) = self.states.get_mut(&id) else {
-                    return Err(missing());
+                let cycle = match self.states.get_mut(&id) {
+                    Some(State::Cycle(cycle)) => cycle,
+                    other => return Err(state_error(STATE, other)),
                 };
                 let values = cycle.sample(kernels, stream, lookup, round, Some(r))?;
                 if round.gather {

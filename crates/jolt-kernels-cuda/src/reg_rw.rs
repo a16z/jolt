@@ -530,13 +530,18 @@ impl State {
         }
         let n = dimension(live)?;
         let low = low.as_deref();
-        let expected = (width <= MAX_WINDOW).then_some(2 * width);
-        if low.map(<[Scalar]>::len) != expected {
+        if low.is_some() != (width <= MAX_WINDOW) {
+            return Err(CudaError::Contract {
+                operation: "register window weights",
+                violation: Violation::OutOfOrder,
+            });
+        }
+        if let Some(low) = low.filter(|low| low.len() != 2 * width) {
             return Err(CudaError::Contract {
                 operation: "register window weights",
                 violation: Violation::LengthMismatch {
-                    from: low.map_or(0, <[Scalar]>::len),
-                    to: expected.unwrap_or(0),
+                    from: low.len(),
+                    to: 2 * width,
                 },
             });
         }

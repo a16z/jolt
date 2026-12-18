@@ -338,10 +338,7 @@ impl ProductTables {
         bind: Option<Scalar>,
     ) -> Result<Vec<Scalar>, CudaError> {
         if self.started != bind.is_some() {
-            return Err(table_mismatch(
-                usize::from(bind.is_some()),
-                usize::from(self.started),
-            ));
+            return Err(out_of_order());
         }
         if pairs != self.pairs {
             return Err(table_mismatch(pairs, self.pairs));
@@ -393,7 +390,7 @@ impl ProductTables {
         pairs: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
         if !self.started {
-            return Err(table_mismatch(0, 1));
+            return Err(out_of_order());
         }
         let expected = (2 * self.pairs).max(1);
         if pairs != expected {
@@ -413,6 +410,13 @@ fn table_mismatch(from: usize, to: usize) -> CudaError {
     CudaError::Contract {
         operation: "product tables",
         violation: Violation::LengthMismatch { from, to },
+    }
+}
+
+fn out_of_order() -> CudaError {
+    CudaError::Contract {
+        operation: "product tables",
+        violation: Violation::OutOfOrder,
     }
 }
 

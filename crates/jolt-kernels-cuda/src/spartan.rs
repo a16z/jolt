@@ -12,8 +12,8 @@ use crate::abi::{OuterKernels, ProductKernels};
 use crate::outer::{self, RowKernel};
 use crate::resident::{DeviceRows, ResidentTrace};
 use crate::rounds::{
-    combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, upload, BindPrefix,
-    Buffer, Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, state_error, upload,
+    BindPrefix, Buffer, Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
 use crate::slot::round_error;
 use crate::uniskip::Next;
@@ -355,11 +355,9 @@ impl SpartanWorker {
                 plan,
                 local,
             } => {
-                let Some(tables) = self.tables.get_mut(&id).filter(|t| t.rounds.is_none()) else {
-                    return Err(CudaError::Contract {
-                        operation: "Spartan table reservation",
-                        violation: Violation::MissingAllocation,
-                    });
+                let tables = match self.tables.get_mut(&id) {
+                    Some(tables) if tables.rounds.is_none() => tables,
+                    other => return Err(state_error("Spartan table reservation", other)),
                 };
                 let (pairs, dense) = match source {
                     Source::Outer(_) => (local, outer::dense_cycles(local)),
@@ -445,16 +443,13 @@ impl SpartanWorker {
                 gather,
                 ..
             } => {
-                let Some(Tables {
-                    data,
-                    spare,
-                    rounds: Some(Rounds { scratch, stage }),
-                }) = self.tables.get_mut(&id)
-                else {
-                    return Err(CudaError::Contract {
-                        operation: "Spartan round",
-                        violation: Violation::MissingAllocation,
-                    });
+                let (data, spare, scratch, stage) = match self.tables.get_mut(&id) {
+                    Some(Tables {
+                        data,
+                        spare,
+                        rounds: Some(Rounds { scratch, stage }),
+                    }) => (data, spare, scratch, stage),
+                    other => return Err(state_error("Spartan round", other)),
                 };
                 let eq = scratch.next(terms, bind.is_some())?;
                 let count = endpoint_terms(need_one);
@@ -548,7 +543,7 @@ impl SpartanWorker {
                 } else {
                     let r = bind.ok_or(CudaError::Contract {
                         operation: "Spartan dense bind",
-                        violation: Violation::MissingAllocation,
+                        violation: Violation::OutOfOrder,
                     })?;
                     if matches!(stage, Stage::Cached) {
                         // SAFETY: the cache transition occurs exactly once,
@@ -602,7 +597,7 @@ impl SpartanWorker {
                     if !matches!(stage, Stage::Dense) {
                         return Err(CudaError::Contract {
                             operation: "Spartan hand-off",
-                            violation: Violation::MissingAllocation,
+                            violation: Violation::OutOfOrder,
                         });
                     }
                     let result = download(stream, data, 4 * terms)?;

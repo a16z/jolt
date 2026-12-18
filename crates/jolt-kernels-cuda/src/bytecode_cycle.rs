@@ -278,6 +278,13 @@ fn missing() -> CudaError {
     }
 }
 
+fn out_of_order() -> CudaError {
+    CudaError::Contract {
+        operation: "bytecode cycle step",
+        violation: Violation::OutOfOrder,
+    }
+}
+
 fn size_error(from: usize, to: usize) -> CudaError {
     CudaError::Contract {
         operation: "bytecode cycle dimensions",
@@ -415,7 +422,7 @@ impl BytecodeWorker {
                     let dense = state.coefficients.len() / EXTRA;
                     let materialize = len == dense;
                     if gather {
-                        return Err(missing());
+                        return Err(out_of_order());
                     }
                     if factors.width * factors.height != len {
                         return Err(size_error(factors.width * factors.height, len));
@@ -438,7 +445,7 @@ impl BytecodeWorker {
                             return Err(size_error(src.len(), 2 * len));
                         }
                         if step.mode == SelectorMode::Dense as u32 || !(reverse || materialize) {
-                            return Err(missing());
+                            return Err(out_of_order());
                         }
                     }
                     let writes = u32::from(materialize)

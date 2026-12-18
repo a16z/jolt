@@ -238,10 +238,10 @@ impl Tables {
             return Err(mismatch(pairs, GATHER_PAIRS));
         }
         if bind.is_some() != (self.len != 0) {
-            return Err(mismatch(
-                usize::from(bind.is_some()),
-                usize::from(self.len != 0),
-            ));
+            return Err(CudaError::Contract {
+                operation: "one-hot selector tables",
+                violation: Violation::OutOfOrder,
+            });
         }
         self.len = 2 * pairs;
         let r = bind.unwrap_or_default();

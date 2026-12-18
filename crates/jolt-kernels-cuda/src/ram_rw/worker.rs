@@ -13,7 +13,8 @@ use crate::prefix::dimension;
 use crate::ram::RamFinal;
 use crate::resident::{DeviceRows, Reply};
 use crate::rounds::{
-    download, endpoint_terms, upload, BindPrefix, Buffer, RoundPlan, RoundScratch, THREADS,
+    download, endpoint_terms, state_error, upload, BindPrefix, Buffer, RoundPlan, RoundScratch,
+    THREADS,
 };
 use crate::Scalar;
 
@@ -74,9 +75,11 @@ fn grid(n: usize) -> Result<Grid, CudaError> {
     Ok(Grid::new(dimension(n.max(1))?.div_ceil(THREADS), THREADS))
 }
 
+const STATE: &str = "RAM read-write state";
+
 fn missing() -> CudaError {
     CudaError::Contract {
-        operation: "RAM read-write state",
+        operation: STATE,
         violation: Violation::MissingAllocation,
     }
 }
@@ -213,8 +216,9 @@ impl RamWorker {
                 Ok(Reply::Scalars(image.unwrap_or_default()))
             }
             RamRequest::Cycle { bind, need_one } => {
-                let Some(Phase::Cycle(sparse)) = self.states.get_mut(&id) else {
-                    return Err(missing());
+                let sparse = match self.states.get_mut(&id) {
+                    Some(Phase::Cycle(sparse)) => sparse,
+                    other => return Err(state_error(STATE, other)),
                 };
                 sparse
                     .sample(&self.kernels, stream, rows, bind, need_one)
@@ -222,15 +226,17 @@ impl RamWorker {
             }
             RamRequest::Address(bind) => {
                 let bind = self.address_bind(stream, id, final_ram, bind)?;
-                let Some(Phase::Address(dense)) = self.states.get_mut(&id) else {
-                    return Err(missing());
+                let dense = match self.states.get_mut(&id) {
+                    Some(Phase::Address(dense)) => dense,
+                    other => return Err(state_error(STATE, other)),
                 };
                 dense.round(&self.kernels, stream, bind).map(Reply::Scalars)
             }
             RamRequest::Finish(bind) => {
                 let bind = self.address_bind(stream, id, final_ram, bind)?;
-                let Some(Phase::Address(mut dense)) = self.states.remove(&id) else {
-                    return Err(missing());
+                let mut dense = match self.states.remove(&id) {
+                    Some(Phase::Address(dense)) => dense,
+                    other => return Err(state_error(STATE, other)),
                 };
                 dense
                     .finish(&self.kernels, stream, bind)
@@ -250,8 +256,9 @@ impl RamWorker {
     ) -> Result<Option<Scalar>, CudaError> {
         match bind {
             RamAddressBind::FinalCycle(r) => {
-                let Some(Phase::Cycle(mut sparse)) = self.states.remove(&id) else {
-                    return Err(missing());
+                let mut sparse = match self.states.remove(&id) {
+                    Some(Phase::Cycle(sparse)) => sparse,
+                    other => return Err(state_error(STATE, other)),
                 };
                 sparse.bind(&self.kernels, stream, r)?;
                 let dense = sparse.dense(&self.kernels, stream, final_ram.get(id)?)?;
@@ -270,8 +277,9 @@ impl RamWorker {
         bind: Scalar,
     ) -> Result<ShardRow, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let Some(Phase::Cycle(mut sparse)) = self.states.remove(&id) else {
-            return Err(missing());
+        let mut sparse = match self.states.remove(&id) {
+            Some(Phase::Cycle(sparse)) => sparse,
+            other => return Err(state_error(STATE, other)),
         };
         sparse.bind(&self.kernels, stream, bind)?;
         let inc = sparse.final_increment(stream)?;
@@ -469,11 +477,14 @@ impl Sparse {
     #[expect(unsafe_code, reason = "bind into the alternate sparse buffer")]
     fn bind(&mut self, kernels: &Kernels, stream: Stream<'_>, r: Scalar) -> Result<(), CudaError> {
         if !std::mem::take(&mut self.indexed) {
-            return Err(missing());
+            return Err(CudaError::Contract {
+                operation: STATE,
+                violation: Violation::OutOfOrder,
+            });
         }
         let pairs = self.rows / 2;
         if pairs == 0 {
-            return Err(missing());
+            return Err(size_error(self.rows, 2));
         }
         let increments = if let Some(low) = &mut self.low {
             low.bind(r);

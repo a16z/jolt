@@ -218,7 +218,7 @@ impl RoundScratch {
     pub(crate) fn next(&mut self, pairs: usize, bind: bool) -> Result<Level, CudaError> {
         let level = self.levels.next().ok_or(CudaError::Contract {
             operation: "split equality round",
-            violation: Violation::MissingAllocation,
+            violation: Violation::OutOfOrder,
         })?;
         for expected in [self.pairs >> usize::from(bind), level.pairs] {
             if expected != pairs {
@@ -339,6 +339,19 @@ pub(crate) fn combine_endpoints(
         }
     }
     Ok((terms, one))
+}
+
+/// The fault of a request that found `state` for its proof in a phase that
+/// does not take the request, or found no state at all.
+pub(crate) fn state_error<T>(operation: &'static str, state: Option<T>) -> CudaError {
+    let violation = match state {
+        Some(_) => Violation::OutOfOrder,
+        None => Violation::MissingAllocation,
+    };
+    CudaError::Contract {
+        operation,
+        violation,
+    }
 }
 
 pub(crate) fn upload(stream: Stream<'_>, values: &[Scalar]) -> Result<Buffer, CudaError> {
