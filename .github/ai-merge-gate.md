@@ -89,15 +89,21 @@ Codex uses its own auto-compaction through the same budgeted Responses broker.
 The configured API context window is 1,050,000 tokens, with up to 128,000 output tokens;
 the broker reserves that output space, allowing up to 922,000 input tokens.
 
-The gate pins Codex 0.162.0 to keep the reviewed classifier runtime and sandbox unchanged.
+The gate pins Codex 0.162.0 to avoid upgrading the sandbox binaries alongside the model.
 Its [bundled catalog](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/models-manager/models.json)
-has no match for `gpt-6.2-sol`. The fallback affects only model metadata: Codex still requests
-`gpt-6.2-sol` with `xhigh` reasoning effort.
+has no match for `gpt-6.2-sol`. Codex uses fallback metadata but still requests `gpt-6.2-sol`
+with `xhigh` reasoning effort.
 Codex [clamps its window to the fallback maximum of 272,000 tokens](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/models-manager/src/model_info.rs)
 and [auto-compacts at 90%](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/protocol/src/openai_models.rs)
 (244,800 tokens). Compaction requests use the same model checks and spend accounting.
 The fallback sets the command-output truncation budget to 10,000 bytes instead of 10,000 tokens,
-which may require more reads. Codex uses [standard Responses rather than Responses Lite](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/core/src/client.rs).
+which may require more reads.
+
+Compared with `gpt-6.1-sol` on this pin, Codex uses [standard Responses rather than Responses Lite](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/core/src/client.rs).
+It exposes `exec_command` and `write_stdin` directly instead of running JavaScript through the
+code-mode host, and offers `request_user_input` and goal tools but no clock or collaboration tools.
+It enables `parallel_tool_calls`, adds `reasoning.summary` set to `auto` and leaves `verbosity`
+and `reasoning.context` unset instead of `low` and `all_turns`, respectively.
 
 The gate allows two paid attempts per head. Preparation reserves the attempt;
 publication consumes that reservation without counting it again. Failed attempts are not cached.
