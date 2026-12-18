@@ -27,7 +27,6 @@ bytemuck = { workspace = true, features = ["derive", "must_cast"] }
 jolt-field = { workspace = true, features = ["bn254", "bytemuck", "solinas"] }
 libloading = { workspace = true }
 paste = { workspace = true }
-rayon.workspace = true
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

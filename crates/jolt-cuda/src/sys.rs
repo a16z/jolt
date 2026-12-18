@@ -40,7 +40,7 @@ use libloading::{Error as LibraryError, Library};
 use crate::error::{CudaError, DriverStatus};
 
 pub use memory::PinnedBuffer;
-pub(crate) use memory::{byte_len, DeviceAllocation, RawPool, RawStaging};
+pub(crate) use memory::{byte_len, DeviceAllocation, RawPool};
 pub use module::{Function, Module};
 pub(crate) use stream::{RawEvent, RawStream};
 
