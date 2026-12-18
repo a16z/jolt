@@ -122,14 +122,15 @@ Fourteen scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, Spartan outer, Spartan product, RAM read/write
 checking, RAM output check, RAM RAF evaluation, RAM value checking,
 register read/write checking, register value evaluation, instruction read
-RAF, both phases of Booleanity and bytecode read RAF, and instruction
-read-address virtualization keep their own passes, so no CPU scanner
+RAF, both phases of Booleanity and bytecode read RAF, and instruction and
+RAM read-address virtualization keep their own passes, so no CPU scanner
 implements the five-column `ClaimReductionScanner`, `OuterScanner`,
 `ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
 `RamRafScanner`, `RegisterScanner`, `ReadRafScanner`,
 `BooleanityScanner`, `BooleanityCycleScanner`, `BytecodeAddressScanner`,
-`BytecodeCycleScanner`, `RaScanner` or the `ValueScanner` that RAM value
-checking and register value evaluation share. Only the GPU tests
+`BytecodeCycleScanner`, the `RaScanner` that both read-address
+virtualizations share, or the `ValueScanner` that RAM value checking and
+register value evaluation share. Only the GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
 `product_uniskip_rounds_and_openings_match_reference`,
@@ -141,8 +142,9 @@ checking and register value evaluation share. Only the GPU tests
 `register_value_reads_rows_without_a_device_handoff`,
 `read_raf_matches_reference_across_partial_and_empty_shards`,
 `booleanity_phases_match_reference_with_cold_rows_and_shard_padding`,
-`bytecode_phases_match_reference_with_padding_and_committed_values` and
-`instruction_ra_matches_reference_including_disabled_groups`, which
+`bytecode_phases_match_reference_with_padding_and_committed_values`,
+`instruction_ra_matches_reference_including_disabled_groups` and
+`ram_ra_virtualization_matches_reference_across_product_degrees`, which
 compare them with the reference tier, and the Strict end-to-end proofs
 check them.
 
