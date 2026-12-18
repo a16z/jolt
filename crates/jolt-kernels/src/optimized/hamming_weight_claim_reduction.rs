@@ -149,6 +149,8 @@ impl OptimizedHammingWeightClaimReduction {
         ))
     }
 
+    /// Callers run [`Self::validate`] first: the weight tables pair the layout's
+    /// polynomials with the virtualization points without rechecking their shapes.
     fn kernel_from_pushforwards<F: JoltField, S: 'static>(
         relation: &HammingWeightClaimReduction<F>,
         challenges: &ConcreteSumcheckChallenges<F, HammingWeightClaimReduction<F>>,

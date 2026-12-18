@@ -72,8 +72,9 @@ impl<F: JoltField, R, S: PrecommittedScanner<F>> DeviceReduction<F, R, S> {
                 reason: "invalid precommitted reduction dimensions",
             });
         }
-        // Even a short phase needs its first scan, but the original columns
-        // already suffice for a handoff before the first bind.
+        // With no device bind (one active round, or at most `HOST_PAIRS`
+        // pairs) the device serves only the first active round and the host
+        // keeps the original columns.
         let mut binds = 0;
         while binds + 1 < active.len() && (pairs >> binds) > S::HOST_PAIRS {
             binds += 1;
