@@ -21,7 +21,10 @@ pub enum RamAddressBind<F> {
 /// returns to this kernel.
 pub trait RamReadWriteScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Returns q(0) and the quadratic coefficient, and q(1) exactly when
-    /// `need_one` marks a singular hint.
+    /// `need_one` marks a singular hint. `gruen` is the split eq that
+    /// `DeviceRamReadWrite::prepare` passed to `scan`, bound by exactly the
+    /// `bind` challenges so far, so a scanner may plan every cycle round's eq
+    /// tables there.
     fn cycle(
         &self,
         bind: Option<F>,

@@ -221,7 +221,10 @@ pub trait RegisterDestinations<F: JoltField>: Send + MaybeAllocative + 'static {
 pub trait RegisterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Bind the last challenge and return q(0), its leading coefficient
     /// and, exactly when `need_one` is set, q(1), or hand over every
-    /// remaining row in cycle order.
+    /// remaining row in cycle order. The split eq that
+    /// `OptimizedRegistersReadWrite::with_scanner` passed to `prepare` is
+    /// bound by exactly `challenges`, so a scanner may plan every round's eq
+    /// tables there.
     fn scan(
         &self,
         challenges: &[F],

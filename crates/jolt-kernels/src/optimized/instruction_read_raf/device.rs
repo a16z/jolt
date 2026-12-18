@@ -32,6 +32,9 @@ pub enum ReadRafStep<F> {
 }
 
 pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static {
+    /// The kernel binds `eq` by exactly the cycle challenges it later passes
+    /// to `cycle` as `ReadRafCycle::Bind`, so a scanner may plan every cycle
+    /// round's eq tables here.
     fn start(
         &self,
         point: &[F],
