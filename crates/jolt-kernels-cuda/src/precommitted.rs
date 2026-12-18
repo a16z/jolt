@@ -27,7 +27,9 @@ where
     fn plan(&self, cx: PlanContext, inputs: &ProverInputs<'_, Scalar, R>) -> Result<Plan, Decline> {
         let schedule = inputs.relation.schedule();
         if schedule.cycle_phase_rounds().is_empty() {
-            return Err(Decline::UnsupportedShape("no active precommitted cycle rounds"));
+            return Err(Decline::UnsupportedShape(
+                "no active precommitted cycle rounds",
+            ));
         }
         let words = u32::try_from(schedule.poly_opening_round_permutation_be().len())
             .ok()
