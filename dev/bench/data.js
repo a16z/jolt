@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797570023335,
+  "lastUpdate": 1797572428175,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -287914,6 +287914,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 916236,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ecd2127071b095d11d9a2ff85bcbba22c038a851",
+          "message": "feat(cuda): prove Spartan product and share stage 2 openings (#2610)\n\n* Account for each enclosed upload separately in stage timings\n\nPR #1618 can upload more than once in a single stage with two workers. Subtract only the duration of the current event from its enclosing member and stage.\n\n* feat(cuda): prove the Spartan product with shared stage 2 openings\n\nAdmit the ordinary product and its uni-skip round together. Share the Spartan worker and pointwise reductions with the outer relation. Fold the product flags with the instruction operands in the same scan when both slots run on device. Support independent admission for the two stage 2 slots.\n\n* test(cuda): run Spartan product parity under the shared GPU gate\n\n* Overlap allocating Spartan tables with the uni-skip reduction\n\n* Reuse split equality weights and reduction buffers across device rounds\n\n* Skip host equality tables when product already has its opening values\n\n* docs(cuda): state the Spartan round bounds and sizing arms\n\nThe product uni-skip launch's SAFETY comment now names the row bound,\nincluding the successor read, and the split factor layout it relies on.\nThe round launch's comment now names where RoundPlan placed each level's\nsplit equality tables and why the first round's partials cover every\nlater grid.\n\nThe outer plan comment described its first arm as the linear forms\nalone after the persistent round scratch moved into it, and the product\nplan comment called the joint ten-column stage 2 fold \"both batches\".\nBoth now describe what the sizing reserves.\n\nouter_round and outer_reduce serve the product family as well, so the\nABI says so on both sides.\n\n* docs(kernels): document the Spartan scanner round and eq contract\n\nOuterScanner::round still described reducing over \"outer and inner\"\nafter those parameters became a pair count, and ProductScanner::round had\nno doc. Both now say the scanner binds the preceding challenge and\nweights pairs by the split eq passed to materialize, whose current\ne_in * e_out count is `pairs`. Both materialize docs say the host binds\nthat eq once per round afterwards, which is what lets the CUDA scanner\nplan every round's tables at materialize time.\n\n* docs(profiling): list the uni-skip fronts among kernel records\n\nThe Spartan outer and product uni-skip fronts record `kernel` on their\nprepare spans, and a CUDA front also records gang_size, plan_bytes and\ndeclined, so summary.json's `kernels` carries entries that name a front's\nimplementation rather than a batch member's SumcheckKernel. The book, the\ntaxonomy's required fields and the summary field docs now say so. The\nchecked-in JSON schema carries the two changed descriptions.\n\n* refactor(cuda): read product fold flags through TraceRow accessors\n\nThe product fold decoded the trace row's meta word itself, with\nwrite_flag and virtual_flag constants that the header generator derived\nfrom CircuitFlags positions. TraceRow::is_virtual already exposes the\nvirtual bit from jolt_riscv's row layout, so a layout change would have\nmoved one decoder and not the other while the freshness test passed.\n\nThe row layout now owns a WRITE_LOOKUP_OUTPUT mask beside LOAD, STORE,\nVIRTUAL and FIRST, the generated TraceRow gains writes_lookup_output(),\nand the fold uses that accessor and is_virtual(). The product header no\nlonger carries its own flag namespace and reuses the shared includes.\nThe emitted masks are unchanged (0x40 and 0x80), so the fold computes\nthe same values.\n\n* test(cuda): cover all product factor terms and the device endpoint at one\n\nThe product GPU test built every witness from the LD, SD and ADD fixture,\nso no row was a branch, had a negative right input or carried a ShiftData\nsum above bit 63. The device factor terms for those cases, and the\nfold's branch flag column, were never compared against the reference\ntier. A fourth case runs the product on the device over every\ninstruction tag with the operands the instruction all-tags test uses.\n\nEvery case also used nonzero tau, so the Gruen round never read the\ndevice's endpoint at one. The product-only case now sets the first\nbound coordinate to zero, so round 0 consumes that endpoint.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T20:35:13-08:00",
+          "tree_id": "6830c53f8028eca7e1110935cd13e09c34699ffc",
+          "url": "https://github.com/a16z/jolt/commit/ecd2127071b095d11d9a2ff85bcbba22c038a851"
+        },
+        "date": 1797572416501,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.8337,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 889232,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2086,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464180,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463920,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463736,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6577,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463976,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888596,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.4537,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463840,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.8644,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463904,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 3.874,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 133604,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.5862,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 890768,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.5177,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463472,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3758,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464192,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 20.7456,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463692,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.4452,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463748,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 29.0037,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 746232,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.332,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 604268,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 59.9812,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629604,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.4949,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464320,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7185,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463708,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 15.5025,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 891256,
             "unit": "KB",
             "extra": ""
           }
