@@ -92,15 +92,16 @@ enum ScannedValue<F: JoltField, S, H> {
     Host(Box<H>),
 }
 
-/// A scan hands its rounds to the host no later than the bind that leaves
-/// two rows, so claims requested while it scans are always early.
+/// The scan's `finish_rounds` rejects the final bind without advancing its
+/// order, so claims requested from a scan with rounds are early. A zero-round
+/// scan is complete but never hands its columns to the host.
 fn scanning<F: JoltField>(rounds: &RoundOrder) -> SumcheckKernelError<F> {
     rounds
         .progress()
         .require_complete()
         .err()
         .unwrap_or(SumcheckKernelError::InvariantViolation {
-            reason: "value scan outlived its last bind",
+            reason: "zero-round value scan has no columns",
         })
 }
 
