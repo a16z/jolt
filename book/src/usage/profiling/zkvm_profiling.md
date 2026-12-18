@@ -353,10 +353,12 @@ A CUDA slot also records `gang_size`, the total `plan_bytes` if a plan
 was formed, and `declined` on fallback. For example, a capacity decline
 names the CPU scanner in `kernel` and reports the requested and available
 bytes in `declined`. `devices` lists the descriptors in worker order.
-For an uploaded trace, `transfers` reports `host_to_device` and
+Once a device slot is admitted, `transfers` reports `host_to_device` and
 `device_to_host` counts, bytes and summed worker wall time in nanoseconds.
 `trace_upload_gbps` divides the physical trace bytes by the elapsed time of
 `ResidentTrace::upload` in decimal GB/s. Implicit padding costs no transfer.
+If no admitted slot needed trace rows, `trace_bytes` is 0 and
+`trace_upload_gbps` is absent.
 
 Arbitrary ad-hoc queries go through Perfetto's `trace_processor` SQL against
 the trace (the same SQL the Perfetto UI runs, now scriptable). Provision the

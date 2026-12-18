@@ -372,11 +372,11 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 - `jolt-kernels-cuda` implements the scanner over `ResidentTrace`. Each worker computes partials over its own cycle shard, and the host adds them in worker order. Field sums are exact, so the tables equal the CPU scanner's. In clear builds so do the proof bytes; in `zk` builds invariant 1's fixed-challenge check and verification apply.
 - Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity, instruction read-RAF and RAM read-write checking.
 
-**Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted slot that needs the trace.
+**Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted device slot. A slot that plans `TraceUse::AddressOnly`, such as the RAM output check, creates it without uploading rows.
 
 - It uploads the unpadded `JoltTraceRow`s once, through `RowSource::visit_chunks` and pinned staging, sharded into equal power-of-two cycle ranges, one per worker. It reads raw rows rather than re-extracted columns, as the prototype does.
 - It records the padded length. Kernels synthesize padding rows on the device; the host never materializes them.
-- The upload is its own span, nested in the prepare span of the slot that created the residency, so benchmarks can report it separately.
+- The upload is its own span, nested in the prepare span of the first admitted slot that needs rows, so benchmarks can report it separately.
 - Because a `ProofSession` is bound to exactly one witness by `KernelContext`, residency needs no identity key. PR #1618 keyed it by the witness's address.
 - Kernel-specific derived columns are separate session entries owned by their kernel families, released when their last consumer finishes.
 
