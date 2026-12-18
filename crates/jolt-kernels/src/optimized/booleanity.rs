@@ -89,7 +89,7 @@ use super::instruction_read_raf::InstructionCycleRow;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::one_hot_histograms::{checked_masses, pushforwards, FamilySelectors, OneHotScanner};
 use super::streaming::StreamedFoldedRa;
-use super::support::{gamma_powers, pin_derived_term_if_derived, GruenRoundMessage, RoundProgress};
+use super::support::{gamma_powers, pin_derived_term_if_derived, GruenRoundMessage, RoundOrder};
 use crate::reference::views::eq_table;
 use crate::{
     KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
@@ -258,7 +258,7 @@ impl OptimizedBooleanityAddress {
 )]
 struct OptimizedBooleanityAddressKernel<F: JoltField, S = ()> {
     scanner: PhantomData<fn() -> S>,
-    progress: RoundProgress,
+    rounds: RoundOrder,
     linear: Polynomial<F>,
     squared: Vec<F>,
     eq_address: Polynomial<F>,
@@ -315,7 +315,7 @@ impl<F: JoltField, S> OptimizedBooleanityAddressKernel<F, S> {
         let squared: Vec<F> = sums.into_iter().map(|sum| sum.reduce()).collect();
         Self {
             scanner: PhantomData,
-            progress: RoundProgress::new(rounds),
+            rounds: RoundOrder::new(rounds),
             linear: Polynomial::new(squared.clone()),
             squared,
             eq_address: Polynomial::new(eq_table(reference_address)),
@@ -335,7 +335,7 @@ impl<F: JoltField, S> OptimizedBooleanityAddressKernel<F, S> {
         self.squared.truncate(half);
         self.eq_address
             .bind_with_order(challenge, BindingOrder::LowToHigh);
-        self.progress.advance();
+        self.rounds.advance();
     }
 }
 
@@ -343,7 +343,7 @@ impl<F: JoltField, S> ProveRounds<F, SumcheckKernelError<F>>
     for OptimizedBooleanityAddressKernel<F, S>
 {
     fn num_rounds(&self) -> usize {
-        self.progress.total()
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -352,14 +352,7 @@ impl<F: JoltField, S> ProveRounds<F, SumcheckKernelError<F>>
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round >= self.progress.total()
-            || bind.is_some() != (round != 0)
-            || self.progress.bound() + usize::from(bind.is_some()) != round
-        {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "invalid booleanity address round",
-            });
-        }
+        self.rounds.check_round(bind.is_some(), round)?;
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -395,15 +388,12 @@ impl<F: JoltField, S> ProveRounds<F, SumcheckKernelError<F>>
             }
             .into());
         }
+        self.rounds.record_message();
         Ok(UnivariatePoly::from_evals(&evals))
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if self.progress.bound() + 1 != self.progress.total() {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "unexpected booleanity address final bind",
-            });
-        }
+        self.rounds.check_final_bind()?;
         self.bind(bind);
         Ok(())
     }
@@ -416,7 +406,7 @@ impl<F: JoltField, S: 'static> SumcheckKernel<F> for OptimizedBooleanityAddressK
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<BooleanityAddressPhaseOutputClaims<F>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let inner = self.squared[0] - self.linear.evals()[0];
         Ok(BooleanityAddressPhaseOutputClaims {
             intermediate: self.eq_address.evals()[0] * inner,
@@ -576,8 +566,7 @@ impl<F: JoltField, S: BooleanityCycleScanner<F>> OptimizedBooleanityCycleKernel<
             Some(address_scalar),
         );
         Ok(Self {
-            progress: RoundProgress::new(relation.rounds()),
-            started: false,
+            rounds: RoundOrder::new(relation.rounds()),
             tables: tables(columns.selectors, scale_tables, &gamma_powers, &eq)?,
             eq,
             gamma_powers,
@@ -612,8 +601,7 @@ enum CycleTables<F: JoltField, S> {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct OptimizedBooleanityCycleKernel<F: JoltField, S = Infallible> {
-    started: bool,
-    progress: RoundProgress,
+    rounds: RoundOrder,
     /// Split-eq over the reference cycle, scaled by
     /// `eq(r_address, reference_address)` — together the reference's
     /// `EqAddressCycle` derived table.
@@ -627,7 +615,7 @@ struct OptimizedBooleanityCycleKernel<F: JoltField, S = Infallible> {
 
 impl<F: JoltField, S: BooleanityCycleScanner<F>> OptimizedBooleanityCycleKernel<F, S> {
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
-        let round = self.progress.bound();
+        let round = self.rounds.progress().bound();
         self.eq
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
@@ -641,7 +629,7 @@ impl<F: JoltField, S: BooleanityCycleScanner<F>> OptimizedBooleanityCycleKernel<
                 }
             }
         }
-        self.progress.advance();
+        self.rounds.advance();
         Ok(())
     }
 }
@@ -841,31 +829,13 @@ impl<'a, F: JoltField, S: ChunkIndexSource, const TRIANGULAR: bool>
     }
 }
 
-impl<F: JoltField, S: BooleanityCycleScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
-    for OptimizedBooleanityCycleKernel<F, S>
-{
-    fn num_rounds(&self) -> usize {
-        self.progress.total()
-    }
-
-    fn prove_round(
+impl<F: JoltField, S: BooleanityCycleScanner<F>> OptimizedBooleanityCycleKernel<F, S> {
+    fn round_message(
         &mut self,
         bind: Option<F>,
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if self.started != bind.is_some()
-            || round != self.progress.bound() + usize::from(self.started)
-            || round >= self.progress.total()
-        {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "invalid booleanity cycle round",
-            });
-        }
-        self.started = true;
-        if let Some(challenge) = bind {
-            self.bind(challenge)?;
-        }
         if let CycleTables::Scan(scanner) = &self.tables {
             let eq = self.eq.round().ok_or_else(|| eq_round_error(round))?;
             let pairs = 1usize << (self.eq.remaining_rounds() - 1);
@@ -1049,14 +1019,35 @@ impl<F: JoltField, S: BooleanityCycleScanner<F>> ProveRounds<F, SumcheckKernelEr
                 },
             )?)
     }
+}
+
+impl<F: JoltField, S: BooleanityCycleScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for OptimizedBooleanityCycleKernel<F, S>
+{
+    fn num_rounds(&self) -> usize {
+        self.rounds.progress().total()
+    }
+
+    fn prove_round(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.rounds.check_round(bind.is_some(), round)?;
+        if let Some(challenge) = bind {
+            self.bind(challenge)?;
+        }
+        let message = self.round_message(bind, round, previous_claim)?;
+        self.rounds.record_message();
+        Ok(message)
+    }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if !self.started
-            || self.progress.bound() + 1 != self.progress.total()
-            || matches!(self.tables, CycleTables::Scan(_))
-        {
+        self.rounds.check_final_bind()?;
+        if matches!(self.tables, CycleTables::Scan(_)) {
             return Err(SumcheckKernelError::InvariantViolation {
-                reason: "unexpected booleanity cycle final bind",
+                reason: "booleanity scanner kept its columns through the final bind",
             });
         }
         Ok(self.bind(bind)?)
@@ -1072,7 +1063,7 @@ impl<F: JoltField, S: BooleanityCycleScanner<F>> SumcheckKernel<F>
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<SumcheckOutputClaims<F, Self::Relation>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let CycleTables::Lazy(tables) = &self.tables else {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "booleanity rows outlived their last bind",
@@ -1101,7 +1092,7 @@ impl<F: JoltField, S: BooleanityCycleScanner<F>> SumcheckKernel<F>
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &BooleanityCyclePhaseChallenges<F>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         pin_derived_term_if_derived(
             relation,
             JoltDerivedId::from(BooleanityPublic::EqAddressCycle),
