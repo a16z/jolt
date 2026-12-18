@@ -329,6 +329,26 @@ impl RegWorker {
         let _ = self.destinations.remove(&id);
     }
 
+    pub(crate) fn take_destinations(
+        &mut self,
+        id: u64,
+        live: usize,
+    ) -> Result<Option<DeviceBuffer<u8>>, CudaError> {
+        let Some(dest) = self.destinations.remove(&id) else {
+            return Ok(None);
+        };
+        if dest.len() != live {
+            return Err(CudaError::Contract {
+                operation: "register destinations",
+                violation: Violation::LengthMismatch {
+                    from: dest.len(),
+                    to: live,
+                },
+            });
+        }
+        Ok(Some(dest))
+    }
+
     #[expect(unsafe_code, reason = "typed register index extraction")]
     pub(crate) fn handle(
         &mut self,
@@ -338,18 +358,20 @@ impl RegWorker {
         request: RegRequest,
     ) -> Result<RegReply, CudaError> {
         let stream = context.stream(Lane::Compute);
+        let live = rows.len() / size_of::<JoltTraceRow>();
         match request {
             RegRequest::Download => {
-                let dest = self.destinations.remove(&id).ok_or(CudaError::Contract {
-                    operation: "register destinations",
-                    violation: Violation::MissingAllocation,
-                })?;
+                let dest = self
+                    .take_destinations(id, live)?
+                    .ok_or(CudaError::Contract {
+                        operation: "register destinations",
+                        violation: Violation::MissingAllocation,
+                    })?;
                 let mut indices = vec![0; dest.len()];
                 dest.copy_out(stream, 0, &mut indices)?;
                 Ok(RegReply::Indices(indices))
             }
             RegRequest::Start { plan, local, gamma } => {
-                let live = rows.len() / size_of::<JoltTraceRow>();
                 let groups = live.div_ceil(TILE);
                 let mut masks = DeviceBuffer::alloc(stream, K + groups * EDGES)?;
                 let mut header = [0u32; K / TILE + 1];

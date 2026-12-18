@@ -89,6 +89,7 @@ pub mod spartan_shift;
 pub(crate) mod stage2_openings;
 mod streaming;
 pub(crate) mod support;
+pub(crate) mod value_scan;
 
 pub use bytecode_read_raf::{OptimizedBytecodeReadRafAddress, OptimizedBytecodeReadRafCycle};
 pub use hamming_weight_claim_reduction::OptimizedHammingWeightClaimReduction;

@@ -95,7 +95,6 @@ pub mod __device {
     pub use crate::optimized::ram_read_write::device::{
         DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner,
     };
-    pub use crate::optimized::ram_val_check::device::{RamValScanner, RamValStep};
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
@@ -114,4 +113,5 @@ pub mod __device {
     pub use crate::optimized::spartan_shift::{
         CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
     };
+    pub use crate::optimized::value_scan::{ValueScanner, ValueStep};
 }

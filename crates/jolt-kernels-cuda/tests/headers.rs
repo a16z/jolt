@@ -2,7 +2,7 @@ use jolt_field::solinas::Prime128Offset6A23801F as Fp128;
 use jolt_field::Fr;
 use jolt_kernels_cuda::abi::{
     ClaimReductionKernels, InitialKernels, InputKernels, OutputKernels, ProductKernels, RafKernels,
-    RamCell, RamRwKernels, RamValKernels, RegRwKernels, ShiftKernels,
+    RamCell, RamRwKernels, RegRwKernels, ShiftKernels, ValueKernels,
 };
 use jolt_riscv::trace_row::layout::{
     instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, INTEGER_MASKS, LOAD, NOOP_PC, SIZE, STORE,
@@ -49,9 +49,9 @@ pub fn headers() -> [(&'static str, String); 12] {
     let mut initial = includes.clone();
     initial.push_str(&InitialKernels::<Fr>::prototypes());
     initial.push_str(&InitialKernels::<Fp128>::prototypes());
-    let mut ram_val = includes.clone();
-    ram_val.push_str(&RamValKernels::<Fr>::prototypes());
-    ram_val.push_str(&RamValKernels::<Fp128>::prototypes());
+    let mut value = includes.clone();
+    value.push_str(&ValueKernels::<Fr>::prototypes());
+    value.push_str(&ValueKernels::<Fp128>::prototypes());
     let mut reg_rw = includes.clone();
     reg_rw.push_str(&RegRwKernels::<Fr>::prototypes());
     reg_rw.push_str(&RegRwKernels::<Fp128>::prototypes());
@@ -173,7 +173,7 @@ struct alignas({}) TraceRow {{
         ("cuda/input.cuh", input),
         ("cuda/output.cuh", output),
         ("cuda/raf.cuh", raf),
-        ("cuda/ram_val.cuh", ram_val),
+        ("cuda/value.cuh", value),
         ("cuda/product.cuh", product),
         ("cuda/ram_rw.cuh", ram_rw),
         ("cuda/reg_rw.cuh", reg_rw),

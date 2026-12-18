@@ -23,7 +23,6 @@ mod raf;
 mod ram;
 mod ram_ra;
 mod ram_rw;
-mod ram_val;
 mod reg_rw;
 mod registers;
 mod resident;
@@ -36,6 +35,7 @@ mod spartan;
 mod tests;
 #[cfg(not(feature = "field-inline"))]
 mod uniskip;
+mod value;
 
 use std::sync::Arc;
 
@@ -61,12 +61,12 @@ use product::CudaProduct;
 use raf::Raf;
 use ram_ra::RamRa;
 use ram_rw::RamRw;
-use ram_val::RamVal;
 use reg_rw::RegRw;
 use registers::Registers;
 use resident::Runtime;
 use shift::{Shift, IMAGE as SHIFT_IMAGE};
 use slot::{DeviceKernel, DeviceSlot};
+use value::{RamVal, RegVal};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Policy {
@@ -150,6 +150,7 @@ impl CudaBackend {
     ) -> JoltBackend<Scalar, PCS> {
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
+        backend.registers_val_evaluation = self.slot(RegVal, backend.registers_val_evaluation);
         backend.registers_read_write = self.slot(RegRw, backend.registers_read_write);
         backend.ram_read_write = self.slot(RamRw, backend.ram_read_write);
         backend.ram_output_check = self.slot(Output, backend.ram_output_check);

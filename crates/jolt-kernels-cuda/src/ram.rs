@@ -6,8 +6,15 @@ use jolt_poly::TensorEqTable;
 use crate::rounds::{upload, Buffer};
 use crate::Scalar;
 
+/// Inner variables of the RAM address equality table that the value scan
+/// splits on the host and indexes on the device.
+pub(crate) fn address_log_width(log_k: usize) -> usize {
+    log_k.div_ceil(2)
+}
+
 pub(crate) fn address_eq_fields(log_k: usize) -> usize {
-    (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2))
+    let log_width = address_log_width(log_k);
+    (1usize << log_width) + (1usize << (log_k - log_width))
 }
 
 pub(crate) fn address_eq_weights(eq: &TensorEqTable<Scalar>) -> impl Iterator<Item = Scalar> + '_ {

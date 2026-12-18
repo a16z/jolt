@@ -5,10 +5,12 @@
 
 use std::any::type_name;
 
-use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
+use jolt_claims::protocols::jolt::geometry::dimensions::{TraceDimensions, REGISTER_ADDRESS_BITS};
 use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial, ReadWriteDimensions};
+use jolt_claims::NoChallenges;
 use jolt_field::Ring;
 use jolt_kernels::__device::RegisterDestinations;
+use jolt_kernels::optimized::registers_val_evaluation::OptimizedRegistersValEvaluation;
 use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ProverInputs, ReferenceBackend};
 use jolt_poly::Polynomial;
 use jolt_riscv::{
@@ -19,17 +21,19 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage4::registers_read_write_checking::{
     RegistersReadWriteChallenges, RegistersReadWriteChecking, RegistersReadWriteInputClaims,
 };
-use jolt_witness::JoltWitnessOracle;
+use jolt_verifier::stages::stage5::registers_val_evaluation::{
+    RegistersValEvaluation, RegistersValEvaluationInputClaims,
+};
+use jolt_witness::{JoltWitnessOracle, TraceBackend};
 
 use super::{check_rounds, trace_backend};
 use crate::reg_rw::{CudaRegisterScanner, RegRw};
+use crate::value::RegVal;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
-#[test]
-fn register_window_binds_and_operand_openings_match_reference() {
-    let log_t = 9;
+fn register_rows() -> Vec<JoltTraceRow> {
     let mut state = [0; 128];
-    let rows: Vec<_> = (0..307)
+    (0..307)
         .map(|t| {
             #[cfg(feature = "field-inline")]
             if t == 13 {
@@ -92,9 +96,30 @@ fn register_window_binds_and_operand_openings_match_reference() {
             };
             JoltTraceRow::new(instruction, regs, Default::default(), 1).unwrap()
         })
-        .collect();
-    let destinations: Vec<_> = rows.iter().map(JoltTraceRow::rd_index).collect();
-    let witness = trace_backend(log_t, rows, Default::default());
+        .collect()
+}
+
+fn invalid_destination(log_t: usize) -> TraceBackend {
+    let invalid = JoltInstructionRow {
+        instruction_kind: Kind::ADDI,
+        address: 0x8000_0000,
+        operands: NormalizedOperands {
+            rd: Some(200),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    trace_backend(
+        log_t,
+        vec![JoltTraceRow::new(invalid, Default::default(), Default::default(), 1).unwrap()],
+        Default::default(),
+    )
+}
+
+#[test]
+fn register_window_binds_and_operand_openings_match_reference() {
+    let log_t = 9;
+    let witness = trace_backend(log_t, register_rows(), Default::default());
     let relation = RegistersReadWriteChecking::new(ReadWriteDimensions::new(
         log_t,
         REGISTER_ADDRESS_BITS,
@@ -132,7 +157,7 @@ fn register_window_binds_and_operand_openings_match_reference() {
     };
     let claim = relation.input_claim(&claims, &challenges).unwrap();
     for workers in [1, 4] {
-        let backend = CudaBackend::new(CudaConfig {
+        let mut backend = CudaBackend::new(CudaConfig {
             devices: vec![0; workers],
             policy: Policy::Strict,
             debug_poison: true,
@@ -140,22 +165,12 @@ fn register_window_binds_and_operand_openings_match_reference() {
         })
         .unwrap();
         let slot = backend.slot(RegRw, Box::new(ReferenceBackend));
-        let invalid = JoltInstructionRow {
-            instruction_kind: Kind::ADDI,
-            address: 0x8000_0000,
-            operands: NormalizedOperands {
-                rs1: Some(200),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let bad = trace_backend(
-            log_t,
-            vec![JoltTraceRow::new(invalid, Default::default(), Default::default(), 1).unwrap()],
-            Default::default(),
-        );
         assert!(matches!(
-            slot.prepare(&mut ProofSession::default(), &bad, inputs()),
+            slot.prepare(
+                &mut ProofSession::default(),
+                &invalid_destination(log_t),
+                inputs()
+            ),
             Err(KernelError::InvariantViolation { .. })
         ));
         let mut session = ProofSession::default();
@@ -168,9 +183,87 @@ fn register_window_binds_and_operand_openings_match_reference() {
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
         check_rounds(actual.as_mut(), expected.as_mut(), &claims, claim);
-        let rd = session
-            .take::<Box<dyn RegisterDestinations<Scalar>>>()
-            .unwrap();
-        assert_eq!(rd.download(1 << log_t).unwrap(), destinations);
+        assert!(session
+            .state::<Box<dyn RegisterDestinations<Scalar>>>()
+            .is_some());
+        if workers == 4 {
+            // The small shards exercise the optimized host's deferred download.
+            backend.config.policy = Policy::Fallback;
+        }
+        check_register_value(&backend, &mut session, &witness, log_t);
+        assert!(session
+            .state::<Box<dyn RegisterDestinations<Scalar>>>()
+            .is_none());
     }
+}
+
+#[test]
+fn register_value_reads_rows_without_a_device_handoff() {
+    let backend = CudaBackend::new(CudaConfig {
+        devices: vec![0, 0],
+        policy: Policy::Strict,
+        debug_poison: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let log_t = 10;
+    let witness = trace_backend(log_t, register_rows(), Default::default());
+    check_register_value(&backend, &mut ProofSession::default(), &witness, log_t);
+}
+
+fn check_register_value(
+    backend: &CudaBackend,
+    session: &mut ProofSession,
+    witness: &TraceBackend,
+    log_t: usize,
+) {
+    let relation = RegistersValEvaluation::new(TraceDimensions::new(log_t));
+    let point: Vec<_> = (0..REGISTER_ADDRESS_BITS + log_t)
+        .map(|j| Scalar::from_u64(71 * j as u64 + 13))
+        .collect();
+    let table = JoltWitnessOracle::<Scalar>::oracle_table(
+        witness,
+        JoltPolynomialId::Virtual(JoltVirtualPolynomial::RegistersVal),
+    )
+    .unwrap();
+    let claims = RegistersValEvaluationInputClaims {
+        registers_val: Polynomial::new(table).evaluate(&point),
+    };
+    let points = RegistersValEvaluationInputClaims {
+        registers_val: point,
+    };
+    let challenges = NoChallenges::default();
+    let inputs = || ProverInputs {
+        relation: &relation,
+        claims: &claims,
+        points: &points,
+        challenges: &challenges,
+    };
+    let slot = backend.slot(RegVal, Box::new(OptimizedRegistersValEvaluation));
+    if session
+        .state::<Box<dyn RegisterDestinations<Scalar>>>()
+        .is_none()
+    {
+        assert!(matches!(
+            slot.prepare(
+                &mut ProofSession::default(),
+                &invalid_destination(log_t),
+                inputs()
+            ),
+            Err(KernelError::InvariantViolation { .. })
+        ));
+    }
+    let claim = relation.input_claim(&claims, &challenges).unwrap();
+    let mut actual = slot.prepare(session, witness, inputs()).unwrap();
+    assert_eq!(
+        actual.implementation().contains("CudaValueScanner"),
+        backend.config.policy == Policy::Strict
+    );
+    if backend.config.policy == Policy::Strict {
+        assert!(actual.prove_round(Some(claim), 1, claim).is_err());
+    }
+    let mut expected = ReferenceBackend
+        .prepare(&mut ProofSession::default(), witness, inputs())
+        .unwrap();
+    check_rounds(actual.as_mut(), expected.as_mut(), &claims, claim);
 }
