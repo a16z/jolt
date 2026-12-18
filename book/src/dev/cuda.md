@@ -98,7 +98,9 @@ optimized CPU kernel for the last cycle and address rounds. That kernel
 requests q(1) only when the round's equality factor vanishes at one.
 Register value evaluation consumes the destination bytes on device, or
 reads the integer operands directly if the host handled stage 4. The eager
-stage 5 host kernel requests a download only when it needs the bytes.
+stage 5 host kernel requests a download only when it needs the bytes. The
+streaming stage 5 host kernel reads the rows instead, so the bytes stay on
+the device until the proof ends.
 
 Stage 5 reduces the RAM read-address claims from RAF evaluation, read/write
 and value checking. RAM read/write retains a packed address per physical
@@ -229,6 +231,13 @@ RAM, so RAM read/write sizes its sparse tables from those counts rather
 than the shard length. Admission compares each plan with the device's
 free memory plus the unused bytes its stream-ordered pool retains,
 counted once per physical device.
+
+Derived columns that a later stage reads stay on the device too: RAM
+read/write's packed addresses until the one-hot columns adopt them, the
+register destination bytes until stage 5 takes them, and the one-hot
+columns and lookup indices until the proof ends. A column whose consumer
+declines, or runs on the host without taking it, also stays until the
+proof ends, and later slots admit against the memory it holds.
 
 ## Build and run
 
