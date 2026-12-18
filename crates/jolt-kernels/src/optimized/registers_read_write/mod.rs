@@ -173,17 +173,16 @@ fn read_write_order<F: JoltField>(
 }
 
 /// One register's entry in a handed-over row, which
-/// `CycleState::from_groups` turns into a sparse entry.
+/// `CycleState::from_groups` turns into a sparse entry. `before` and `after`
+/// are the register's integer value entering and leaving the row's window of
+/// cycles; the sparse bind and round sums take an absent neighbour's value
+/// from them. `value`, `rs1`, `rs2` and `wa` are the bound register value,
+/// `rs1` and `rs2` read selectors and `rd` write selector.
 #[doc(hidden)]
 pub struct BoundRegister<F> {
-    /// The register's integer value entering and leaving the row's window of
-    /// cycles. The sparse bind and round sums take an absent neighbour's
-    /// value from these.
     pub before: u64,
     pub after: u64,
-    /// The bound register value column.
     pub value: F,
-    /// The bound `rs1` and `rs2` read selectors and `rd` write selector.
     pub rs1: F,
     pub rs2: F,
     pub wa: F,
