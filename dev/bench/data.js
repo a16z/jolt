@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797587558744,
+  "lastUpdate": 1797590713591,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -289762,6 +289762,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888848,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4665464daf1e48ea9186a37a9968de95e5f1322f",
+          "message": "feat(cuda): prove register read/write checks in 32-cycle tiles (#2616)\n\n* Fold register read/write windows over resident CUDA rows\n\nContract write increments against register access masks through the first five binds. Materialize the bound register columns per 32-cycle tile and return two groups per worker to the existing sparse cycle and address routines. Preserve the stage 5 destination carry and exercise strict provenance and sparse reference parity.\n\n* Project integer register operands before device scans\n\nGenerate CUDA accessors for the trace control masks. Cover field instructions with overlapping register numbers, make launch preconditions explicit, and reject out-of-turn binds before any worker state changes.\n\n* Vectorize validation of returned register destinations\n\nShift the absent byte to zero before a maximum reduction, preserving the complete range check. In a local native optimized conversion benchmark the median for 9.36M destinations fell from 7.30 ms to 2.69 ms.\n\n* Derive the live register prefix from the admitted row buffer\n\n* Pack live register columns per CUDA worker\n\nCollect the union of touched registers while building access masks. Round the dense width up to a warp and restore original addresses at the host handoff, retaining full-domain admission for proofs that touch every register.\n\n* Bind packed CUDA register groups in place\n\nEach lane overwrites only its own column in the left member of a disjoint pair. Double row distance after a bind and gather the final strided rows at their actual offsets. Retain only one triple per physical pair for prefix scratch. Exercise several packed column counts in the same reference-parity proof.\n\n* Keep validated register destinations on the worker until the host needs them\n\n* Reuse register table storage for CUDA prefix levels\n\nAlternate writes to two disjoint intervals in the uninitialized register table until materialization. Even a single warp of columns holds both prefix levels at their maximum size. Remove the separate allocation and its admission charge.\n\n* fix(cuda): type the register window weights as optional\n\nThe register round request signalled \"no window weights\" with an empty\nslice, and the worker validated the weights only on rounds where it\nexpected them, silently ignoring weights sent on any other round. The\nrequest now carries Option<Arc<[Scalar]>>: the host sends Some exactly\nfor the five prefix rounds and the materialize round, and the worker\nreturns a contract error when presence or length disagrees with its own\nwindow width, in either direction.\n\n* docs(cuda): state which register columns materialize and bind write\n\nThe reg_materialize contract said every launch writes all 3*C boundary\nwords and 4*C+1 fields per group. The kernel writes only the occupancy\nword of an unoccupied column, and zeroes that column's other boundaries\nand fields only when live <= 64; reg_bind zeroes them only when it\nreceives at most four groups. Those are exactly the launches after which\nthe host gathers whole groups through the canonical readback, so the\nzero-fill is load-bearing. The ABI docs now state the real contract and\nits coupling to the gather.\n\nThe comment on the masks kernel described the header as K words of\ntouched-register union. The union is a four-word bitmap followed by the\ninvalid-operand flag, as the reg_masks ABI doc already states, so the\ninaccurate restatement is removed.\n\n* test(cuda): expect fixture indexing once for the register GPU test module\n\nCLAUDE.md asks for test-inappropriate lint expectations on the test\nmodule rather than on each function. The clippy::indexing_slicing\nexpectation moves from the test function to the module.\n\n* docs(cuda): record the device-only register read/write seam\n\nRegisterScanner has no CPU scanner: the eager and streaming optimized CPU kernels keep their collected and streamed cycle sources, and the only non-device implementation is the uninhabited Infallible default of ReadWriteKernel. List it with the other device-only seams in spec invariants 4 and 14(a), the hybrid kernels section and the CUDA book page, and name the GPU test and Strict e2e arms that cover its host round logic and the stage 5 destination carry.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T01:23:53-08:00",
+          "tree_id": "4578e9f18727493f1de2983655a54cea7c63a02b",
+          "url": "https://github.com/a16z/jolt/commit/4665464daf1e48ea9186a37a9968de95e5f1322f"
+        },
+        "date": 1797590701198,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.9275,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888444,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4884,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464056,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463984,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463992,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.7985,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463836,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888232,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7904,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464184,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.1163,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463812,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.9085,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 130904,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 2.0535,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 889288,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6329,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464176,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4616,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464392,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 26.054,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463676,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.6352,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 464024,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 37.2373,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 745048,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.631,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 598356,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 74.406,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629212,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.859,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464004,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.2004,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463916,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.2903,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 889344,
             "unit": "KB",
             "extra": ""
           }
