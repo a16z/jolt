@@ -25,6 +25,8 @@ use crate::rounds::RoundScratch;
 use crate::slot::{Decline, DeviceKernel, PlanContext};
 use crate::{CudaBackend, CudaConfig, CudaError, Input, Registers, Scalar};
 
+const RAM_K: usize = 64;
+
 fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     fixture_with_addresses(log_t, physical, |i| 0x1000 + (i as u64 / 3) * 8)
 }
@@ -34,7 +36,7 @@ fn fixture_with_addresses(
     physical: usize,
     address: impl Fn(usize) -> u64,
 ) -> TraceBackend {
-    fixture_with_ram(log_t, physical, 64, address)
+    fixture_with_ram(log_t, physical, RAM_K, address)
 }
 
 fn fixture_with_ram(
@@ -133,15 +135,6 @@ fn fixture_with_ram(
     )
     .unwrap();
     trace_backend_with_ram(log_t, rows, bytecode, ram_k)
-}
-
-#[cfg(feature = "cuda")]
-fn trace_backend(
-    log_t: usize,
-    rows: Vec<JoltTraceRow>,
-    bytecode: BytecodePreprocessing,
-) -> TraceBackend {
-    trace_backend_with_ram(log_t, rows, bytecode, 64)
 }
 
 fn trace_backend_with_ram(
@@ -310,6 +303,14 @@ mod gpu {
     use crate::resident::ResidentTrace;
     use crate::shift::CudaShiftScanner;
     use crate::{Instruction, Policy};
+
+    fn trace_backend(
+        log_t: usize,
+        rows: Vec<JoltTraceRow>,
+        bytecode: BytecodePreprocessing,
+    ) -> TraceBackend {
+        trace_backend_with_ram(log_t, rows, bytecode, RAM_K)
+    }
 
     #[test]
     fn prefix_tables_match_cpu_across_shards() {
