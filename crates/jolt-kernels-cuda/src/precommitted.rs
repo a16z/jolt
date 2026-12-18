@@ -27,14 +27,13 @@ where
     fn plan(&self, cx: PlanContext, inputs: &ProverInputs<'_, Scalar, R>) -> Result<Plan, Decline> {
         let schedule = inputs.relation.schedule();
         if schedule.cycle_phase_rounds().is_empty() {
-            return Err(Decline::BelowMinimumSize);
+            return Err(Decline::UnsupportedShape("no active precommitted cycle rounds"));
         }
-        let vars = schedule.poly_opening_round_permutation_be().len();
-        // ProductTables indexes both packed columns with u32 offsets.
-        if vars > 30 {
-            return Err(Decline::UnsupportedShape("precommitted table offsets"));
-        }
-        let words = 1usize << vars;
+        let words = u32::try_from(schedule.poly_opening_round_permutation_be().len())
+            .ok()
+            .and_then(|vars| 1usize.checked_shl(vars))
+            .filter(|&words| ProductTables::fits(words, 1))
+            .ok_or(Decline::UnsupportedShape("precommitted table offsets"))?;
         let fields = 2 * words + ProductTables::scratch(words, 1);
         cx.plan(TraceUse::AddressOnly, |i| {
             if i == 0 {

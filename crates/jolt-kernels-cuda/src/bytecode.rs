@@ -106,7 +106,11 @@ impl DeviceKernel<Relation> for Bytecode {
             return Err(Decline::BelowMinimumSize);
         }
         let shape = Shape::new(words, STAGES, cx.rows.cycles(), cx.workers);
-        if shape.height == 0 || local > u32::MAX as usize || shape.slots() > u32::MAX as usize {
+        if shape.height == 0
+            || local > u32::MAX as usize
+            || shape.slots() > u32::MAX as usize
+            || !ProductTables::fits(words, STAGES + 1)
+        {
             return Err(Decline::UnsupportedShape("bytecode address grid"));
         }
         let scatter = (shape.columns() + shape.factors()) * size_of::<Device>()
@@ -270,23 +274,27 @@ impl ProductTables {
         cells + Self::partials(cells) + terms.max(2)
     }
 
+    /// Whether `new` accepts `terms` column pairs of `words` rows. The
+    /// launches index the `2 * words * terms` source fields with u32 offsets.
+    pub(super) fn fits(words: usize, terms: usize) -> bool {
+        words >= 2
+            && words.is_power_of_two()
+            && (1..=STAGES + 1).contains(&terms)
+            && words
+                .checked_mul(2 * terms)
+                .is_some_and(|fields| fields <= u32::MAX as usize)
+    }
+
     pub(super) fn new(
         stream: Stream<'_>,
         src: Buffer,
         words: usize,
         terms: usize,
     ) -> Result<Self, CudaError> {
-        if words < 2
-            || !words.is_power_of_two()
-            || words > u32::MAX as usize
-            || !(1..=STAGES + 1).contains(&terms)
-        {
+        if !Self::fits(words, terms) || src.len() != 2 * words * terms {
             return Err(invalid());
         }
         let cells = words * terms;
-        if src.len() != 2 * cells || src.len() > u32::MAX as usize {
-            return Err(invalid());
-        }
         Ok(Self {
             src,
             dst: Buffer::alloc(stream, cells)?,
