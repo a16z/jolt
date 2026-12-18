@@ -304,7 +304,7 @@ impl<F: JoltField> ValueTail<F> for RamValCheckKernel<F> {
     fn from_columns(
         progress: RoundProgress,
         inc: Vec<F>,
-        ra: Vec<F>,
+        selector: Vec<F>,
         lt: SplitLt<F>,
     ) -> (Self, [F; 3]) {
         let host = Self {
@@ -312,7 +312,7 @@ impl<F: JoltField> ValueTail<F> for RamValCheckKernel<F> {
             lt,
             inc: IncColumn::Bound(inc),
             ra: LazyFoldedRa::Prefix {
-                values: vec![ra],
+                values: vec![selector],
                 tail: vec![F::zero()],
             },
         };
@@ -501,7 +501,8 @@ impl<F: JoltField> PrepareKernel<F, RamValCheck<F>> for StreamingRamValCheck {
             r_address,
             r_cycle,
         } = value_check_point(&inputs)?;
-        // Shared, not taken: the stage-5 RA claim reduction consumes the log.
+        // Shared, not taken: the stage-5 RA claim reduction, host or device,
+        // releases the log.
         let log = RamEventLog::shared(session, witness, log_t, 1usize << ram_log_k)?;
         let eq_address = eq_table(r_address);
         let lt = SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma);

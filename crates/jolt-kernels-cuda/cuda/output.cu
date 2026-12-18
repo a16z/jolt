@@ -4,8 +4,8 @@
 namespace output {
 template<class F>
 __device__ void project(const F *values, unsigned height, unsigned first, unsigned begin,
-                        unsigned end, unsigned past, const F *inputs, unsigned io_start,
-                        unsigned io_len, F *image, F *out) {
+                        unsigned end, unsigned past, const F *inputs, unsigned val_io_start,
+                        unsigned val_io_len, F *image, F *out) {
     const unsigned low = blockIdx.x, width = gridDim.x;
     F sum{};
     for (unsigned h = threadIdx.x; h < height; h += blockDim.x) {
@@ -14,7 +14,9 @@ __device__ void project(const F *values, unsigned height, unsigned first, unsign
         // RAM read/write may release its image before the low challenges arrive.
         image[t] = word;
         if (h < first || h >= past) continue;
-        const F io = t >= io_start && t - io_start < io_len ? inputs[height + t - io_start] : F{};
+        const F io = t >= val_io_start && t - val_io_start < val_io_len
+                         ? inputs[height + t - val_io_start]
+                         : F{};
         const F term = inputs[h] * (word - io);
         if (h < begin) out[low] = term;
         else if (h >= end) out[2 * width + low] = term;
@@ -41,10 +43,10 @@ __device__ void fold(const F *image, unsigned width, F *scratch) {
 #define OUTPUT(F, suffix)                                                              \
 extern "C" __global__ void output_project__##suffix(                                    \
     const F *values, uint32_t height, uint32_t first, uint32_t begin, uint32_t end,     \
-    uint32_t past, const F *inputs, uint32_t io_start, uint32_t io_len,                  \
+    uint32_t past, const F *inputs, uint32_t val_io_start, uint32_t val_io_len,          \
     F *image, F *out) {                                                                 \
-    output::project(values, height, first, begin, end, past, inputs, io_start, io_len,   \
-                    image, out);                                                         \
+    output::project(values, height, first, begin, end, past, inputs, val_io_start,       \
+                    val_io_len, image, out);                                             \
 }                                                                                       \
 extern "C" __global__ void output_fold__##suffix(                                       \
     const F *image, uint32_t width, F *scratch) {                                        \
