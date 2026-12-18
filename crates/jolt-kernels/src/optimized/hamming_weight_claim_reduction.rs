@@ -123,6 +123,7 @@ impl OptimizedHammingWeightClaimReduction {
         Ok(())
     }
 
+    #[doc(hidden)]
     pub fn with_scanner<F: JoltField, S: OneHotScanner<F>>(
         scanner: S,
         session: &mut ProofSession,

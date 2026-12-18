@@ -235,6 +235,7 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBool
 }
 
 impl OptimizedBooleanityAddress {
+    #[doc(hidden)]
     pub fn with_scanner<F: JoltField, S: OneHotScanner<F>>(
         scanner: S,
         witness: &dyn JoltWitnessPlane<F>,
