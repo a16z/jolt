@@ -197,6 +197,7 @@ pub(crate) struct CycleRound {
     pairs: usize,
     bind: Option<Scalar>,
     need_one: bool,
+    gather: bool,
 }
 
 impl OneHotScanner<Scalar> for CudaHistogram {
@@ -423,15 +424,17 @@ impl BooleanityCycleScanner<Scalar> for CudaBooleanityCycle {
     ) -> Result<BooleanityCycleScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let pairs = pairs / workers;
+        let gather = pairs == GATHER_PAIRS;
         let requests = (0..workers).map(|_| {
             BooleanityRequest::Round(CycleRound {
                 pairs,
                 bind,
                 need_one,
+                gather,
             })
         });
         let shards = self.trace.booleanity(requests).map_err(round_error)?;
-        if pairs == GATHER_PAIRS {
+        if gather {
             Ok(BooleanityCycleScan::Columns(
                 one_hot::columns(shards, self.columns).map_err(round_error)?,
             ))
@@ -519,7 +522,7 @@ impl BooleanityWorker {
                     operation: "booleanity cycle round",
                     violation: Violation::MissingAllocation,
                 })?;
-                let gather = round.pairs == GATHER_PAIRS;
+                let gather = round.gather;
                 let result = state.round(stream, &self.kernels, common, hot, lookup, round)?;
                 if gather {
                     self.release(id);
@@ -548,6 +551,7 @@ impl CycleState {
             pairs,
             bind,
             need_one,
+            gather,
         } = round;
         let level = self.scratch.next(pairs, bind.is_some())?;
         let step = self.tables.step(common, stream, pairs, bind)?;
@@ -629,7 +633,7 @@ impl CycleState {
                 )?;
             }
         }
-        if pairs == GATHER_PAIRS {
+        if gather {
             self.tables.download(stream)
         } else {
             one_hot::reduce(
