@@ -21,8 +21,9 @@ largest power-of-two row count that fits with a half-size bind target.
 Until a shard's bound table fits, the Spartan, instruction input, value and
 read-RAF scanners recompute each bound entry from its window of source rows,
 weighted by the equality polynomial of the bound prefix challenges
-(`rounds::BindPrefix`). The first round that fits stores the table. Smaller
-shards store it at the first write.
+(`rounds::BindPrefix`). The first round that fits stores the table. Shards
+whose table fits from the start store it in the first round that can: round
+zero for Spartan, the first bind for the others.
 
 Each Spartan family admits its uni-skip front and remainder together. The
 scanner evaluates the extension nodes from the resident rows. The remainder
@@ -74,9 +75,10 @@ physical prefix. The optimized host kernel resumes at 32 pairs per worker.
 
 Register read/write supports cycle-first binding. A mask pass validates
 register indices, records each row's destination byte and collects the live
-register set. The first five rounds rebuild operand masks for tiles of 32
-cycles in shared memory from the resident rows. Later rounds sum each window
-of bound cycles into per-register buckets in shared memory. Once a window
+register set. The first round reads row pairs directly; the next four
+rebuild operand masks for tiles of 32 cycles in shared memory from the
+resident rows. Later rounds sum each window of bound cycles into
+per-register buckets in shared memory. Once a window
 reaches its materialization width, at most 512 cycles, each worker folds
 the touched registers of every window into one row. Workers pack these
 columns in warp multiples and bind in place, doubling the distance between
