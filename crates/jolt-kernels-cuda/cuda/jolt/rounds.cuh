@@ -8,14 +8,23 @@ __device__ void partial(F value, unsigned column, F *out) {
     if (threadIdx.x == 0) out[uint64_t(column) * gridDim.x + blockIdx.x] = sum;
 }
 
-template<class F>
-__device__ void reduce(const F *partials, unsigned blocks, F *out) {
+template <class F>
+__device__ void reduce_chunks(const F *partials, unsigned blocks, unsigned chunks, F *out) {
+    const unsigned term = blockIdx.x / chunks;
+    const unsigned chunk = blockIdx.x % chunks;
     F sum{};
-    for (uint64_t i = threadIdx.x; i < blocks; i += blockDim.x)
-        sum = sum + partials[uint64_t(blockIdx.x)*blocks+i];
+    for (uint64_t i = uint64_t(chunk) * blockDim.x + threadIdx.x; i < blocks;
+         i += uint64_t(chunks) * blockDim.x)
+        sum = sum + partials[uint64_t(term) * blocks + i];
     sum = jolt::block_sum(sum);
     if (threadIdx.x == 0) out[blockIdx.x] = sum;
 }
+
+template<class F>
+__device__ void reduce(const F *partials, unsigned blocks, F *out) {
+    reduce_chunks(partials, blocks, 1, out);
+}
+
 template<class F>
 struct RoundEq {
     const F *inner, *outer;
@@ -28,7 +37,7 @@ struct RoundEq {
 
 template<class F>
 __device__ void endpoints(const F (&v)[4], uint64_t t, unsigned pairs,
-                          F *bound, RoundEq<F> eq, F *out) {
+                          F *bound, RoundEq<F> eq, bool need_one, F *out) {
     F q0{}, qinf{}, q1{};
     if (t < pairs) {
         if (bound) {
@@ -38,16 +47,16 @@ __device__ void endpoints(const F (&v)[4], uint64_t t, unsigned pairs,
         F w = eq(t);
         q0 = w * v[0] * v[1];
         qinf = w * (v[2]-v[0]) * (v[3]-v[1]);
-        q1 = w * v[2] * v[3];
+        if (need_one) q1 = w * v[2] * v[3];
     }
     partial(q0, 0, out);
     partial(qinf, 1, out);
-    partial(q1, 2, out);
+    if (need_one) partial(q1, 2, out);
 }
 
 template<class F>
 __device__ void round(const F *tables, unsigned pairs, F r,
-                      F *bound, RoundEq<F> eq, F *out) {
+                      F *bound, RoundEq<F> eq, bool need_one, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     F v[4];
     if (t < pairs) {
@@ -57,6 +66,6 @@ __device__ void round(const F *tables, unsigned pairs, F r,
             v[i] = p[0] + r * (p[2] - p[0]);
         }
     }
-    endpoints(v, t, pairs, bound, eq, out);
+    endpoints(v, t, pairs, bound, eq, need_one, out);
 }
 }

@@ -1,27 +1,6 @@
-#include "outer.cuh"
-#include <jolt/field/accum.cuh>
-#include "jolt/rounds.cuh"
+#include "jolt/outer.cuh"
 
 namespace outer {
-using jolt::TraceRow;
-using i128 = __int128;
-
-__device__ Row extract(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
-                       uint64_t next_bits, uint64_t cycle) {
-    const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
-    if (cycle + 1 < live) {
-        const auto &next = rows[cycle + 1];
-        next_upc = next.upc();
-        next_bits = uint64_t(next.read<uint32_t>(TraceRow::meta)) << 32 | next.pc();
-    }
-    return Row(cycle < live ? rows[cycle] : padding, next_upc, next_bits);
-}
-
-template<class F>
-__device__ void add(jolt::SmallScalarAccumulator<F> &sum, F weight, i128 x) {
-    sum.add_product(x < 0 ? -weight : weight, uint64_t(x < 0 ? -x : x));
-}
-
 // The first bit selects a stream. After binding it, each wire has one
 // pair of precombined coefficients per cycle offset, for the union of
 // the streams' nonzero entries. At most 2*wires*32 terms per accumulator.
@@ -52,7 +31,7 @@ __device__ void evaluate(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
 template<class F>
 __device__ void tables(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                        uint64_t next_bits, unsigned pairs, const F *weights,
-                       unsigned width, F *bound, jolt::RoundEq<F> eq, F *out) {
+                       unsigned width, F *bound, jolt::RoundEq<F> eq, bool need_one, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     F v[4];
     if (t < pairs) {
@@ -65,7 +44,87 @@ __device__ void tables(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                             width/2, weights, v + 2*bit);
         }
     }
-    jolt::endpoints(v, t, pairs, bound, eq, out);
+    jolt::endpoints(v, t, pairs, bound, eq, need_one, out);
+}
+
+// The generated forms mark at most 14 Boolean inputs to Az. The two
+// 7-bit tables split its affine sum, with the constant in the low half.
+constexpr int coefficients = 8*wires;
+constexpr int guard_entries = 2*128;
+static_assert(coefficients + 2*guard_entries + 1024*sizeof(uint16_t)/sizeof(Fp128) <= 1024);
+
+template<class F>
+__device__ void cache_rows(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
+                           uint64_t next_bits, unsigned pairs, F *cache, F *bz,
+                           jolt::RoundEq<F> eq, bool need_one, F *out) {
+    const uint64_t t = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    F *lut = cache + coefficients;
+    if (t < guard_entries) {
+        const unsigned pattern = t < 128 ? t : (t-128) << 7;
+#pragma unroll
+        for (int stream = 0; stream < 2; ++stream) {
+            F a = t < 128 ? cache[4*stream] : F{};
+            unsigned bit = 1;
+#pragma unroll
+            for (int i = 1; i < wires; ++i) {
+                if (!(forms[i] & 5)) continue;
+                if (pattern & bit) a = a + cache[8*i+4*stream];
+                bit *= 2;
+            }
+            lut[2*t+stream] = a;
+        }
+    }
+    F v[4]{};
+    if (t < pairs) {
+        const auto row = extract(bytes, live, next_upc, next_bits, t);
+        unsigned bits = 0, bit = 1;
+#pragma unroll
+        for (int i = 1; i < wires; ++i) {
+            if (!(forms[i] & 5)) continue;
+            if (row.lo[i]) bits |= bit;
+            bit *= 2;
+        }
+        reinterpret_cast<uint16_t *>(lut + 2*guard_entries)[t] = bits;
+#pragma unroll
+        for (int stream = 0; stream < 2; ++stream) {
+            const auto *w = cache + 4*stream;
+            F a = w[0];
+            jolt::SmallScalarAccumulator<F> b{};
+#pragma unroll
+            for (int i = 0; i < wires; ++i) {
+                if (i && (forms[i] & (1u << (2*stream))) && row.lo[i]) a = a + w[8*i];
+                if (forms[i] & (2u << (2*stream))) {
+                    add(b, w[8*i+2], row.lo[i]);
+                    if (row.hi[i]) add(b, w[8*i+3], row.hi[i]);
+                }
+            }
+            v[2*stream] = a;
+            bz[2*t+stream] = v[2*stream+1] = b.reduce();
+        }
+    }
+    jolt::endpoints<F>(v, t, pairs, nullptr, eq, need_one, out);
+}
+
+template<class F>
+__device__ void cached_bind(const F *cache, unsigned pairs, F r, F *data,
+                            jolt::RoundEq<F> eq, bool need_one, F *out) {
+    const uint64_t t = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    F v[4];
+    if (t < pairs) {
+        const F *lut = cache + coefficients;
+        const auto *guards = reinterpret_cast<const uint16_t *>(lut + 2*guard_entries);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint64_t cycle = 2*t+i;
+            const unsigned bits = guards[cycle];
+            const F *lo = lut + 2*(bits & 127);
+            const F *hi = lut + 2*(128 + (bits >> 7));
+            const F a = lo[0] + hi[0], b = data[2*cycle];
+            v[2*i] = a + r*(lo[1] + hi[1] - a);
+            v[2*i+1] = b + r*(data[2*cycle+1] - b);
+        }
+    }
+    jolt::endpoints(v, t, pairs, data, eq, need_one, out);
 }
 
 template<class F>
@@ -142,7 +201,12 @@ template<int groups, class F>
 __device__ void openings(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                          uint64_t next_bits, unsigned cycles, const F *eq,
                          unsigned width, F *out) {
-    if constexpr (groups > 1) {
+    if constexpr (groups == 2) {
+        if (blockIdx.x & 1)
+            claims<false>(bytes, live, next_upc, next_bits, cycles, eq, width, out);
+        else
+            claims<true>(bytes, live, next_upc, next_bits, cycles, eq, width, out);
+    } else {
         static_assert((wires - 1) % groups == 0);
         constexpr int columns = (wires - 1) / groups;
         const unsigned blocks = cycles / width;
@@ -171,18 +235,6 @@ __device__ void openings(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
             if (threadIdx.x == 0)
                 out[uint64_t(group*columns+i)*blocks + block] = sum * eq[2*width + block];
         }
-        return;
-    }
-    const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto row = extract(bytes, live, next_upc, next_bits, t);
-    F outer = t < cycles ? eq[2*width + t/width] : F{};
-    F w = eq[t%width] * outer, high = eq[width + t%width] * outer;
-#pragma unroll
-    for (int i = 1; i < wires; ++i) {
-        jolt::SmallScalarAccumulator<F> sum{};
-        add(sum, w, row.lo[i]);
-        if (row.hi[i]) add(sum, high, row.hi[i]);
-        jolt::partial(sum.reduce(), i-1, out);
     }
 }
 
@@ -192,9 +244,22 @@ __device__ void openings(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
 extern "C" __global__ void outer_tables__##suffix(                                         \
     const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t pairs,       \
     const F *weights, uint32_t width, uint32_t write, F *bound, const F *eq,               \
-    uint32_t log_width, uint32_t inner, uint32_t outer, F *out) {                          \
+    uint32_t log_width, uint32_t inner, uint32_t outer, uint32_t need_one, F *out) {       \
     outer::tables(rows, live, upc, bits, pairs, weights, width, write ? bound : nullptr,   \
-                  jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);               \
+                  jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, need_one, out);     \
+}                                                                                          \
+extern "C" __global__ void outer_cache__##suffix(                                          \
+    const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t pairs,       \
+    F *cache, F *bz, const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,      \
+    uint32_t need_one, F *out) {                                                           \
+    outer::cache_rows(rows, live, upc, bits, pairs, cache, bz,                             \
+                      jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, need_one, out); \
+}                                                                                          \
+extern "C" __global__ void outer_cached_bind__##suffix(                                    \
+    const F *cache, uint32_t pairs, F challenge, F *data, const F *eq,                     \
+    uint32_t log_width, uint32_t inner, uint32_t outer, uint32_t need_one, F *out) {       \
+    outer::cached_bind(cache, pairs, challenge, data,                                      \
+                       jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, need_one, out);\
 }                                                                                          \
 extern "C" __global__ void outer_uniskip__##suffix(                                        \
     const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t cycles,      \
@@ -208,13 +273,14 @@ extern "C" __global__ void outer_openings__##suffix(                            
 }                                                                                          \
 extern "C" __global__ void outer_round__##suffix(                                          \
     const F *tables, uint32_t pairs, F challenge, F *bound,                                \
-    const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer, F *out) {             \
+    const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                       \
+    uint32_t need_one, F *out) {                                                           \
     jolt::round(tables, pairs, challenge, bound,                                           \
-                jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);                  \
+                jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, need_one, out);       \
 }                                                                                          \
 extern "C" __global__ void outer_reduce__##suffix(                                         \
-    const F *partials, uint32_t blocks, F *out) {                                          \
-    jolt::reduce(partials, blocks, out);                                                  \
+    const F *partials, uint32_t blocks, uint32_t chunks, F *out) {                         \
+    jolt::reduce_chunks(partials, blocks, chunks, out);                                    \
 }
 
 OUTER(jolt::Bn254Fr, bn254_fr)

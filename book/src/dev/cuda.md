@@ -31,7 +31,10 @@ read-RAF scanners recompute each bound entry from its window of source rows,
 weighted by the equality polynomial of the bound prefix challenges
 (`rounds::BindPrefix`). The first round that fits stores the table. Shards
 whose table fits from the start store it in the first round that can: round
-zero for Spartan, the first bind for the others.
+zero for Spartan, the first bind for the others. On Fp128, a Spartan outer
+worker with at least 1024 cycles whose half-size table fits instead records
+each cycle's Bz values and Az guard bits in round zero and stores the table
+at the first bind.
 
 Each Spartan family admits its uni-skip front and remainder together. The
 scanner evaluates the extension nodes from the resident rows. The remainder
@@ -82,15 +85,15 @@ on device and samples the bound increment and address selector over its
 physical prefix. The optimized host kernel resumes at 32 pairs per worker.
 
 Register read/write supports cycle-first binding. A mask pass validates
-register indices, records each row's destination byte and collects the live
-register set. The first round reads row pairs directly; the next four
-rebuild operand masks for tiles of 32 cycles in shared memory from the
-resident rows. Later rounds sum each window of bound cycles into
-per-register buckets in shared memory. Once a window
-reaches its materialization width, at most 512 cycles, each worker folds
-the touched registers of every window into one row. Workers pack these
-columns in warp multiples and bind in place, doubling the distance between
-surviving rows. At one pair per worker they return two rows to the
+register indices, records each row's destination byte, collects the live
+register set and computes the first round from row pairs. The next five
+rounds, window widths 2 through 32, rebuild operand masks for tiles of 32
+cycles in shared memory from the resident rows. Later rounds sum each
+window of bound cycles into per-register buckets in shared memory. Once a
+window reaches its materialization width, at most 512 cycles, each worker
+folds the touched registers of every window into one row. Workers pack
+these columns in warp multiples and bind in place, doubling the distance
+between surviving rows. At one pair per worker they return two rows to the
 optimized CPU kernel for the last cycle and address rounds. That kernel
 requests q(1) only when the round's equality factor vanishes at one.
 Register value evaluation consumes the destination bytes on device, or

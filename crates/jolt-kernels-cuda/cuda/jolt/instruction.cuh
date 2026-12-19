@@ -1,30 +1,9 @@
 #pragma once
+#include "columns.cuh"
 #include "operands.cuh"
 #include <jolt/field/accum.cuh>
-#include <jolt/warp.cuh>
 
 namespace jolt {
-template <class F, unsigned N>
-struct Columns {
-    F values[N];
-
-    __device__ F combine(F gamma, F gamma_sq) const {
-        F tail = values[2];
-        if constexpr (N == 5)
-            tail = tail + gamma * values[3] + gamma_sq * values[4];
-        return values[0] + gamma * values[1] + gamma_sq * tail;
-    }
-
-    template <unsigned STRIDE = N>
-    __device__ void write_block_sum(F *out) const {
-#pragma unroll
-        for (unsigned i = 0; i < N; ++i) {
-            F sum = jolt::block_sum(values[i]);
-            if (threadIdx.x == 0) out[uint64_t(blockIdx.x) * STRIDE + i] = sum;
-        }
-    }
-};
-
 template <class F>
 struct InstructionSums {
     jolt::SmallScalarAccumulator<F> output{}, left_lookup{}, lookup_lo{}, lookup_hi{},

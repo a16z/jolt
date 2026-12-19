@@ -41,10 +41,12 @@ pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static
         suffix_bits: usize,
         previous: &[F],
     ) -> Result<ReadRafPhase<F>, SumcheckKernelError<F>>;
+    /// q(0) is required only when `need_zero` is set.
     fn cycle(
         &self,
         step: ReadRafCycle<'_, F>,
         pairs: usize,
+        need_zero: bool,
     ) -> Result<ReadRafStep<F>, SumcheckKernelError<F>>;
     fn flags(&self, point: &[F]) -> Result<Vec<F>, SumcheckKernelError<F>>;
 
@@ -234,6 +236,7 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
             State::Host => return Ok(h.cycle_message(round, previous_claim)?),
             State::Device { combined, eq, tail } => {
                 let pairs = eq.e_in_current_len() * eq.e_out_current_len();
+                let gruen = eq.round().ok_or_else(|| eq_round_error(round))?;
                 let step = if let Some(&r) = h.cycle_challenges.last() {
                     ReadRafCycle::Bind(r)
                 } else {
@@ -243,7 +246,10 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
                         digits: &h.v_tables,
                     }
                 };
-                match self.scanner.cycle(step, pairs)? {
+                match self
+                    .scanner
+                    .cycle(step, pairs, gruen.linear_evals().0.is_zero())?
+                {
                     ReadRafStep::Samples(mut samples) if samples.len() == tail.len() + 1 => {
                         let prefix_pairs =
                             self.live.div_ceil(1usize << (h.cycle_challenges.len() + 1));
@@ -252,10 +258,12 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
                         for v in &mut samples[..tail.len()] {
                             *v += mass;
                         }
-                        return Ok(eq
-                            .round()
-                            .ok_or_else(|| eq_round_error(round))?
-                            .checked_toom(&samples[1..], previous_claim, round, || samples[0])?);
+                        return Ok(gruen.checked_toom(
+                            &samples[1..],
+                            previous_claim,
+                            round,
+                            || samples[0],
+                        )?);
                     }
                     ReadRafStep::Columns(mut columns)
                         if columns.len() == tail.len()

@@ -271,7 +271,7 @@ fn input_plan_covers_shift_fold_before_gather() {
         .plan(
             PlanContext {
                 workers: 1,
-                rows: fixture(log_t, 3).random_access().unwrap(),
+                rows: fixture(log_t, 9).random_access().unwrap(),
                 ram_counts: Some(&[0]),
                 lookup: false,
                 hot: false,
@@ -284,8 +284,9 @@ fn input_plan_covers_shift_fold_before_gather() {
             },
         )
         .unwrap();
-    // Round 8 retains both ten-column tables and folds 256 high indices.
-    let fields = 10 * (32_768 + 16_384) + 256 + 5 * 256 + RoundScratch::fields(log_t, 1);
+    // Nine physical rows leave three pairs then two. Both buffers
+    // remain live while the shift folds its 256 high indices.
+    let fields = 10 * (6 + 4) + 256 + 5 * 256 + RoundScratch::fields(log_t, 1);
     assert!(plan.bytes() >= (fields * size_of::<<Scalar as AbiType>::Device>()) as u64);
 }
 
@@ -601,7 +602,8 @@ mod gpu {
 
     #[test]
     fn instruction_input_binds_and_gather_match_reference() {
-        check_input(12, 2093);
+        // The second shard binds 11 physical pairs into six.
+        check_input(12, 2089);
     }
 
     #[test]
@@ -625,9 +627,11 @@ mod gpu {
         .take(live)
         .collect();
         let witness = trace_backend(log_t, rows, BytecodePreprocessing::default());
+        // The three low zeros require q(1) from the native, first and
+        // dense scans.
         let tau: Vec<_> = (0..log_t)
             .rev()
-            .map(|i| Scalar::from_u64(i as u64 * 7))
+            .map(|i| Scalar::from_u64(if i < 3 { 0 } else { i as u64 * 7 }))
             .collect();
         let evaluate = |id| {
             let table =

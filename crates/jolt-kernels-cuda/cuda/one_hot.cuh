@@ -9,4 +9,5 @@ extern "C" __global__ void one_hot_double__fp128(jolt::Fp128*, uint32_t, jolt::F
 extern "C" __global__ void one_hot_reduce__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128*);
 namespace jolt {
 constexpr unsigned lazy = 0, materialize = 1, fused = 2, dense = 3;
+constexpr unsigned octet_lazy = 4, octet_materialize = 5, pairs = 6;
 }

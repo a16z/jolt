@@ -14,15 +14,42 @@ use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_verifier::stages::stage1::outer_remainder::OuterRemainder;
 use jolt_witness::RandomAccessRows;
 
+use crate::abi::OuterKernels;
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, Factors, RoundPlan, RoundScratch, THREADS};
+use crate::rounds::{combine, dense_rows, reduction_chunks, Factors, RoundScratch, TERMS, THREADS};
 use crate::slot::{device_error, round_error, Decline, Kernel, Plan, PlanContext};
-use crate::spartan::{dense_cycles, Scan, Source};
+use crate::spartan::{self, Scan, Source};
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
 
 type Relation = OuterRemainder<Scalar>;
 const NODES: usize = SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE - 1;
+
+pub(crate) fn dense_cycles(local: usize) -> usize {
+    if cfg!(feature = "akita") && local >= 1024 {
+        // At depth one, Bz occupies the two future bound columns. The
+        // half-size spare can hold the guard masks and both lookup tables.
+        (local / 2).min(dense_rows(4, 12 << 30))
+    } else {
+        spartan::dense_cycles(local)
+    }
+}
+
+pub(crate) fn grid(cycles: u32, width: u32, uniskip: bool) -> (u32, u32, u32) {
+    const GROUPS: u32 = OuterKernels::<Scalar>::OPENING_GROUPS;
+    let threads = if cfg!(feature = "akita") {
+        256
+    } else {
+        THREADS
+    };
+    if uniskip {
+        (cycles.div_ceil(threads), 1, threads)
+    } else if cfg!(feature = "akita") {
+        (cycles.div_ceil(64 * threads), GROUPS, threads)
+    } else {
+        (cycles / width, GROUPS, threads)
+    }
+}
 
 impl Paired for CudaOuter {
     type Relation = Relation;
@@ -41,11 +68,15 @@ impl Paired for CudaOuter {
         }
         let inner = 1 << (log_t / 2);
         let outer = local / inner;
-        let blocks = local.div_ceil(THREADS as usize);
-        let front = NODES * (blocks + 1) + 5 * inner + outer;
-        let rounds = RoundScratch::fields(log_t + 1, cx.workers);
+        let (front_blocks, ..) = grid(local as u32, inner as u32, true);
+        let front = NODES * (front_blocks as usize + 1) + 5 * inner + outer;
+        // The cached first bind keeps spare live across the endpoint reduction.
+        let chunks = reduction_chunks((local as u32).div_ceil(THREADS));
+        let rounds = RoundScratch::fields(log_t + 1, cx.workers) + TERMS * chunks as usize;
         // Openings run after the last dense table has been released.
-        let openings = INPUTS * (1 + blocks.max(outer)) + 2 * inner + outer;
+        let (blocks, ..) = grid(local as u32, inner as u32, false);
+        let openings =
+            INPUTS * (1 + blocks as usize + reduction_chunks(blocks) as usize) + 2 * inner + outer;
         let fields = (6 * dense_cycles(local) + rounds.max(front)).max(openings);
         cx.trace(fields * size_of::<<Scalar as AbiType>::Device>())
     }
@@ -180,28 +211,18 @@ impl OuterScanner<Scalar> for CudaOuter {
             .iter()
             .map(|&[a, b, c, d]| [a, a * radix, b, b * radix, c, c * radix, d, d * radix])
             .collect();
-        let local = self.trace.cycles / self.trace.workers();
-        let plans = RoundPlan::shards(eq, self.trace.workers()).map_err(device_error)?;
-        let requests = self
-            .next
-            .iter()
-            .zip(plans)
-            .map(|(&next, plan)| Scan::Prepare {
-                plan,
-                next,
-                local,
-                source: Source::Outer(Arc::clone(&weights)),
-            });
-        let _ = self.trace.spartan(requests).map_err(device_error)?;
-        Ok(())
+        self.trace
+            .prepare_spartan(eq, &self.next, Source::Outer(weights))
+            .map_err(device_error)
     }
 
     fn round(
         &self,
         bind: Option<Scalar>,
         pairs: usize,
+        need_one: bool,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        self.trace.spartan_round(bind, pairs)
+        self.trace.spartan_round(bind, pairs, need_one)
     }
 
     fn openings(&self, cycle: &[Scalar]) -> Result<[Scalar; INPUTS], SumcheckKernelError<Scalar>> {

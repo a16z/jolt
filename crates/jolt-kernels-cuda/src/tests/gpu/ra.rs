@@ -22,7 +22,7 @@ fn instruction_ra_matches_reference_including_disabled_groups(
     })
     .unwrap();
     let slot = backend.slot(CudaInstructionRa, Box::new(ReferenceBackend));
-    for (log_t, live, gamma) in [(12, 2101, 7), (10, 339, 0)] {
+    for (log_t, live, gamma) in [(14, 9217, 7), (10, 339, 0)] {
         let witness = fixture(log_t, live);
         let dims = InstructionRaVirtualizationDimensions::try_from((log_t, 8, 4)).unwrap();
         let relation = InstructionRaVirtualization::new(

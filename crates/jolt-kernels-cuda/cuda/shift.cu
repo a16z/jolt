@@ -1,7 +1,7 @@
 #include "shift.cuh"
 #include "jolt/trace_row.cuh"
 #include <jolt/field/accum.cuh>
-#include <jolt/warp.cuh>
+#include "jolt/columns.cuh"
 
 namespace {
 template <class F>
@@ -74,18 +74,8 @@ __device__ void fold(const uint8_t *bytes, uint64_t live, const F *eq,
         if (cycle < live) outer.add(rows[cycle], eq[i]);
         if (cycle >= live || rows[cycle].is_noop()) noop = noop + eq[i];
     }
-    F a = jolt::block_sum(outer.upc.reduce());
-    F b = jolt::block_sum(outer.pc.reduce());
-    F c = jolt::block_sum(outer.is_virtual);
-    F d = jolt::block_sum(outer.first);
-    F e = jolt::block_sum(noop);
-    if (threadIdx.x == 0) {
-        out[5 * high] = a;
-        out[5 * high + 1] = b;
-        out[5 * high + 2] = c;
-        out[5 * high + 3] = d;
-        out[5 * high + 4] = e;
-    }
+    jolt::Columns<F, 5>{{outer.upc.reduce(), outer.pc.reduce(), outer.is_virtual,
+                         outer.first, noop}}.write_block_sum(out);
 }
 }
 

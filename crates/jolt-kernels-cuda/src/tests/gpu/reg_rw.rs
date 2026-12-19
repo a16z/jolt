@@ -125,12 +125,12 @@ fn register_window_binds_and_operand_openings_match_reference() {
             log_t,
             REGISTER_ADDRESS_BITS,
         ));
-        // A zero coordinate makes the host request q(1). Rounds 0, 2, 5 and
-        // 10 reach the width-one, prefix, window and sample scans.
+        // A zero coordinate makes the host request q(1). At 2^12 cycles,
+        // rounds 0, 2, 6 and 10 reach the mask, prefix, window and sample scans.
         let point: Vec<_> = (0..log_t)
             .rev()
             .map(|i| match i {
-                2 | 5 | 10 => Scalar::from_u64(0),
+                2 | 6 | 10 => Scalar::from_u64(0),
                 _ => Scalar::from_u64(i as u64 * 71),
             })
             .collect();

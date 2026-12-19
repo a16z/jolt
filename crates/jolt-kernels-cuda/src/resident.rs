@@ -99,6 +99,46 @@ impl ServiceFactory for Factory {
     }
 }
 
+pub(crate) enum CycleRows {
+    Full(DeviceBuffer<u8>),
+    Updates(DeviceBuffer<u8>),
+}
+
+impl CycleRows {
+    const UPDATE_BYTES: usize = size_of::<[u64; 2]>();
+
+    // Akita folds updates into bytecode. Once lookup and address columns
+    // exist, its remaining stages never need the other trace fields.
+    pub fn project(local: usize, lookup: bool) -> bool {
+        cfg!(feature = "akita") && lookup && local >= 1 << 28
+    }
+
+    pub fn update_bytes(project: bool, live: usize) -> usize {
+        if project {
+            live * Self::UPDATE_BYTES
+        } else {
+            0
+        }
+    }
+
+    pub fn full(&self) -> Result<&DeviceBuffer<u8>, CudaError> {
+        match self {
+            Self::Full(rows) => Ok(rows),
+            Self::Updates(_) => Err(CudaError::Contract {
+                operation: "raw trace requested after bytecode projection",
+                violation: Violation::MissingAllocation,
+            }),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Full(rows) => rows.len() / size_of::<JoltTraceRow>(),
+            Self::Updates(updates) => updates.len() / Self::UPDATE_BYTES,
+        }
+    }
+}
+
 struct Worker {
     reductions: ClaimReductionKernels<Scalar>,
     shift: ShiftKernels<Scalar>,
@@ -121,7 +161,7 @@ struct Worker {
     output: OutputWorker,
     final_ram: RamFinal,
     raf: RafKernels<Scalar>,
-    traces: HashMap<u64, DeviceBuffer<u8>>,
+    traces: HashMap<u64, CycleRows>,
     staging: Option<Staging>,
 }
 
@@ -180,7 +220,7 @@ impl GangService for Worker {
             Request::Upload { rows, range } => {
                 let buffer = self.upload(context, rows, range)?;
                 let count = self.ram_rw.count(context.stream(Lane::Compute), &buffer)?;
-                let _ = self.traces.insert(id, buffer);
+                let _ = self.traces.insert(id, CycleRows::Full(buffer));
                 return Ok((Reply::RamCount(count), context.take_transfers()));
             }
             Request::Reduction(reduction, scan) => {
@@ -227,7 +267,7 @@ impl GangService for Worker {
                 if !self.hot.ensure(
                     context,
                     id,
-                    Self::rows(&self.traces, id)?,
+                    self.traces.get(&id).ok_or_else(Self::missing_trace)?,
                     &self.lookup.kernels,
                     &mut self.ram_rw,
                     domain,
@@ -248,7 +288,7 @@ impl GangService for Worker {
             Request::BytecodeCycle(request) => self.bytecode.cycle(
                 context,
                 id,
-                Self::rows(&self.traces, id)?,
+                self.traces.get(&id).ok_or_else(Self::missing_trace)?,
                 self.hot.get(id)?,
                 &self.one_hot,
                 request,
@@ -256,7 +296,7 @@ impl GangService for Worker {
             Request::BytecodeAddress(request) => self.bytecode.address(
                 context,
                 id,
-                Self::rows(&self.traces, id)?,
+                self.traces.get_mut(&id).ok_or_else(Self::missing_trace)?,
                 self.hot.get(id)?,
                 request,
             )?,
@@ -338,14 +378,15 @@ impl GangService for Worker {
 }
 
 impl Worker {
-    fn rows(
-        traces: &HashMap<u64, DeviceBuffer<u8>>,
-        id: u64,
-    ) -> Result<&DeviceBuffer<u8>, CudaError> {
-        traces.get(&id).ok_or(CudaError::Contract {
+    fn missing_trace() -> CudaError {
+        CudaError::Contract {
             operation: "resident trace lookup",
             violation: Violation::MissingAllocation,
-        })
+        }
+    }
+
+    fn rows(traces: &HashMap<u64, CycleRows>, id: u64) -> Result<&DeviceBuffer<u8>, CudaError> {
+        traces.get(&id).ok_or_else(Self::missing_trace)?.full()
     }
 
     fn upload(

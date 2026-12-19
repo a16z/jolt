@@ -3,14 +3,14 @@
 #include <jolt/field/bn254_fr.cuh>
 #include <jolt/field/fp128.cuh>
 
-extern "C" __global__ void reg_masks__bn254_fr(uint8_t const*, uint32_t, uint32_t*, uint8_t*);
+extern "C" __global__ void reg_masks__bn254_fr(uint8_t const*, uint32_t, uint32_t*, uint8_t*, jolt::Bn254Fr, jolt::Bn254Fr, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void reg_prefix__bn254_fr(uint8_t const*, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void reg_windows__bn254_fr(uint8_t const*, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void reg_materialize__bn254_fr(uint8_t const*, uint32_t, uint32_t const*, uint32_t, jolt::Bn254Fr const*, uint64_t*, jolt::Bn254Fr*);
 extern "C" __global__ void reg_bind__bn254_fr(uint32_t, uint32_t, uint64_t*, jolt::Bn254Fr*, jolt::Bn254Fr);
 extern "C" __global__ void reg_samples__bn254_fr(uint32_t, uint32_t, uint64_t const*, jolt::Bn254Fr const*, jolt::Bn254Fr, jolt::Bn254Fr, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void reg_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void reg_masks__fp128(uint8_t const*, uint32_t, uint32_t*, uint8_t*);
+extern "C" __global__ void reg_masks__fp128(uint8_t const*, uint32_t, uint32_t*, uint8_t*, jolt::Fp128, jolt::Fp128, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void reg_prefix__fp128(uint8_t const*, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void reg_windows__fp128(uint8_t const*, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void reg_materialize__fp128(uint8_t const*, uint32_t, uint32_t const*, uint32_t, jolt::Fp128 const*, uint64_t*, jolt::Fp128*);

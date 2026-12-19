@@ -43,42 +43,25 @@ __device__ __forceinline__ unsigned int sfx_trailing_zeros(sfx_bits b) {
 
 __device__ __forceinline__ unsigned int sfx_leading_ones(sfx_bits b) {
     if (b.len == 0) return 0;
-    u128 shifted = b.len >= 128 ? b.bits : (b.bits << (128 - b.len));
-    unsigned int count = 0;
-    for (unsigned int i = 0; i < 128; i++) {
-        if (((shifted >> (127 - i)) & 1) == 0) break;
-        count++;
-    }
-    return count;
+    if (b.len <= 64) return __clzll(~(sfx_u64(b) << (64 - b.len)));
+    u128 shifted = b.bits << (128 - b.len);
+    unsigned int count = __clzll(~(unsigned long long)(shifted >> 64));
+    return count == 64 ? 64 + __clzll(~(unsigned long long)shifted) : count;
+}
+
+__device__ __forceinline__ unsigned int sfx_even(uint64_t v) {
+    v &= 0x5555555555555555ULL;
+    v = (v | (v >> 1)) & 0x3333333333333333ULL;
+    v = (v | (v >> 2)) & 0x0F0F0F0F0F0F0F0FULL;
+    v = (v | (v >> 4)) & 0x00FF00FF00FF00FFULL;
+    v = (v | (v >> 8)) & 0x0000FFFF0000FFFFULL;
+    return (unsigned int)(v | (v >> 16));
 }
 
 __device__ __forceinline__ void sfx_uninterleave(sfx_bits b, sfx_bits *x_out, sfx_bits *y_out) {
-    const u128 M0 = ((u128)0x5555555555555555ULL << 64) | 0x5555555555555555ULL;
-    const u128 M1 = ((u128)0x3333333333333333ULL << 64) | 0x3333333333333333ULL;
-    const u128 M2 = ((u128)0x0F0F0F0F0F0F0F0FULL << 64) | 0x0F0F0F0F0F0F0F0FULL;
-    const u128 M3 = ((u128)0x00FF00FF00FF00FFULL << 64) | 0x00FF00FF00FF00FFULL;
-    const u128 M4 = ((u128)0x0000FFFF0000FFFFULL << 64) | 0x0000FFFF0000FFFFULL;
-    const u128 M5 = ((u128)0x00000000FFFFFFFFULL << 64) | 0x00000000FFFFFFFFULL;
-    const u128 M6 = (u128)0xFFFFFFFFFFFFFFFFULL;
-
-    u128 x = (b.bits >> 1) & M0;
-    u128 y = b.bits & M0;
-    x = (x | (x >> 1)) & M1;
-    x = (x | (x >> 2)) & M2;
-    x = (x | (x >> 4)) & M3;
-    x = (x | (x >> 8)) & M4;
-    x = (x | (x >> 16)) & M5;
-    x = (x | (x >> 32)) & M6;
-    y = (y | (y >> 1)) & M1;
-    y = (y | (y >> 2)) & M2;
-    y = (y | (y >> 4)) & M3;
-    y = (y | (y >> 8)) & M4;
-    y = (y | (y >> 16)) & M5;
-    y = (y | (y >> 32)) & M6;
-
-    unsigned int x_len = b.len / 2;
-    *x_out = sfx_new(x, x_len);
-    *y_out = sfx_new(y, b.len - x_len);
+    uint64_t lo = sfx_u64(b), hi = (uint64_t)(b.bits >> 64);
+    *x_out = {(uint64_t(sfx_even(hi >> 1)) << 32) | sfx_even(lo >> 1), b.len / 2};
+    *y_out = {(uint64_t(sfx_even(hi)) << 32) | sfx_even(lo), b.len - b.len / 2};
 }
 
 __device__ __forceinline__ void sfx_split(sfx_bits b,
@@ -139,10 +122,9 @@ __device__ __forceinline__ unsigned long long sfx_offset_scale(sfx_bits y, unsig
     return 1ULL << (8u * (sfx_u64(y) & (8u - bytes)));
 }
 
-static_assert(SUFFIXES == 66, "sfx_eval must handle every Suffixes variant");
+static_assert(SUFFIXES == 66, "sfx_value must handle every Suffixes variant");
 
-// Duplicating the switch in each unrolled slot spills registers on SM75.
-__device__ __noinline__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b,
+__device__ __forceinline__ unsigned long long sfx_value(unsigned int suffix, sfx_bits b,
                                                     sfx_bits x, sfx_bits y) {
     const Suffix op = Suffix(suffix);
     switch (op) {
@@ -340,5 +322,10 @@ __device__ __noinline__ unsigned long long sfx_eval(unsigned int suffix, sfx_bit
         default:
             return 0ULL;
     }
+}
+
+// Duplicating the dynamic switch in each unrolled slot spills registers on SM75.
+__device__ __noinline__ uint64_t sfx_eval(unsigned op, sfx_bits b, sfx_bits x, sfx_bits y) {
+    return sfx_value(op,b,x,y);
 }
 }

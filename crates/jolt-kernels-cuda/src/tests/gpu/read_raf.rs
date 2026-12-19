@@ -18,7 +18,10 @@ use crate::{CudaBackend, CudaConfig, Policy, ReadRaf, Scalar};
 
 #[test]
 fn read_raf_matches_reference_across_partial_and_empty_shards() {
-    check_read_raf(11, &[(4, 2021), (8, 963), (16, 1025)]);
+    check_read_raf(
+        11,
+        &[(4, 2021, 1), (8, 963, 0), (8, 1023, 1), (16, 1025, 1)],
+    );
 }
 
 #[test]
@@ -26,10 +29,10 @@ fn read_raf_tables_deferred_to_width_64_match_reference() {
     // 512-row tables store at prefix width 64 for 2^15 cycles per worker,
     // then take one dense bind on the device.
     cap_dense_rows(512);
-    check_read_raf(16, &[(8, (1 << 15) + 9731)]);
+    check_read_raf(16, &[(8, (1 << 15) + 9731, 0)]);
 }
 
-fn check_read_raf(log_t: usize, cases: &[(usize, usize)]) {
+fn check_read_raf(log_t: usize, cases: &[(usize, usize, u64)]) {
     let backend = CudaBackend::new(CudaConfig {
         devices: vec![0, 0],
         policy: Policy::Strict,
@@ -37,13 +40,21 @@ fn check_read_raf(log_t: usize, cases: &[(usize, usize)]) {
     })
     .unwrap();
     let slot = backend.slot(ReadRaf, Box::new(ReferenceBackend));
-    for &(columns, live) in cases {
+    for &(columns, live, last) in cases {
         let rows = Kind::ALL
             .iter()
             .cycle()
             .take(live)
             .enumerate()
             .map(|(i, &kind)| {
+                // Keep complete warps in the five-factor case, then end a
+                // zero run just before an all-ones upper byte.
+                if i < 256 {
+                    return instruction_row(Kind::VirtualPow2I, 0, (i % 64) as i128);
+                }
+                if i == 256 {
+                    return instruction_row(Kind::MUL, 257, 0);
+                }
                 let right = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 // The shift and rotation tables decompose only on thermometer masks, and the
                 // W shifts only on word-sized ones.
@@ -65,7 +76,7 @@ fn check_read_raf(log_t: usize, cases: &[(usize, usize)]) {
         let witness = trace_backend(log_t, rows, Default::default());
         let tau: Vec<_> = (0..log_t)
             .rev()
-            .map(|i| Scalar::from_u64(33 * i as u64 + u64::from(columns != 8)))
+            .map(|i| Scalar::from_u64(33 * i as u64 + last))
             .collect();
         let evaluate = |id| {
             let table =

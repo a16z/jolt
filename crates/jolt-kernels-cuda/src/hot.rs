@@ -1,10 +1,10 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
+use crate::resident::CycleRows;
 use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
 use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Stream, Violation};
 use jolt_kernels::KernelError;
-use jolt_riscv::JoltTraceRow;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::LookupKernels;
@@ -179,13 +179,13 @@ impl HotWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &CycleRows,
         kernels: &LookupKernels,
         ram: &mut RamWorker,
         domain: Domain,
     ) -> Result<bool, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         let (mut pc, has_pc) = match self.0.remove(&id) {
             Some(State::Ready(hot)) => {
                 let valid = hot.domain == domain && hot.len() == live;
@@ -216,7 +216,7 @@ impl HotWorker {
                 kernels.hot_rows.launch(
                     stream,
                     Grid::new(n.div_ceil(THREADS), THREADS),
-                    rows,
+                    rows.full()?,
                     n,
                     domain.bytecode as u64,
                     domain.lowest,

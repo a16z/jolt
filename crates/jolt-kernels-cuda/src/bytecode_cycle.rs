@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Stream, Violation};
+use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Stream, Violation};
 use jolt_field::{One, Zero};
 use jolt_kernels::__device::{BytecodeCycleInput, BytecodeCycleScanner, BytecodeCycleStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage6b::bytecode_read_raf::BytecodeReadRafCycle;
 use jolt_witness::JoltWitnessPlane;
@@ -14,7 +13,7 @@ use crate::bytecode::{extend_factors, split, BytecodeWorker, STAGES};
 use crate::hot::{Hot, HotSource};
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, BYTECODE_BYTES, GATHER_PAIRS};
 use crate::prefix::dimension;
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{CycleRows, ResidentTrace, Runtime};
 use crate::rounds::{dense_rows, download, upload, Buffer, THREADS};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -281,7 +280,7 @@ impl BytecodeWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &CycleRows,
         hot: &Hot,
         kernels: &Kernels,
         request: CycleRequest,
@@ -303,7 +302,7 @@ impl BytecodeWorker {
                 if layout.shape().instruction != 0
                     || layout.shape().ram != 0
                     || hot.len() > local
-                    || hot.len() != rows.len() / size_of::<JoltTraceRow>()
+                    || hot.len() != rows.len()
                     || !(1..=BYTECODE_MAX_DEGREE).contains(&degree)
                     || !width.is_power_of_two()
                     || width > local
@@ -387,9 +386,14 @@ impl BytecodeWorker {
                     {
                         return Err(invalid());
                     }
+                    let (rows, projected) = match rows {
+                        CycleRows::Full(rows) => (rows, false),
+                        CycleRows::Updates(updates) => (updates, true),
+                    };
                     let writes = u32::from(materialize)
                         | (u32::from(cache) << 1)
-                        | (u32::from(factors.cached_inc) << 2);
+                        | (u32::from(factors.cached_inc) << 2)
+                        | (u32::from(projected) << 3);
                     // SAFETY: Tables::step checks both selector strides. Only
                     // live rows supply increments. Factors cover len rows with
                     // span weights apiece. Cache writes and selector writes
@@ -471,12 +475,14 @@ impl BytecodeWorker {
 
 #[cfg(test)]
 mod tests {
+    use jolt_riscv::JoltTraceRow;
+
     use super::*;
     use crate::ra::{CudaInstructionRa, CudaRamRaVirtualization};
 
-    /// A 2^28-cycle shard's stage 6b cycle tables, hot cache and resident
-    /// trace must leave 3 GiB of a 32 GiB device for the context and the
-    /// buffers no plan counts.
+    /// A 2^28-cycle shard's stage 6b cycle tables, hot cache and retained
+    /// trace rows must leave 3 GiB of a 32 GiB device for the context and
+    /// the buffers no plan counts.
     #[test]
     fn full_shard_cycle_tables_fit_alongside_the_hot_cache() -> Result<(), Decline> {
         let log_t = 28;
@@ -496,7 +502,12 @@ mod tests {
             + crate::ra::cycle_fields::<CudaInstructionRa>(shape(all.instruction, 0, 0), log_t, 1)?
             + crate::ra::cycle_fields::<CudaRamRaVirtualization>(shape(0, 0, all.ram), log_t, 1)?;
         let cache = HotSource::Both.cache_bytes(local, false, false);
-        let retained = local * size_of::<JoltTraceRow>();
+        let projected = CycleRows::project(local, true);
+        let retained = if projected {
+            CycleRows::update_bytes(true, local)
+        } else {
+            local * size_of::<JoltTraceRow>()
+        };
         assert!(fields * FIELD + cache + retained <= 29 << 30);
         Ok(())
     }

@@ -12,11 +12,19 @@ pub(crate) type Kernels = OneHotKernels<Scalar>;
 pub(crate) const GATHER_PAIRS: usize = 32;
 const GATHER_ROWS: usize = 2 * GATHER_PAIRS;
 
-// All four dense selector sets can be live together. Allocate the largest
-// share to Booleanity, which covers the other three members' columns.
-pub(crate) const BOOLEANITY_BYTES: usize = 2048 << 20;
+// With 4-bit selectors on a 2^28 shard these budgets write Booleanity
+// at width 64 and instruction RA at width 32, including the bind target.
+pub(crate) const BOOLEANITY_BYTES: usize = if cfg!(feature = "akita") {
+    5 << 30
+} else {
+    2 << 30
+};
 pub(crate) const BYTECODE_BYTES: usize = 1536 << 20;
-pub(crate) const INSTRUCTION_BYTES: usize = 1536 << 20;
+pub(crate) const INSTRUCTION_BYTES: usize = if cfg!(feature = "akita") {
+    6 << 30
+} else {
+    1536 << 20
+};
 pub(crate) const RAM_BYTES: usize = 1024 << 20;
 
 impl Kernels {
@@ -104,12 +112,27 @@ impl Layout {
         self.shape.columns() << self.shape.bits
     }
 
+    fn lookup_nibbles(self) -> bool {
+        self.shape.bits == 4 && self.shape.instruction == 32
+    }
+
+    // A fused bind still needs ordinary branches.
+    fn octets(self) -> bool {
+        self.lookup_nibbles()
+            && (8..=64).contains(&self.width)
+            && self.rows * self.width == self.local
+    }
+
+    fn branches(self) -> usize {
+        self.base() * self.width
+    }
+
     pub fn dense_fields(self) -> usize {
         (self.rows + self.rows / 2) * self.shape.columns()
     }
 
     pub fn fields(self) -> usize {
-        self.base() * self.width + self.dense_fields()
+        self.branches() + self.dense_fields()
     }
 }
 
@@ -134,19 +157,42 @@ fn mismatch(from: usize, to: usize) -> CudaError {
     }
 }
 
+impl Step {
+    pub fn tiled(&self) -> bool {
+        self.mode == SelectorMode::OctetLazy as u32
+            || self.mode == SelectorMode::OctetMaterialize as u32
+    }
+
+    pub fn grid(&self, pairs: usize) -> Result<(u32, u32), CudaError> {
+        let pairs = dimension(pairs)?;
+        if self.tiled() {
+            let threads = 256;
+            let pairs_per_block = threads * 8 / (2 * self.width);
+            Ok((pairs.div_ceil(pairs_per_block), threads))
+        } else {
+            Ok((pairs.div_ceil(THREADS), THREADS))
+        }
+    }
+}
+
 impl Tables {
+    pub fn can_tabulate_pairs(&self, fields: usize) -> bool {
+        self.len == self.layout.local && self.layout.lookup_nibbles() && self.dst.len() >= fields
+    }
+
     pub fn new(stream: Stream<'_>, layout: Layout, tables: &[Scalar]) -> Result<Self, CudaError> {
         let base = layout.base();
         if tables.len() != base {
             return Err(mismatch(tables.len(), base));
         }
-        let mut branches = Buffer::alloc(stream, base * layout.width)?;
+        let mut branches = Buffer::alloc(stream, layout.branches())?;
         let bits: Vec<_> = tables.iter().copied().map(AbiType::to_device).collect();
         branches.copy_in(stream, 0, &bits)?;
         let fields = layout.shape.columns() * layout.rows;
+        let src = Buffer::alloc(stream, fields / 2)?;
         Ok(Self {
             branches,
-            src: Buffer::alloc(stream, fields / 2)?,
+            src,
             dst: Buffer::alloc(stream, fields)?,
             layout,
             len: 0,
@@ -183,24 +229,30 @@ impl Tables {
             width /= 2;
             SelectorMode::Fused
         } else {
+            let octets = layout.octets() && width >= 8;
             if width > 1 {
-                let n = dimension(layout.base() * (width / 2))?;
-                // SAFETY: width <= layout.width. The initialized first half
-                // expands into the second half at offset n, in stream order.
+                let table = &mut self.branches;
+                let n = layout.base() * (width / 2);
+                if 2 * n > table.len() {
+                    return Err(mismatch(table.len(), 2 * n));
+                }
+                let n = dimension(n)?;
+                // SAFETY: The initialized half doubles in stream order.
                 unsafe {
                     kernels.one_hot_double.launch(
                         stream,
                         Grid::new(n.div_ceil(THREADS), THREADS),
-                        &mut self.branches,
+                        table,
                         n,
                         r,
                     )?;
                 }
             }
-            if self.len == layout.rows {
-                SelectorMode::Materialize
-            } else {
-                SelectorMode::Lazy
+            match (octets, self.len == layout.rows) {
+                (true, false) => SelectorMode::OctetLazy,
+                (true, true) => SelectorMode::OctetMaterialize,
+                (false, false) => SelectorMode::Lazy,
+                (false, true) => SelectorMode::Materialize,
             }
         };
         Ok(Step {
