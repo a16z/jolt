@@ -104,7 +104,8 @@ pub fn trace(
         trusted_advice,
         memory_config,
         advice_tape,
-    );
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     // The returned iterator must observe the pristine pre-execution state:
     // the streaming-commitment prover re-executes the program from it.
     let lazy_trace_iter = LazyTraceIterator::new(CheckpointingTracer::new(emulator.clone()));
@@ -212,7 +213,8 @@ pub fn execute(
         trusted_advice,
         memory_config,
         advice_tape,
-    );
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     while emulator.get_cpu().halted().is_none() && !emulator.get_cpu().has_stalled() {
         let rows = emulator.get_cpu().trace_len;
         emulator.tick(None);
@@ -277,7 +279,7 @@ pub fn trace_lazy(
     memory_config: &MemoryConfig,
     advice_tape: Option<AdviceTape>,
 ) -> LazyTraceIterator {
-    LazyTraceIterator::new(CheckpointingTracer::new(create_emulator(
+    let emulator = create_emulator(
         elf_contents,
         elf_path,
         inputs,
@@ -285,7 +287,9 @@ pub fn trace_lazy(
         trusted_advice,
         memory_config,
         advice_tape,
-    )))
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    LazyTraceIterator::new(CheckpointingTracer::new(emulator))
 }
 
 #[tracing::instrument(skip_all)]
@@ -362,6 +366,7 @@ fn setup_emulator(
         memory_config,
         None,
     )
+    .unwrap_or_else(|error| panic!("{error}"))
 }
 
 #[tracing::instrument(skip_all)]
@@ -370,6 +375,13 @@ fn setup_emulator(
 ///
 /// Public seam for drivers that need to tick the emulator themselves
 /// (mode-equivalence gates, two-pass parallel tracing).
+///
+/// Returns [`TraceError::MemoryLayout`] when the I/O does not fit the layout,
+/// and the errors of [`Emulator::protect_code`].
+///
+/// # Panics
+///
+/// [`Emulator::setup_program`] still panics on an ELF it cannot load.
 pub fn create_emulator(
     elf_contents: &[u8],
     elf_path: Option<&PathBuf>,
@@ -378,7 +390,7 @@ pub fn create_emulator(
     trusted_advice: &[u8],
     memory_config: &MemoryConfig,
     advice_tape: Option<AdviceTape>,
-) -> Emulator {
+) -> Result<Emulator, TraceError> {
     let term = DefaultTerminal::default();
     let mut emulator = Emulator::new(Box::new(term));
     if let Some(tape) = advice_tape {
@@ -386,15 +398,14 @@ pub fn create_emulator(
     }
 
     let jolt_device =
-        JoltDevice::try_with_io(memory_config, inputs, trusted_advice, untrusted_advice)
-            .unwrap_or_else(|error| panic!("{error}"));
+        JoltDevice::try_with_io(memory_config, inputs, trusted_advice, untrusted_advice)?;
     emulator.get_mut_cpu().get_mut_mmu().jolt_device = Some(jolt_device);
     if let Some(elf_path) = elf_path {
         emulator.set_elf_path(elf_path);
     }
     emulator.setup_program(elf_contents);
-    emulator.protect_code(elf_contents);
-    emulator
+    emulator.protect_code(elf_contents)?;
+    Ok(emulator)
 }
 
 pub trait LazyTracer {
@@ -761,7 +772,7 @@ pub(crate) mod test_utils {
 mod tests {
     use super::*;
     use crate::test_utils::build_muldiv_guest;
-    use common::jolt_device::MemoryConfig;
+    use common::jolt_device::{MemoryConfig, MemoryLayoutError};
     use jolt_riscv::JOLT_SUCCESS_WORD;
 
     fn minimal_elf() -> Vec<u8> {
@@ -795,40 +806,76 @@ mod tests {
         decode(&minimal_elf32());
     }
 
+    fn io_setup_error(
+        inputs: &[u8],
+        untrusted_advice: &[u8],
+        trusted_advice: &[u8],
+        memory_config: &MemoryConfig,
+    ) -> MemoryLayoutError {
+        match create_emulator(
+            &minimal_elf(),
+            None,
+            inputs,
+            untrusted_advice,
+            trusted_advice,
+            memory_config,
+            None,
+        ) {
+            Err(TraceError::MemoryLayout(error)) => error,
+            Err(error) => panic!("expected a memory layout error, got {error}"),
+            Ok(_) => panic!("expected a memory layout error, got an emulator"),
+        }
+    }
+
     #[test]
-    #[should_panic(expected = "Trusted advice too long")]
-    fn panics_when_trusted_advice_exceeds_max() {
-        let elf = minimal_elf();
+    fn rejects_trusted_advice_over_max() {
         let memory_config = MemoryConfig {
             program_size: Some(1024),
             max_trusted_advice_size: 2048,
             ..Default::default()
         };
-        let _ = setup_emulator(&elf, b"[]", &[], &[0u8; 4096], &memory_config);
+        assert_eq!(
+            io_setup_error(b"[]", &[], &[0u8; 4096], &memory_config),
+            MemoryLayoutError::IoTooLong {
+                region: "Trusted advice",
+                len: 4096,
+                max: 2048,
+            }
+        );
     }
 
     #[test]
-    #[should_panic(expected = "Input too long")]
-    fn panics_when_input_exceeds_max() {
-        let elf = minimal_elf();
+    fn rejects_input_over_max() {
         let memory_config = MemoryConfig {
             program_size: Some(1024),
             max_input_size: 64,
             ..Default::default()
         };
-        let _ = setup_emulator(&elf, &[0u8; 128], &[], &[], &memory_config);
+        assert_eq!(
+            io_setup_error(&[0u8; 128], &[], &[], &memory_config),
+            MemoryLayoutError::IoTooLong {
+                region: "Input",
+                len: 128,
+                max: 64,
+            }
+        );
     }
 
     #[test]
-    #[should_panic(expected = "Untrusted advice too long")]
-    fn panics_when_untrusted_advice_exceeds_max() {
-        let elf = minimal_elf();
+    fn rejects_untrusted_advice_over_max() {
         let memory_config = MemoryConfig {
             program_size: Some(1024),
             max_untrusted_advice_size: 128,
             ..Default::default()
         };
-        let _ = setup_emulator(&elf, b"[]", &[0u8; 256], &[], &memory_config);
+        assert_eq!(
+            io_setup_error(b"[]", &[0u8; 256], &[], &memory_config),
+            MemoryLayoutError::IoTooLong {
+                region: "Untrusted advice",
+                len: 256,
+                max: 128,
+            }
+        );
     }
 
     const INPUTS: [u8; 6] = [0xbd, 0xaa, 0xde, 0x5, 0x11, 0x5c];
@@ -886,7 +933,8 @@ mod tests {
         let config = tiny_guest_config(&elf);
         let (lazy, eager, _, _, _) = trace(&elf, None, &[], &[], &[], &config, None);
         assert_eq!(lazy.collect::<Vec<_>>(), eager);
-        let emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+        let emulator =
+            create_emulator(&elf, None, &[], &[], &[], &config, None).expect("emulator setup");
         let (parallel, _) = parallel::run_two_pass(
             emulator,
             &TwoPassConfig {
@@ -916,7 +964,8 @@ mod tests {
             StrtabOrder::GnuLd,
         );
         let config = tiny_guest_config(&elf);
-        let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+        let mut emulator =
+            create_emulator(&elf, None, &[], &[], &[], &config, None).expect("emulator setup");
         emulator.tick(None);
         emulator.tick(None);
         let checkpoint = ChunkCheckpoint::capture(&emulator);
@@ -941,7 +990,8 @@ mod tests {
             StrtabOrder::GnuLd,
         );
         let config = tiny_guest_config(&elf);
-        let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+        let mut emulator =
+            create_emulator(&elf, None, &[], &[], &[], &config, None).expect("emulator setup");
         emulator.tick(None);
         emulator.tick(None);
         let checkpoint = ChunkCheckpoint::capture(&emulator);
@@ -962,7 +1012,8 @@ mod tests {
         let config = tiny_guest_config(&elf);
         for region in 0..4 {
             for changed in [false, true] {
-                let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+                let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None)
+                    .expect("emulator setup");
                 let layout = &emulator
                     .get_cpu()
                     .mmu
@@ -1017,7 +1068,8 @@ mod tests {
                 let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
                 let config = tiny_guest_config(&elf);
                 for canary in [false, true] {
-                    let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+                    let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None)
+                        .expect("emulator setup");
                     let address = if canary {
                         emulator
                             .get_cpu()

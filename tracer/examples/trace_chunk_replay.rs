@@ -54,15 +54,10 @@ fn run_case(guest: &str, input: &[u8], chunk_ticks: usize) -> Result<(usize, usi
     let (_, serial_rows, serial_memory, serial_device, _) =
         tracer::trace(&elf, None, input, &[], &[], &memory_config, None);
 
-    let mut pass1 = PassOne::new(tracer::create_emulator(
-        &elf,
-        None,
-        input,
-        &[],
-        &[],
-        &memory_config,
-        None,
-    ));
+    let mut pass1 = PassOne::new(
+        tracer::create_emulator(&elf, None, input, &[], &[], &memory_config, None)
+            .map_err(|error| error.to_string())?,
+    );
     let mut pool = SnapshotPool::new();
     let mut worker = ChunkWorker::new(pass1.emulator());
     let mut replayed: Vec<Cycle> = Vec::new();

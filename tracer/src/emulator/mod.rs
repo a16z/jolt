@@ -255,7 +255,7 @@ impl Emulator {
     /// * `data` Program binary
     #[expect(
         clippy::expect_used,
-        reason = "like protect_code, setup has no error path: a Jolt guest's missing device is a caller bug"
+        reason = "setup has no error path yet: a Jolt guest's missing device is a caller bug"
     )]
     pub fn setup_program(&mut self, data: &[u8]) {
         let analyzer = ElfAnalyzer::new(data);
@@ -368,13 +368,19 @@ impl Emulator {
     /// faults, and so does a fetch at an address that starts no decoded source
     /// instruction. Install the `JoltDevice` first, since its `lowest_address`
     /// anchors the word indices.
+    ///
+    /// Returns [`TraceError::Program`] when jolt-program rejects the ELF and
+    /// [`TraceError::Preprocessing`] when its code region is invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no `JoltDevice` is attached.
     #[expect(
         clippy::expect_used,
-        reason = "no error path, like create_emulator on over-long I/O: it panics without a JoltDevice or on a program image jolt-program rejects"
+        reason = "a missing JoltDevice is a caller bug, not a guest fault"
     )]
-    pub fn protect_code(&mut self, elf_contents: &[u8]) {
-        let image = jolt_program::image::decode_elf(elf_contents, GUEST_PROFILE)
-            .expect("program ELF decoding failed");
+    pub fn protect_code(&mut self, elf_contents: &[u8]) -> Result<(), TraceError> {
+        let image = jolt_program::image::decode_elf(elf_contents, GUEST_PROFILE)?;
         let mmu = self.cpu.get_mut_mmu();
         let jolt_device = mmu.jolt_device.as_ref().expect("JoltDevice not set");
         let sources: Vec<(u64, bool)> = image
@@ -385,10 +391,11 @@ impl Emulator {
                 (row.address as u64, row.is_compressed)
             })
             .collect();
-        mmu.code_guard = Some(
-            CodeGuard::new(&sources, jolt_device.memory_layout.get_lowest_address())
-                .expect("decoded code region is valid"),
-        );
+        mmu.code_guard = Some(CodeGuard::new(
+            &sources,
+            jolt_device.memory_layout.get_lowest_address(),
+        )?);
+        Ok(())
     }
 
     pub fn get_cpu(&self) -> &Cpu {
@@ -635,6 +642,20 @@ mod tests {
             run(&halt_with_wide_code, 1 << 47),
             (1, 0x0001_0000_0000_0001)
         );
+    }
+
+    #[test]
+    fn protect_code_returns_an_error_for_an_undecodable_elf() {
+        let mut emulator = Emulator::new(Box::new(DefaultTerminal::default()));
+        emulator.get_mut_cpu().get_mut_mmu().jolt_device = Some(JoltDevice::new(&MemoryConfig {
+            program_size: Some(1024),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            emulator.protect_code(b"definitely not an elf"),
+            Err(TraceError::Program(_))
+        ));
+        assert!(emulator.get_cpu().mmu.code_guard.is_none());
     }
 
     #[test]

@@ -101,7 +101,8 @@ fn copy_runtime_guest(std: bool) -> (Vec<u8>, u64, Emulator) {
         program_size: Some(program_size),
         ..MemoryConfig::default()
     };
-    let emulator = tracer::create_emulator(&elf, None, &[], &[], &[], &config, None);
+    let emulator =
+        tracer::create_emulator(&elf, None, &[], &[], &[], &config, None).expect("emulator setup");
     (elf, program_size, emulator)
 }
 
