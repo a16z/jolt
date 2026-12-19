@@ -146,8 +146,9 @@ capability floor, admission policy and campaign instructions.
 
 ## Building and launching kernels
 
-`jolt-cuda-build` compiles one fatbin per `.cu` file. This crate enables it
-only with `gpu-tests`; otherwise it writes empty fatbins and never runs nvcc.
+`jolt-cuda-build` compiles one fatbin per `.cu` file, running up to Cargo's
+job count of nvcc processes at once. This crate enables it only with
+`gpu-tests`; otherwise it writes empty fatbins and never runs nvcc.
 Only the device tests and the latency example embed the test images. Build
 scripts of dependent crates get this crate's header directory, `include/`,
 as `DEP_JOLT_CUDA_INCLUDE`.
