@@ -13,14 +13,14 @@ __device__ uint64_t spread(uint32_t word) {
 }
 }
 
-extern "C" __global__ void lookup_rows(const uint8_t *bytes, unsigned live,
-                                      const uint8_t *tags, uint64_t *bits,
+extern "C" __global__ void lookup_rows(const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,
+                                      unsigned live, const uint8_t *tags, uint64_t *bits,
                                       uint8_t *flags, uint64_t *meta, uint32_t *pc) {
     const uint64_t j = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t mask = 0;
     uint32_t high = 0;
     if (j < live) {
-        const auto &row = reinterpret_cast<const jolt::TraceRow *>(bytes)[j];
+        const auto &row = jolt::TraceRows{slots, ids, tails}[j];
         pc[j] = high = row.pc();
         const auto op = jolt::operands(row);
         const uint8_t flag = tags[uint16_t(row.tag())];
@@ -47,12 +47,13 @@ extern "C" __global__ void lookup_rows(const uint8_t *bytes, unsigned live,
     }
 }
 
-extern "C" __global__ void hot_rows(const uint8_t *bytes, unsigned live, uint64_t bytecode,
-                                   uint64_t lowest, unsigned words, unsigned has_pc,
-                                   unsigned has_ram, uint32_t *pc, uint32_t *ram, unsigned *invalid) {
+extern "C" __global__ void hot_rows(const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,
+                                   unsigned live, uint64_t bytecode, uint64_t lowest,
+                                   unsigned words, unsigned has_pc, unsigned has_ram,
+                                   uint32_t *pc, uint32_t *ram, unsigned *invalid) {
     const uint64_t j = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (j >= live) return;
-    const auto &row = reinterpret_cast<const jolt::TraceRow *>(bytes)[j];
+    const auto &row = jolt::TraceRows{slots, ids, tails}[j];
     if (!has_pc) {
         pc[j] = row.pc();
         if (row.pc() >= bytecode) atomicOr(invalid, 1);

@@ -1,11 +1,10 @@
 use std::fmt::Debug;
-use std::num::NonZeroUsize;
 use std::thread;
 
 use jolt_cuda::launch::Argument;
 use jolt_cuda::{
     Context, ContextOptions, CudaError, DeviceBuffer, DevicePtr, ErrorClass, Fence, Lane,
-    PinnedBuffer, Staging, TransferTally, Violation,
+    PinnedBuffer, TransferTally, Violation,
 };
 
 use super::support::device;
@@ -128,45 +127,6 @@ fn device_copies_round_trip() {
     let mut copy = DeviceBuffer::<u64>::alloc(stream, LEN).unwrap();
     copy.copy_from(stream, &source).unwrap();
     assert_same(&read(&copy, &context), &values, "device copy");
-}
-
-/// Sources shorter than a stage, one byte either side of whole stages, and
-/// many stages with a remainder, written at an offset that leaves the stage
-/// boundaries unaligned with the buffer's. Each staged copy starts behind
-/// [`occupy`], so from the third stage on the host comes back to a half
-/// while the copy that last read it is still queued.
-#[test]
-fn staged_copies_round_trip_at_lengths_off_the_stage() {
-    // Exercise parallel fills with a partial cache line at the end.
-    const STAGE: usize = (1 << 20) + 3;
-    const OFFSET: usize = 3;
-    let context = context(&ContextOptions::default());
-    let stream = context.stream(Lane::Transfer);
-    let mut staging = Staging::new(&context, NonZeroUsize::new(STAGE).unwrap()).unwrap();
-    for len in [
-        0,
-        1,
-        STAGE - 1,
-        STAGE,
-        STAGE + 1,
-        2 * STAGE - 1,
-        2 * STAGE + 1,
-        10 * STAGE + 17,
-    ] {
-        let words = values(len.div_ceil(size_of::<u64>()), len as u64);
-        let source = &bytemuck::cast_slice::<_, u8>(&words)[..len];
-        let mut buffer = DeviceBuffer::<u8>::alloc(stream, OFFSET + len).unwrap();
-        buffer.copy_in(stream, 0, &vec![0; OFFSET + len]).unwrap();
-        let _busy = occupy(&context, Lane::Transfer);
-        buffer
-            .copy_in_staged(stream, OFFSET, source, &mut staging)
-            .unwrap();
-
-        let mut back = vec![0xFF; OFFSET + len];
-        buffer.copy_out(stream, 0, &mut back).unwrap();
-        assert_eq!(back[..OFFSET], [0; OFFSET], "len {len}");
-        assert_same(&back[OFFSET..], source, &format!("len {len}"));
-    }
 }
 
 /// After the buffer is allocated on the transfer lane and handed to the
@@ -293,9 +253,6 @@ fn a_use_off_the_owning_lane_is_a_fault_and_enqueues_nothing() {
     buffer.copy_in(compute, 0, &first).unwrap();
     let mut on_transfer = DeviceBuffer::<u64>::alloc(transfer, LEN).unwrap();
     on_transfer.copy_in(transfer, 0, &second).unwrap();
-    let stage = NonZeroUsize::new(4096).unwrap();
-    let mut staging = Staging::new(&context, stage).unwrap();
-    let mut other_staging = Staging::new(&other, stage).unwrap();
     let tally = context.transfers();
 
     let wrong_lane = Violation::WrongLane {
@@ -304,10 +261,6 @@ fn a_use_off_the_owning_lane_is_a_fault_and_enqueues_nothing() {
     };
     let mut host = vec![0; LEN];
     assert_eq!(violation(buffer.copy_in(transfer, 0, &second)), wrong_lane);
-    assert_eq!(
-        violation(buffer.copy_in_staged(transfer, 0, &second, &mut staging)),
-        wrong_lane
-    );
     assert_eq!(
         violation(buffer.copy_out(transfer, 0, &mut host)),
         wrong_lane
@@ -321,10 +274,6 @@ fn a_use_off_the_owning_lane_is_a_fault_and_enqueues_nothing() {
     );
     assert_eq!(
         violation(buffer.copy_in(other.stream(Lane::Compute), 0, &second)),
-        Violation::OtherContext
-    );
-    assert_eq!(
-        violation(buffer.copy_in_staged(compute, 0, &second, &mut other_staging)),
         Violation::OtherContext
     );
 
@@ -343,7 +292,6 @@ fn copies_out_of_range_are_faults_and_enqueue_nothing() {
     let mut buffer = DeviceBuffer::<u64>::alloc(stream, LEN).unwrap();
     buffer.copy_in(stream, 0, &first).unwrap();
     let shorter = DeviceBuffer::<u64>::alloc(stream, LEN - 1).unwrap();
-    let mut staging = Staging::new(&context, NonZeroUsize::new(4096).unwrap()).unwrap();
     let tail = values(2, 12);
     let mut host = [0; 2];
 
@@ -353,16 +301,6 @@ fn copies_out_of_range_are_faults_and_enqueue_nothing() {
         capacity: LEN * 8,
     };
     assert_eq!(violation(buffer.copy_in(stream, LEN - 1, &tail)), past_end);
-    // Two stages, of which only the second runs past the end, so the
-    // first would be copied if the range were checked stage by stage.
-    assert_eq!(
-        violation(buffer.copy_in_staged(stream, LEN - 600, &values(1000, 13), &mut staging)),
-        Violation::OutOfBounds {
-            offset: (LEN - 600) * 8,
-            len: 8000,
-            capacity: LEN * 8,
-        }
-    );
     assert_eq!(
         violation(buffer.copy_out(stream, LEN - 1, &mut host)),
         past_end
@@ -397,9 +335,7 @@ fn empty_buffers_hold_no_memory() {
     let stream = context.stream(Lane::Compute);
     let mut empty = DeviceBuffer::<u64>::alloc(stream, 0).unwrap();
     let other = DeviceBuffer::<u64>::alloc(stream, 0).unwrap();
-    let mut staging = Staging::new(&context, NonZeroUsize::new(4096).unwrap()).unwrap();
     empty.copy_in(stream, 0, &[]).unwrap();
-    empty.copy_in_staged(stream, 0, &[], &mut staging).unwrap();
     empty.copy_out(stream, 0, &mut []).unwrap();
     empty.copy_from(stream, &other).unwrap();
 
@@ -417,10 +353,6 @@ fn empty_buffers_hold_no_memory() {
         capacity: 0,
     };
     assert_eq!(violation(empty.copy_out(stream, 1, &mut [])), past_end);
-    assert_eq!(
-        violation(empty.copy_in_staged(stream, 1, &[], &mut staging)),
-        past_end
-    );
     assert!(PinnedBuffer::<u64>::zeroed(&context, 0).unwrap().is_empty());
 }
 
@@ -446,11 +378,8 @@ fn transfers_count_completed_host_copies() {
     assert_eq!(context.transfers(), TransferTally::default());
     let mut buffer = DeviceBuffer::<u64>::alloc(stream, 1000).unwrap();
     let mut copy = DeviceBuffer::<u64>::alloc(stream, 1000).unwrap();
-    let mut staging = Staging::new(&context, NonZeroUsize::new(4096).unwrap()).unwrap();
     buffer.copy_in(stream, 0, &values(1000, 13)).unwrap();
-    buffer
-        .copy_in_staged(stream, 0, &values(700, 14), &mut staging)
-        .unwrap();
+    buffer.copy_in(stream, 0, &values(700, 14)).unwrap();
     copy.copy_from(stream, &buffer).unwrap();
     copy.copy_out(stream, 0, &mut [0; 300]).unwrap();
 

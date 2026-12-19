@@ -24,13 +24,17 @@ pub enum ReadRafCycle<'a, F: JoltField> {
 }
 
 pub enum ReadRafStep<F> {
-    /// q(0), ..., q(number of factors - 1), and the leading coefficient.
-    Samples(Vec<F>),
+    /// q(0) exactly when `need_zero` requests it, then q(1), ...,
+    /// q(number of factors - 1) and the leading coefficient.
+    Samples(Option<F>, Vec<F>),
     /// Combined value followed by the virtual RAs, one column per factor.
     Columns(Vec<Vec<F>>),
 }
 
 pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static {
+    /// The kernel binds `eq` by exactly the cycle challenges it later passes
+    /// to `cycle` as `ReadRafCycle::Bind`, so a scanner may plan every cycle
+    /// round's eq tables here.
     fn start(
         &self,
         point: &[F],
@@ -41,7 +45,7 @@ pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static
         suffix_bits: usize,
         previous: &[F],
     ) -> Result<ReadRafPhase<F>, SumcheckKernelError<F>>;
-    /// q(0) is required only when `need_zero` is set.
+    /// Samples carry q(0) exactly when `need_zero` is set.
     fn cycle(
         &self,
         step: ReadRafCycle<'_, F>,
@@ -94,7 +98,6 @@ pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static
             scanner: self,
             present,
             live,
-            started: false,
             state: State::Address { padding, eq },
         }))
     }
@@ -154,14 +157,13 @@ struct ScannedReadRaf<F: JoltField, S> {
     scanner: S,
     present: u64,
     live: usize,
-    started: bool,
     state: State<F>,
 }
 
 impl<F: JoltField, S: ReadRafScanner<F>> ScannedReadRaf<F, S> {
     fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
         let h = &mut self.inner;
-        let round = h.progress.bound();
+        let round = h.rounds.progress().bound();
         if let State::Address { padding, .. } = &mut self.state {
             if h.bind_address(r) {
                 let phase = round / CHUNK_LEN + 1;
@@ -202,34 +204,15 @@ impl<F: JoltField, S: ReadRafScanner<F>> ScannedReadRaf<F, S> {
             }
             h.cycle_challenges.push(r);
         }
-        h.progress.advance();
+        h.rounds.advance();
         Ok(())
     }
-}
 
-impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
-    for ScannedReadRaf<F, S>
-{
-    fn num_rounds(&self) -> usize {
-        self.inner.progress.total()
-    }
-
-    fn prove_round(
+    fn round_message(
         &mut self,
-        bind: Option<F>,
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round >= self.num_rounds()
-            || round != self.inner.progress.bound() + usize::from(self.started)
-            || bind.is_some() != self.started
-        {
-            return Err(eq_round_error(round).into());
-        }
-        if let Some(r) = bind {
-            self.bind(r)?;
-        }
-        self.started = true;
         let h = &mut self.inner;
         match &self.state {
             State::Address { .. } => return Ok(h.address_message(previous_claim)),
@@ -246,24 +229,26 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
                         digits: &h.v_tables,
                     }
                 };
-                match self
-                    .scanner
-                    .cycle(step, pairs, gruen.linear_evals().0.is_zero())?
-                {
-                    ReadRafStep::Samples(mut samples) if samples.len() == tail.len() + 1 => {
+                let need_zero = gruen.linear_evals().0.is_zero();
+                match self.scanner.cycle(step, pairs, need_zero)? {
+                    ReadRafStep::Samples(zero, mut samples) if samples.len() == tail.len() => {
                         let prefix_pairs =
                             self.live.div_ceil(1usize << (h.cycle_challenges.len() + 1));
                         let mass =
                             eq.suffix_weight(prefix_pairs) * tail.iter().copied().product::<F>();
-                        for v in &mut samples[..tail.len()] {
-                            *v += mass;
+                        let zero = zero.map(|v| v + mass);
+                        if let Some((_, finite)) = samples.split_last_mut() {
+                            for v in finite {
+                                *v += mass;
+                            }
                         }
-                        return Ok(gruen.checked_toom(
-                            &samples[1..],
+                        return gruen.checked_scanned_toom(
+                            &samples,
+                            zero,
                             previous_claim,
                             round,
-                            || samples[0],
-                        )?);
+                            "read-RAF scanner must return q(0) exactly for a singular hint",
+                        );
                     }
                     ReadRafStep::Columns(mut columns)
                         if columns.len() == tail.len()
@@ -293,12 +278,36 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
         }
         Ok(h.cycle_message(round, previous_claim)?)
     }
+}
+
+impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for ScannedReadRaf<F, S>
+{
+    fn num_rounds(&self) -> usize {
+        self.inner.rounds.progress().total()
+    }
+
+    fn prove_round(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.inner.rounds.check_round(bind.is_some(), round)?;
+        if let Some(r) = bind {
+            self.bind(r)?;
+        }
+        let message = self.round_message(round, previous_claim)?;
+        self.inner.rounds.record_message();
+        Ok(message)
+    }
 
     fn finish_rounds(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
-        if !matches!(self.state, State::Host)
-            || self.inner.progress.bound() + 1 != self.num_rounds()
-        {
-            return Err(eq_round_error(self.inner.progress.bound()).into());
+        self.inner.rounds.check_final_bind()?;
+        if !matches!(self.state, State::Host) {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "instruction read-RAF scanner kept its columns through the final bind",
+            });
         }
         self.bind(r)
     }
@@ -311,7 +320,7 @@ impl<F: JoltField, S: ReadRafScanner<F>> SumcheckKernel<F> for ScannedReadRaf<F,
         &mut self,
         _: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<InstructionReadRafOutputClaims<F>, SumcheckKernelError<F>> {
-        self.inner.progress.require_complete()?;
+        self.inner.rounds.progress().require_complete()?;
         let cycle = self
             .inner
             .cycle

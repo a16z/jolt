@@ -1,10 +1,11 @@
-use jolt_cuda::{Context, ContextOptions, Device, DeviceBuffer, Lane};
-use jolt_program::preprocess::JoltProgramPreprocessing;
+use jolt_cuda::{Context, ContextOptions, Device, Lane};
 use jolt_riscv::JoltInstructionKind as Kind;
 use jolt_witness::witnesses::{Extract, InstructionRafFlag, LookupIndex, TableIndex, WitnessEnv};
+use jolt_witness::RowSource;
 
-use super::instruction_row;
+use super::{instruction_row, trace_backend};
 use crate::lookup::LookupWorker;
+use crate::resident::DeviceRows;
 
 #[test]
 fn lookup_indices_and_flags_match_witness_for_all_tags() {
@@ -17,13 +18,14 @@ fn lookup_indices_and_flags_match_witness_for_all_tags() {
             ]
         })
         .collect::<Vec<_>>();
+    let log_t = rows.len().next_power_of_two().ilog2() as usize;
+    let witness = trace_backend(log_t, rows, Default::default());
+    let source = witness.random_access().unwrap();
+    let rows = source.trace().proof_rows();
     let context = Context::new(&Device::open(0).unwrap(), &ContextOptions::default()).unwrap();
     let stream = context.stream(Lane::Compute);
     let mut worker = LookupWorker::load(&context).unwrap();
-    let mut buffer = DeviceBuffer::alloc(stream, size_of_val(rows.as_slice())).unwrap();
-    buffer
-        .copy_in(stream, 0, bytemuck::cast_slice(&rows))
-        .unwrap();
+    let buffer = DeviceRows::upload(&context, &mut None, &source, 0..rows.len()).unwrap();
     let present = worker
         .ensure(&context, 1, &buffer, &mut Default::default())
         .unwrap();
@@ -33,13 +35,7 @@ fn lookup_indices_and_flags_match_witness_for_all_tags() {
     shard.bits.copy_out(stream, 0, &mut bits).unwrap();
     shard.flags.copy_out(stream, 0, &mut flags).unwrap();
 
-    let preprocessing = JoltProgramPreprocessing {
-        bytecode: Default::default(),
-        ram: Default::default(),
-        memory_layout: Default::default(),
-        max_padded_trace_length: rows.len().next_power_of_two(),
-    };
-    let env = WitnessEnv::new(&preprocessing);
+    let env = WitnessEnv::new(&witness.preprocessing);
     let mut tables = 0;
     for ((row, [lo, hi]), flag) in rows.iter().zip(bits.as_chunks::<2>().0).zip(flags) {
         let index = LookupIndex::extract(row, None, &env).unwrap();

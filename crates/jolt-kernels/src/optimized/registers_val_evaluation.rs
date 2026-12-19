@@ -55,7 +55,7 @@ use super::registers_read_write::{RegisterCycleRow, RegisterDestinations, Shared
 use super::support::triple_product_round_evals;
 use super::support::{
     accumulate_triple_product, collect_rows, drop_on_dedicated_thread, fallible_collect_bytes,
-    map_reduce_chunks, pin_derived_term, scan_chunk_size, BundleAccess, BundleStore, RoundProgress,
+    map_reduce_chunks, pin_derived_term, scan_chunk_size, BundleAccess, BundleStore, RoundOrder,
     SplitLt,
 };
 use super::value_scan::{ValueScanner, ValueTail};
@@ -275,7 +275,7 @@ impl<F: JoltField> PrepareKernel<F, RegistersValEvaluation<F>> for OptimizedRegi
         };
 
         Ok(Box::new(ValEvaluationKernel {
-            progress: RoundProgress::new(log_t),
+            rounds: RoundOrder::new(log_t),
             state,
             lt,
         }))
@@ -529,7 +529,7 @@ enum EvalState<F: JoltField> {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(super) struct ValEvaluationKernel<F: JoltField> {
-    progress: RoundProgress,
+    rounds: RoundOrder,
     state: EvalState<F>,
     lt: SplitLt<F>,
 }
@@ -1552,12 +1552,8 @@ fn bind_rows_to_dense<F: JoltField>(
 }
 
 impl<F: JoltField> ValueTail<F> for ValEvaluationKernel<F> {
-    fn progress(&self) -> &RoundProgress {
-        &self.progress
-    }
-
     fn from_columns(
-        progress: RoundProgress,
+        rounds: RoundOrder,
         inc: Vec<F>,
         selector: Vec<F>,
         lt: SplitLt<F>,
@@ -1574,14 +1570,7 @@ impl<F: JoltField> ValueTail<F> for ValEvaluationKernel<F> {
             scratch: Vec::new(),
             inc_tail,
         };
-        (
-            Self {
-                progress,
-                state,
-                lt,
-            },
-            evals,
-        )
+        (Self { rounds, state, lt }, evals)
     }
 }
 
@@ -1666,20 +1655,13 @@ impl<F: JoltField> ValEvaluationKernel<F> {
             EvalState::Failed => return Err(row_unavailable()),
         }
         self.lt.bind(challenge);
-        self.progress.advance();
+        self.rounds.advance();
         Ok(())
     }
-}
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ValEvaluationKernel<F> {
-    fn num_rounds(&self) -> usize {
-        self.progress.total()
-    }
-
-    fn prove_round(
+    fn round_message(
         &mut self,
         bind: Option<F>,
-        _round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         let evals = match bind {
@@ -1740,7 +1722,7 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ValEvaluationKerne
             },
             Some(challenge) => {
                 self.lt.bind(challenge);
-                self.progress.advance();
+                self.rounds.advance();
                 match mem::replace(&mut self.state, EvalState::Failed) {
                     #[cfg(all(feature = "parallel", feature = "akita"))]
                     EvalState::CompactReady {
@@ -1843,8 +1825,27 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ValEvaluationKerne
 
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
+}
+
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ValEvaluationKernel<F> {
+    fn num_rounds(&self) -> usize {
+        self.rounds.progress().total()
+    }
+
+    fn prove_round(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.rounds.check_round(bind.is_some(), round)?;
+        let message = self.round_message(bind, previous_claim)?;
+        self.rounds.record_message();
+        Ok(message)
+    }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        self.rounds.check_final_bind()?;
         Ok(self.bind_only(bind)?)
     }
 }
@@ -1856,7 +1857,7 @@ impl<F: JoltField> SumcheckKernel<F> for ValEvaluationKernel<F> {
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RegistersValEvaluationOutputClaims<F>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let EvalState::Dense {
             pairs, inc_tail, ..
         } = &self.state
@@ -1881,7 +1882,7 @@ impl<F: JoltField> SumcheckKernel<F> for ValEvaluationKernel<F> {
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let id = JoltDerivedId::from(RegistersValEvaluationPublic::LtCycle);
         pin_derived_term(
             relation,
@@ -2049,7 +2050,7 @@ mod tests {
         use super::{
             mul_i128_akita, precompute_round0_compact, EvalState, SplitLt, ValEvaluationKernel,
         };
-        use crate::optimized::support::{BundleStore, RoundProgress};
+        use crate::optimized::support::{BundleStore, RoundOrder};
         use crate::SumcheckKernel;
         use jolt_field::{One, Prime128Offset6A23801F as AkitaField, Ring, Zero};
         use jolt_poly::{EqPolynomial, UnivariatePoly};
@@ -2166,7 +2167,7 @@ mod tests {
                 })
                 .sum();
             let mut ref_k = ValEvaluationKernel {
-                progress: RoundProgress::new(log_t),
+                rounds: RoundOrder::new(log_t),
                 state: EvalState::UnboundRows {
                     store: BundleStore::Retained(rows),
                     prefix_len,
@@ -2176,8 +2177,10 @@ mod tests {
                 },
                 lt: SplitLt::new(&r_cycle),
             };
+            let mut opt_rounds = RoundOrder::new(log_t);
+            opt_rounds.record_message();
             let mut opt_k = ValEvaluationKernel {
-                progress: RoundProgress::new(log_t),
+                rounds: opt_rounds,
                 state: EvalState::CompactReady {
                     inc: compact_inc,
                     rd: rd_compact,

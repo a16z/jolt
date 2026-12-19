@@ -9,7 +9,7 @@ use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, S
 use jolt_field::{One, Zero};
 use jolt_kernels::__device::{BytecodeAddressInput, BytecodeAddressScanner};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::{EqPolynomial, TensorEqTable};
+use jolt_poly::{split_eq_vars, EqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage6a::bytecode_read_raf::BytecodeReadRafAddressPhase;
 use jolt_witness::JoltWitnessPlane;
 
@@ -17,7 +17,7 @@ use crate::abi::BytecodeKernels;
 use crate::bytecode_cycle::CycleTables;
 use crate::hot::{Hot, HotSource};
 use crate::prefix::{dimension, MIN_CYCLES};
-use crate::resident::{CycleRows, ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{combine, download, upload, Buffer, BUCKET_SLOTS, THREADS};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -42,7 +42,7 @@ pub(crate) struct Shape {
 }
 
 fn outer_vars(cycles: usize) -> usize {
-    cycles.ilog2() as usize / 2
+    split_eq_vars(cycles.ilog2() as usize).high
 }
 
 pub(crate) fn split(cycles: usize, workers: usize) -> (usize, usize) {
@@ -124,10 +124,13 @@ impl DeviceKernel<Relation> for BytecodeAddress {
             return Err(Decline::BelowMinimumSize);
         }
         let shape = Shape::new(words, STAGES, cx.rows.cycles(), cx.workers);
-        if shape.height == 0
-            || local > u32::MAX as usize
+        // Unreachable past MIN_CYCLES with at most 8 workers; guards extend_factors' chunks_exact.
+        if shape.height == 0 {
+            return Err(Decline::UnsupportedShape("bytecode address grid"));
+        }
+        if local > u32::MAX as usize
             || shape.slots() > u32::MAX as usize
-            || !ProductTables::fits(words, STAGES + 1)
+            || ProductTables::check(words, STAGES + 1).is_err()
         {
             return Err(Decline::UnsupportedShape("bytecode address grid"));
         }
@@ -135,10 +138,7 @@ impl DeviceKernel<Relation> for BytecodeAddress {
             + shape.slots() * size_of::<u64>();
         let rounds = ProductTables::scratch(shape.cells(), STAGES + 1) * size_of::<Device>();
         let scratch = 2 * shape.cells() * size_of::<Device>() + scatter.max(rounds);
-        let project = CycleRows::project(local, cx.lookup);
-        cx.one_hot_with(HotSource::Addresses, |live| {
-            scratch + CycleRows::update_bytes(project, live)
-        })
+        cx.one_hot(HotSource::Addresses, scratch)
     }
 
     fn prepare(
@@ -165,7 +165,6 @@ struct CudaBytecodeAddress {
 pub(crate) enum AddressRequest {
     Start {
         shape: Shape,
-        project: bool,
         fused: Range<usize>,
         eq: Vec<Scalar>,
         inputs: Arc<Vec<Device>>,
@@ -216,10 +215,6 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
             .enumerate()
             .map(|(worker, eq)| AddressRequest::Start {
                 shape,
-                project: CycleRows::project(
-                    self.trace.cycles / workers,
-                    self.trace.lookup.get().is_some(),
-                ),
                 eq,
                 inputs: Arc::clone(&inputs),
                 fused: input.fused.clone(),
@@ -293,15 +288,23 @@ impl ProductTables {
         cells + Self::partials(cells) + terms.max(2)
     }
 
-    /// Whether `new` accepts `terms` column pairs of `words` rows. The
+    /// Checks that `new` accepts `terms` column pairs of `words` rows. The
     /// launches index the `2 * words * terms` source fields with u32 offsets.
-    pub(super) fn fits(words: usize, terms: usize) -> bool {
-        words >= 2
-            && words.is_power_of_two()
-            && (1..=STAGES + 1).contains(&terms)
-            && words
-                .checked_mul(2 * terms)
-                .is_some_and(|fields| fields <= u32::MAX as usize)
+    pub(super) fn check(words: usize, terms: usize) -> Result<(), CudaError> {
+        if words < 2 || !words.is_power_of_two() {
+            return Err(table_mismatch(words, words.next_power_of_two().max(2)));
+        }
+        if !(1..=STAGES + 1).contains(&terms) {
+            return Err(table_mismatch(terms, terms.clamp(1, STAGES + 1)));
+        }
+        let fields = words.saturating_mul(2 * terms);
+        if fields > u32::MAX as usize {
+            return Err(CudaError::Contract {
+                operation: "product tables",
+                violation: Violation::LaunchDimension { len: fields },
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn new(
@@ -310,8 +313,9 @@ impl ProductTables {
         words: usize,
         terms: usize,
     ) -> Result<Self, CudaError> {
-        if !Self::fits(words, terms) || src.len() != 2 * words * terms {
-            return Err(invalid());
+        Self::check(words, terms)?;
+        if src.len() != 2 * words * terms {
+            return Err(table_mismatch(src.len(), 2 * words * terms));
         }
         let cells = words * terms;
         Ok(Self {
@@ -333,15 +337,21 @@ impl ProductTables {
         pairs: usize,
         bind: Option<Scalar>,
     ) -> Result<Vec<Scalar>, CudaError> {
-        if self.started != bind.is_some() || pairs == 0 || pairs != self.pairs {
-            return Err(invalid());
+        if self.started != bind.is_some() {
+            return Err(out_of_order());
+        }
+        if pairs != self.pairs {
+            return Err(table_mismatch(pairs, self.pairs));
+        }
+        if pairs == 0 {
+            return Err(table_mismatch(pairs, 1));
         }
         let blocks = dimension(pairs * self.terms)?.div_ceil(THREADS);
         // SAFETY: the sample launch reads 4 * pairs * terms fields of `src`,
         // or 8 * pairs * terms when it folds them into the first
         // 4 * pairs * terms of `dst`, and writes two partials per block.
         // `new` sized `src` for the first call, `dst` for the first fold and
-        // `partials` for the first call's blocks, and `fits` kept every
+        // `partials` for the first call's blocks, and `check` kept every
         // offset below 2^32. `pairs == self.pairs` keeps each later call
         // inside the table the previous call left in `src`. The two-block
         // reduce writes `out[0]` and `out[1]`, so `new` allocates two
@@ -379,8 +389,12 @@ impl ProductTables {
         stream: Stream<'_>,
         pairs: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
-        if !self.started || pairs != (2 * self.pairs).max(1) {
-            return Err(invalid());
+        if !self.started {
+            return Err(out_of_order());
+        }
+        let expected = (2 * self.pairs).max(1);
+        if pairs != expected {
+            return Err(table_mismatch(pairs, expected));
         }
         download(stream, &self.src, 4 * pairs * self.terms)
     }
@@ -392,10 +406,31 @@ pub(crate) struct BytecodeWorker {
     pub(super) cycles: HashMap<u64, CycleTables>,
 }
 
-fn invalid() -> CudaError {
+fn table_mismatch(from: usize, to: usize) -> CudaError {
     CudaError::Contract {
-        operation: "address product tables",
+        operation: "product tables",
+        violation: Violation::LengthMismatch { from, to },
+    }
+}
+
+fn out_of_order() -> CudaError {
+    CudaError::Contract {
+        operation: "product tables",
+        violation: Violation::OutOfOrder,
+    }
+}
+
+fn missing() -> CudaError {
+    CudaError::Contract {
+        operation: "bytecode address tables",
         violation: Violation::MissingAllocation,
+    }
+}
+
+fn size_error(from: usize, to: usize) -> CudaError {
+    CudaError::Contract {
+        operation: "bytecode address dimensions",
+        violation: Violation::LengthMismatch { from, to },
     }
 }
 
@@ -422,7 +457,7 @@ impl BytecodeWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &mut CycleRows,
+        rows: &DeviceRows,
         hot: &Hot,
         request: AddressRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -430,7 +465,6 @@ impl BytecodeWorker {
         match request {
             AddressRequest::Start {
                 shape,
-                project,
                 fused,
                 eq,
                 inputs,
@@ -445,20 +479,42 @@ impl BytecodeWorker {
                     width,
                     height,
                 } = shape;
-                if words != hot.bytecode_len()
-                    || words < 2
-                    || words > u32::MAX as usize
-                    || !(1..=STAGES).contains(&stages)
-                    || !width.is_power_of_two()
-                    || width > 1 << 16
-                    || !(1..=1 << 16).contains(&height)
-                    || live > width * height
-                    || hot.ram.len() != live
-                    || rows.len() != live
-                    || eq.len() != shape.factors()
-                    || inputs.len() != shape.columns()
-                {
-                    return Err(invalid());
+                if words != hot.bytecode_len() {
+                    return Err(size_error(words, hot.bytecode_len()));
+                }
+                if words < 2 {
+                    return Err(size_error(words, 2));
+                }
+                if words > u32::MAX as usize {
+                    return Err(CudaError::Contract {
+                        operation: "bytecode address dimensions",
+                        violation: Violation::LaunchDimension { len: words },
+                    });
+                }
+                if !(1..=STAGES).contains(&stages) {
+                    return Err(size_error(stages, stages.clamp(1, STAGES)));
+                }
+                if !width.is_power_of_two() {
+                    return Err(size_error(width, width.next_power_of_two()));
+                }
+                if width > 1 << 16 {
+                    return Err(size_error(width, 1 << 16));
+                }
+                if !(1..=1 << 16).contains(&height) {
+                    return Err(size_error(height, height.clamp(1, 1 << 16)));
+                }
+                if live > width * height {
+                    return Err(size_error(live, width * height));
+                }
+                for (from, to) in [
+                    (hot.ram.len(), live),
+                    (rows.len(), live),
+                    (eq.len(), shape.factors()),
+                    (inputs.len(), shape.columns()),
+                ] {
+                    if from != to {
+                        return Err(size_error(from, to));
+                    }
                 }
                 let terms = stages + 1;
                 let cells = shape.cells();
@@ -466,8 +522,6 @@ impl BytecodeWorker {
                 let mut src = Buffer::alloc(stream, 2 * cells)?;
                 {
                     let mut sums = DeviceBuffer::alloc(stream, n as usize)?;
-                    let mut updates =
-                        DeviceBuffer::alloc(stream, CycleRows::update_bytes(project, live))?;
                     let live = dimension(live)?;
                     let eq = upload(stream, &eq)?;
                     let mut data = Buffer::alloc(stream, inputs.len())?;
@@ -475,7 +529,6 @@ impl BytecodeWorker {
                     // SAFETY: Hot validated PC < the program length and
                     // AddressGeometry checked that length against words.
                     // Each stage owns a disjoint range of words buckets.
-                    // The output is null or an aligned device allocation for live update pairs.
                     unsafe {
                         self.kernels.bytecode_clear.launch(
                             stream,
@@ -487,7 +540,9 @@ impl BytecodeWorker {
                             self.kernels.bytecode_push.launch(
                                 stream,
                                 Grid::new(live.div_ceil(THREADS), THREADS),
-                                rows.full()?,
+                                rows.values(),
+                                rows.ids(),
+                                rows.tails(),
                                 &hot.pc,
                                 live,
                                 dimension(words)?,
@@ -498,11 +553,7 @@ impl BytecodeWorker {
                                 width.ilog2(),
                                 dimension(height)?,
                                 &mut sums,
-                                &mut updates,
                             )?;
-                        }
-                        if project {
-                            *rows = CycleRows::Updates(updates);
                         }
                         self.kernels.bytecode_terms.launch(
                             stream,
@@ -525,13 +576,13 @@ impl BytecodeWorker {
                 Ok(Vec::new())
             }
             AddressRequest::Sample { pairs, bind } => {
-                let tables = self.tables.get_mut(&id).ok_or_else(invalid)?;
+                let tables = self.tables.get_mut(&id).ok_or_else(missing)?;
                 tables.sample(&self.kernels, stream, pairs, bind)
             }
             AddressRequest::Finish(bind) => {
-                let mut tables = self.tables.remove(&id).ok_or_else(invalid)?;
+                let mut tables = self.tables.remove(&id).ok_or_else(missing)?;
                 if tables.pairs != 0 {
-                    return Err(invalid());
+                    return Err(size_error(tables.pairs, 0));
                 }
                 // SAFETY: one pair per term remains and all terms fit in one block.
                 unsafe {

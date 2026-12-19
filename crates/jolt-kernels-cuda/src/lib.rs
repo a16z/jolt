@@ -23,6 +23,7 @@ mod one_hot;
 #[cfg(not(feature = "field-inline"))]
 mod outer;
 mod output;
+mod packing;
 mod precommitted;
 mod prefix;
 #[cfg(not(feature = "field-inline"))]

@@ -30,9 +30,12 @@ struct RoundEq {
     const F *inner, *outer;
     unsigned log_width;
 
-    __device__ F operator()(uint64_t t) const {
-        return inner[t & ((1u << log_width) - 1)] * outer[t >> log_width];
-    }
+    // The two factors of eq(t), for callers that defer the product's
+    // reduction or load the factors themselves.
+    __device__ const F *inner_at(uint64_t t) const { return inner + (t & ((1u << log_width) - 1)); }
+    __device__ const F *outer_at(uint64_t t) const { return outer + (t >> log_width); }
+
+    __device__ F operator()(uint64_t t) const { return *inner_at(t) * *outer_at(t); }
 };
 
 template<class F>

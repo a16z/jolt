@@ -28,8 +28,8 @@ pub trait OuterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
 
     /// Bind the preceding challenge if present, then reduce over pairs
     /// weighted by `eq` from materialize, bound by every challenge so far.
-    /// `pairs` is its current `e_in * e_out` count. q(1) is required only
-    /// when `need_one` is set.
+    /// `pairs` is its current `e_in * e_out` count. Endpoints carry q(1)
+    /// exactly when `need_one` is set.
     fn round(
         &self,
         bind: Option<F>,

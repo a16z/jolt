@@ -147,8 +147,8 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     }
 
     pub(super) fn bind(&mut self, challenge: F) -> Result<(), SumcheckKernelError<F>> {
-        let round = self.progress.bound();
-        if self.progress.bound() < self.address_bits() {
+        let round = self.rounds.progress().bound();
+        if round < self.address_bits() {
             if self.bind_address(challenge) {
                 let phase = round / CHUNK_LEN;
                 if phase + 1 < self.phases() {
@@ -161,7 +161,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             self.bind_cycle(challenge)?;
             self.push_cycle_challenge(challenge);
         }
-        self.progress.advance();
+        self.rounds.advance();
         Ok(())
     }
 
@@ -202,7 +202,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     }
 
     pub(super) fn bind_cycle(&mut self, challenge: F) -> Result<(), SumcheckKernelError<F>> {
-        let round = self.progress.bound();
+        let round = self.rounds.progress().bound();
         let cycle = self
             .cycle
             .as_mut()
@@ -236,17 +236,21 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedInstructi
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.rounds.check_round(bind.is_some(), round)?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        if self.progress.bound() < self.address_bits() {
-            Ok(self.address_message(previous_claim))
+        let message = if self.rounds.progress().bound() < self.address_bits() {
+            self.address_message(previous_claim)
         } else {
-            Ok(self.cycle_message(round, previous_claim)?)
-        }
+            self.cycle_message(round, previous_claim)?
+        };
+        self.rounds.record_message();
+        Ok(message)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        self.rounds.check_final_bind()?;
         self.bind(bind)
     }
 }

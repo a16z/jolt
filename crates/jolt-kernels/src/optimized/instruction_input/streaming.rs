@@ -107,13 +107,15 @@ impl<F: JoltField> PrepareKernel<F, InstructionInput<F>> for StreamingInstructio
 #[doc(hidden)]
 pub trait InstructionInputScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Return the constant and leading coefficients of the weighted quadratic,
-    /// and its value at one when `need_one` is set. At crossover also return
-    /// the current columns.
+    /// and its value at one exactly when `need_one` is set. At crossover also
+    /// return the current columns.
     ///
     /// The scanner picks the crossover. The kernel calls `scan` once per
     /// round, in round order, and not again once it has returned columns.
     /// `challenges` holds every bound challenge, so a scanner that keeps
-    /// bound tables between calls needs only the last.
+    /// bound tables between calls needs only the last. `gruen` is the
+    /// kernel's split eq bound by exactly `challenges`, so a scanner may plan
+    /// every round's split-eq tables from the first call's `gruen`.
     fn scan(
         &self,
         challenges: &[F],
@@ -125,7 +127,8 @@ pub trait InstructionInputScanner<F: JoltField>: Send + MaybeAllocative + 'stati
 
 #[doc(hidden)]
 pub struct InstructionInputScan<F> {
-    pub terms: [F; TERMS],
+    pub terms: [F; 2],
+    pub one: Option<F>,
     pub dense: Option<InstructionInputTables<F>>,
 }
 
@@ -300,18 +303,19 @@ impl<F: JoltField> InstructionInputScanner<F> for CpuInputScanner<F> {
         challenges: &[F],
         gamma: F,
         gruen: &GruenSplitEqPolynomial<F>,
-        _need_one: bool,
+        need_one: bool,
     ) -> Result<InstructionInputScan<F>, SumcheckKernelError<F>> {
         let mut columns =
             (challenges.len() == self.dense_round).then(|| core::array::from_fn(|_| Vec::new()));
-        let terms = if challenges.is_empty() && columns.is_none() {
+        let [zero, leading, one] = if challenges.is_empty() && columns.is_none() {
             self.native_q_terms(gamma, gruen)
         } else {
             self.round_pass(challenges, gamma, gruen, columns.as_mut())
         }
         .map_err(row_extraction_error)?;
         Ok(InstructionInputScan {
-            terms,
+            terms: [zero, leading],
+            one: need_one.then_some(one),
             dense: columns.map(|columns| InstructionInputTables {
                 columns,
                 tail: self.tail,
@@ -402,17 +406,25 @@ impl<F: JoltField, S: InstructionInputScanner<F>> StreamingInstructionInputKerne
             .gruen
             .round()
             .ok_or_else(|| eq_round_error(round))?;
+        let need_one = gruen.linear_evals().1.is_zero();
         let InstructionInputScan {
-            terms: q_terms,
+            terms: [zero, leading],
+            one,
             dense,
         } = streamed.scanner.scan(
             streamed.challenges.as_slice(),
             streamed.gamma,
             &streamed.gruen,
-            gruen.linear_evals().1.is_zero(),
+            need_one,
         )?;
-        let poly =
-            gruen.checked_cubic(q_terms[0], q_terms[1], previous_claim, round, || q_terms[2])?;
+        let poly = gruen.checked_scanned_cubic(
+            zero,
+            leading,
+            one,
+            previous_claim,
+            round,
+            "instruction input scanner must return q(1) exactly for a singular hint",
+        )?;
         if let Some(InstructionInputTables { columns, tail }) = dense {
             let prefix_len = columns[0].len();
             let rows = 2 * streamed.gruen.e_in_current_len() * streamed.gruen.e_out_current_len();

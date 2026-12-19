@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
+use jolt_claims::protocols::jolt::geometry::dimensions::{TraceDimensions, REGISTER_ADDRESS_BITS};
 use jolt_claims::protocols::jolt::{JoltOneHotConfig, ReadWriteDimensions};
 use jolt_cuda::AbiType;
 use jolt_field::Ring;
@@ -22,11 +22,14 @@ use jolt_verifier::stages::stage3::instruction_input::{
 use jolt_verifier::stages::stage3::registers_claim_reduction::{
     RegistersClaimReduction, RegistersClaimReductionChallenges, RegistersClaimReductionInputClaims,
 };
+use jolt_verifier::stages::stage4::registers_read_write_checking::{
+    RegistersReadWriteChallenges, RegistersReadWriteChecking, RegistersReadWriteInputClaims,
+};
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBackend};
 
 use crate::rounds::RoundScratch;
 use crate::slot::{Decline, DeviceKernel, PlanContext};
-use crate::{CudaBackend, CudaConfig, CudaError, Input, RamRw, Registers, Scalar};
+use crate::{CudaBackend, CudaConfig, CudaError, Input, RamRw, RegRw, Registers, Scalar};
 
 const RAM_K: usize = 64;
 
@@ -255,6 +258,44 @@ fn ram_read_write_declines_address_first_binding() {
                 claims: &Default::default(),
                 challenges: &challenges,
                 points: &Default::default(),
+            },
+        )
+    };
+    assert!(plan(log_t).is_ok());
+    assert!(matches!(plan(0), Err(Decline::UnsupportedShape(_))));
+}
+
+#[test]
+fn register_read_write_declines_address_first_binding() {
+    let log_t = 10;
+    let witness = fixture(log_t, 1000);
+    let zero = Scalar::from_u64(0);
+    let challenges = RegistersReadWriteChallenges { gamma: zero };
+    let points = RegistersReadWriteInputClaims {
+        rd_write_value: vec![zero; log_t],
+        rs1_value: vec![zero; log_t],
+        rs2_value: vec![zero; log_t],
+    };
+    let plan = |phase1_num_rounds| {
+        let relation = RegistersReadWriteChecking::new(ReadWriteDimensions::new(
+            log_t,
+            REGISTER_ADDRESS_BITS,
+            phase1_num_rounds,
+            REGISTER_ADDRESS_BITS,
+        ));
+        RegRw.plan(
+            PlanContext {
+                workers: 1,
+                rows: witness.random_access().unwrap(),
+                ram_counts: None,
+                lookup: false,
+                hot: false,
+            },
+            &ProverInputs {
+                relation: &relation,
+                claims: &Default::default(),
+                challenges: &challenges,
+                points: &points,
             },
         )
     };

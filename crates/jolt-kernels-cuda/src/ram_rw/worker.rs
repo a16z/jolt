@@ -4,7 +4,6 @@ use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::RamAddressBind;
-use jolt_riscv::JoltTraceRow;
 
 use super::{
     increment_capacity, Params, RamRequest, ShardRow, Source, INC_WINDOW, MAX_LOG_DIMENSION,
@@ -12,8 +11,11 @@ use super::{
 use crate::abi::{RamCell, RamRwKernels};
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
-use crate::resident::Reply;
-use crate::rounds::{download, upload, BindPrefix, Buffer, RoundPlan, RoundScratch, THREADS};
+use crate::resident::{DeviceRows, Reply};
+use crate::rounds::{
+    download, endpoint_terms, state_error, upload, BindPrefix, Buffer, RoundPlan, RoundScratch,
+    THREADS,
+};
 use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ram_rw.fatbin"));
@@ -73,9 +75,11 @@ fn grid(n: usize) -> Result<Grid, CudaError> {
     Ok(Grid::new(dimension(n.max(1))?.div_ceil(THREADS), THREADS))
 }
 
+const STATE: &str = "RAM read-write state";
+
 fn missing() -> CudaError {
     CudaError::Contract {
-        operation: "RAM read-write state",
+        operation: STATE,
         violation: Violation::MissingAllocation,
     }
 }
@@ -150,9 +154,9 @@ impl RamWorker {
     pub(crate) fn count(
         &mut self,
         stream: Stream<'_>,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
     ) -> Result<usize, CudaError> {
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         // Other slots can admit shards beyond the RAM kernel's index range.
         if live == 0 || live > 1 << MAX_LOG_DIMENSION {
             return Ok(live);
@@ -165,7 +169,9 @@ impl RamWorker {
             self.kernels.rw_count.launch(
                 stream,
                 grid(live)?,
-                rows,
+                rows.values(),
+                rows.ids(),
+                rows.tails(),
                 dimension(live)?,
                 &mut self.counter,
             )?;
@@ -183,7 +189,7 @@ impl RamWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         final_ram: &mut RamFinal,
         request: RamRequest,
     ) -> Result<Reply, CudaError> {
@@ -210,36 +216,57 @@ impl RamWorker {
                 Ok(Reply::Scalars(image.unwrap_or_default()))
             }
             RamRequest::Cycle { bind, need_one } => {
-                let Some(Phase::Cycle(sparse)) = self.states.get_mut(&id) else {
-                    return Err(missing());
+                let sparse = match self.states.get_mut(&id) {
+                    Some(Phase::Cycle(sparse)) => sparse,
+                    other => return Err(state_error(STATE, other)),
                 };
                 sparse
                     .sample(&self.kernels, stream, rows, bind, need_one)
                     .map(Reply::Scalars)
             }
             RamRequest::Address(bind) => {
-                let bind = match bind {
-                    RamAddressBind::FinalCycle(r) => {
-                        let Some(Phase::Cycle(mut sparse)) = self.states.remove(&id) else {
-                            return Err(missing());
-                        };
-                        sparse.bind(&self.kernels, stream, r)?;
-                        let dense = sparse.dense(&self.kernels, stream, final_ram.get(id)?)?;
-                        final_ram.release(id);
-                        let _ = self.states.insert(id, Phase::Address(Box::new(dense)));
-                        None
-                    }
-                    RamAddressBind::Address(r) => Some(r),
+                let bind = self.address_bind(stream, id, final_ram, bind)?;
+                let dense = match self.states.get_mut(&id) {
+                    Some(Phase::Address(dense)) => dense,
+                    other => return Err(state_error(STATE, other)),
                 };
-                let Some(Phase::Address(dense)) = self.states.get_mut(&id) else {
-                    return Err(missing());
-                };
-                let result = dense.sample(&self.kernels, stream, bind)?;
-                if dense.len == 1 {
-                    let _ = self.states.remove(&id);
-                }
-                Ok(Reply::Scalars(result))
+                dense.round(&self.kernels, stream, bind).map(Reply::Scalars)
             }
+            RamRequest::Finish(bind) => {
+                let bind = self.address_bind(stream, id, final_ram, bind)?;
+                let mut dense = match self.states.remove(&id) {
+                    Some(Phase::Address(dense)) => dense,
+                    other => return Err(state_error(STATE, other)),
+                };
+                dense
+                    .finish(&self.kernels, stream, bind)
+                    .map(Reply::Scalars)
+            }
+        }
+    }
+
+    /// The challenge the dense tables still bind. The final cycle bind
+    /// instead binds the sparse cells and moves them into dense tables.
+    fn address_bind(
+        &mut self,
+        stream: Stream<'_>,
+        id: u64,
+        final_ram: &mut RamFinal,
+        bind: RamAddressBind<Scalar>,
+    ) -> Result<Option<Scalar>, CudaError> {
+        match bind {
+            RamAddressBind::FinalCycle(r) => {
+                let mut sparse = match self.states.remove(&id) {
+                    Some(Phase::Cycle(sparse)) => sparse,
+                    other => return Err(state_error(STATE, other)),
+                };
+                sparse.bind(&self.kernels, stream, r)?;
+                let dense = sparse.dense(&self.kernels, stream, final_ram.get(id)?)?;
+                final_ram.release(id);
+                let _ = self.states.insert(id, Phase::Address(Box::new(dense)));
+                Ok(None)
+            }
+            RamAddressBind::Address(r) => Ok(Some(r)),
         }
     }
 
@@ -250,8 +277,9 @@ impl RamWorker {
         bind: Scalar,
     ) -> Result<ShardRow, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let Some(Phase::Cycle(mut sparse)) = self.states.remove(&id) else {
-            return Err(missing());
+        let mut sparse = match self.states.remove(&id) {
+            Some(Phase::Cycle(sparse)) => sparse,
+            other => return Err(state_error(STATE, other)),
         };
         sparse.bind(&self.kernels, stream, bind)?;
         let inc = sparse.final_increment(stream)?;
@@ -352,7 +380,7 @@ impl Sparse {
     fn new(
         kernels: &Kernels,
         stream: Stream<'_>,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         params: Params,
         plan: RoundPlan,
         source: Source,
@@ -367,7 +395,7 @@ impl Sparse {
                 cycles,
                 image,
             } => {
-                let live = trace.len() / size_of::<JoltTraceRow>();
+                let live = trace.len();
                 if live > cycles {
                     return Err(size_error(live, cycles));
                 }
@@ -383,7 +411,9 @@ impl Sparse {
                     kernels.rw_trace.launch(
                         stream,
                         grid(live)?,
-                        trace,
+                        trace.values(),
+                        trace.ids(),
+                        trace.tails(),
                         live as u64,
                         lowest,
                         dimension(params.words)?,
@@ -447,11 +477,14 @@ impl Sparse {
     #[expect(unsafe_code, reason = "bind into the alternate sparse buffer")]
     fn bind(&mut self, kernels: &Kernels, stream: Stream<'_>, r: Scalar) -> Result<(), CudaError> {
         if !std::mem::take(&mut self.indexed) {
-            return Err(missing());
+            return Err(CudaError::Contract {
+                operation: STATE,
+                violation: Violation::OutOfOrder,
+            });
         }
         let pairs = self.rows / 2;
         if pairs == 0 {
-            return Err(missing());
+            return Err(size_error(self.rows, 2));
         }
         let increments = if let Some(low) = &mut self.low {
             low.bind(r);
@@ -495,7 +528,7 @@ impl Sparse {
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         live: u32,
     ) -> Result<u32, CudaError> {
         let Some(low) = self.low.as_ref() else {
@@ -522,7 +555,9 @@ impl Sparse {
             kernels.rw_increments.launch(
                 stream,
                 grid(self.rows)?,
-                trace,
+                trace.values(),
+                trace.ids(),
+                trace.tails(),
                 live,
                 width,
                 &self.spare.inc,
@@ -539,7 +574,7 @@ impl Sparse {
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         bind: Option<Scalar>,
         need_one: bool,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -547,7 +582,7 @@ impl Sparse {
             self.bind(kernels, stream, r)?;
         }
         let eq = self.scratch.next(self.rows / 2, bind.is_some())?;
-        let live = dimension(trace.len() / size_of::<JoltTraceRow>())?;
+        let live = dimension(trace.len())?;
         let width = self.prepare_increments(kernels, stream, trace, live)?;
         let n = dimension(self.count)?;
         let blocks = n.max(1).div_ceil(THREADS);
@@ -564,7 +599,9 @@ impl Sparse {
             kernels.rw_samples.launch(
                 stream,
                 grid,
-                trace,
+                trace.values(),
+                trace.ids(),
+                trace.tails(),
                 live,
                 width,
                 n,
@@ -588,7 +625,7 @@ impl Sparse {
             &self.scratch.partials,
             blocks,
             &mut self.scratch.out,
-            if need_one { 3 } else { 2 },
+            endpoint_terms(need_one),
         )?;
         self.indexed = true;
         Ok(terms)
@@ -647,16 +684,53 @@ impl Sparse {
 }
 
 impl Dense {
+    fn bound_len(&self, bind: Option<Scalar>) -> usize {
+        if bind.is_some() {
+            self.len / 2
+        } else {
+            self.len
+        }
+    }
+
+    /// The final bind writes no partials, so a round must leave a pair.
+    fn round(
+        &mut self,
+        kernels: &Kernels,
+        stream: Stream<'_>,
+        bind: Option<Scalar>,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let len = self.bound_len(bind);
+        if len < 2 {
+            return Err(size_error(len, 2));
+        }
+        let blocks = self.sample(kernels, stream, bind)?;
+        kernels.reduce(stream, &self.partials, blocks, &mut self.out, 2)
+    }
+
+    fn finish(
+        &mut self,
+        kernels: &Kernels,
+        stream: Stream<'_>,
+        bind: Option<Scalar>,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let len = self.bound_len(bind);
+        if len != 1 {
+            return Err(size_error(len, 1));
+        }
+        let _ = self.sample(kernels, stream, bind)?;
+        let mut claims = download(stream, &self.data, 3)?;
+        claims.insert(2, self.inc);
+        Ok(claims)
+    }
+
     #[expect(unsafe_code, reason = "typed address bind and evaluation")]
     fn sample(
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
         bind: Option<Scalar>,
-    ) -> Result<Vec<Scalar>, CudaError> {
-        if bind.is_some() {
-            self.len /= 2;
-        }
+    ) -> Result<u32, CudaError> {
+        self.len = self.bound_len(bind);
         let blocks = dimension(self.len)?.div_ceil(2 * THREADS);
         // SAFETY: the source consists of triples, the distinct spare fits the
         // halved result, and each block writes two partials until the final bind.
@@ -677,11 +751,6 @@ impl Dense {
         if bind.is_some() {
             std::mem::swap(&mut self.data, &mut self.spare);
         }
-        if self.len == 1 {
-            let mut claims = download(stream, &self.data, 3)?;
-            claims.insert(2, self.inc);
-            return Ok(claims);
-        }
-        kernels.reduce(stream, &self.partials, blocks, &mut self.out, 2)
+        Ok(blocks)
     }
 }

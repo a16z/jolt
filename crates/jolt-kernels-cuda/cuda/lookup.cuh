@@ -2,5 +2,5 @@
 #pragma once
 #include <stdint.h>
 
-extern "C" __global__ void lookup_rows(uint8_t const*, uint32_t, uint8_t const*, uint64_t*, uint8_t*, uint64_t*, uint32_t*);
-extern "C" __global__ void hot_rows(uint8_t const*, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t*, uint32_t*, uint32_t*);
+extern "C" __global__ void lookup_rows(uint8_t const*, uint32_t const*, uint8_t const*, uint32_t, uint8_t const*, uint64_t*, uint8_t*, uint64_t*, uint32_t*);
+extern "C" __global__ void hot_rows(uint8_t const*, uint32_t const*, uint8_t const*, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t*, uint32_t*, uint32_t*);

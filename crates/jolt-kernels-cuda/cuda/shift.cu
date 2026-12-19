@@ -23,7 +23,7 @@ struct OuterSum {
 };
 
 template <class F>
-__device__ void build_q(const uint8_t *bytes, uint64_t live, const F *suffix,
+__device__ void build_q(jolt::TraceRows rows, uint64_t live, const F *suffix,
                         unsigned log_width, unsigned tiles, unsigned tile_rows,
                         F gamma, F gamma_sq, F gamma_cu, F gamma_fourth, F *partials) {
     const uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -31,7 +31,6 @@ __device__ void build_q(const uint8_t *bytes, uint64_t live, const F *suffix,
     if (index >= uint64_t(tiles) * width) return;
     const uint64_t first = (index >> log_width) * tile_rows;
     uint64_t cycle = first * width + (index & (width - 1));
-    const auto *rows = reinterpret_cast<const jolt::TraceRow *>(bytes);
     OuterSum<F> a, b;
     F c{}, d{};
     // Padding is the default row: both PCs, both circuit flags and 1-noop vanish.
@@ -63,9 +62,8 @@ __device__ void reduce_q(unsigned width, unsigned tiles, F *partials) {
 }
 
 template <class F>
-__device__ void fold(const uint8_t *bytes, uint64_t live, const F *eq,
+__device__ void fold(jolt::TraceRows rows, uint64_t live, const F *eq,
                      unsigned width, F *out) {
-    const auto *rows = reinterpret_cast<const jolt::TraceRow *>(bytes);
     const uint64_t high = blockIdx.x;
     OuterSum<F> outer;
     F noop{};
@@ -81,19 +79,21 @@ __device__ void fold(const uint8_t *bytes, uint64_t live, const F *eq,
 
 #define SHIFT(F, suffix)                                                                 \
     extern "C" __global__ void shift_q__##suffix(                                         \
-        const uint8_t *rows, uint64_t live, const F *weights, uint32_t log_width,        \
+        const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                 \
+        uint64_t live, const F *weights, uint32_t log_width,                             \
         uint32_t tiles, uint32_t tile_rows, F gamma, F gamma_sq, F gamma_cu,              \
         F gamma_fourth, F *partials) {                                                   \
-        build_q(rows, live, weights, log_width, tiles, tile_rows, gamma, gamma_sq,        \
-                gamma_cu, gamma_fourth, partials);                                       \
+        build_q({slots, ids, tails}, live, weights, log_width, tiles, tile_rows,         \
+                gamma, gamma_sq, gamma_cu, gamma_fourth, partials);                      \
     }                                                                                    \
     extern "C" __global__ void shift_q_reduce__##suffix(                                  \
         uint32_t width, uint32_t tiles, F *partials) {                                   \
         reduce_q(width, tiles, partials);                                                \
     }                                                                                    \
     extern "C" __global__ void shift_fold__##suffix(                                      \
-        const uint8_t *rows, uint64_t live, const F *eq, uint32_t width, F *out) {        \
-        fold(rows, live, eq, width, out);                                                \
+        const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                 \
+        uint64_t live, const F *eq, uint32_t width, F *out) {                            \
+        fold({slots, ids, tails}, live, eq, width, out);                                 \
     }
 
 SHIFT(jolt::Bn254Fr, bn254_fr)

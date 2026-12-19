@@ -16,7 +16,7 @@ __device__ void mark(uint64_t *edges, bool active) {
     if (threadIdx.x % 32 == 0) edges[2*blockDim.x + threadIdx.x/32] = mask;
 }
 
-__device__ void tile_masks(const Row *rows, unsigned live, unsigned t, unsigned *tile) {
+__device__ void tile_masks(jolt::TraceRows rows, unsigned live, unsigned t, unsigned *tile) {
     unsigned lane = threadIdx.x % 32;
     for (unsigned j = lane; j < 3*K; j += 32) tile[j] = 0;
     __syncwarp();
@@ -86,11 +86,10 @@ __device__ F operand_sum(const Row &row, F w, F x, F y, uint64_t rd) {
 // At width one only the left write changes a register value between
 // endpoints. If there is no left write the slope comes solely from wa*inc.
 template<class F>
-__device__ void masks(const uint8_t *bytes, unsigned live, unsigned *out, uint8_t *rd,
+__device__ void masks(jolt::TraceRows rows, unsigned live, unsigned *out, uint8_t *rd,
                       F x, F y, jolt::RoundEq<F> eq, F *partials) {
     __shared__ unsigned bits[4][3*K];
     const unsigned t = thread(), lane = t % 32;
-    const auto *rows = reinterpret_cast<const Row *>(bytes);
     auto *tile = bits[threadIdx.x / 32];
     tile_masks(rows, live, t, tile);
     for (unsigned k = lane; k < K; k += 32) {
@@ -132,9 +131,8 @@ __device__ void masks(const uint8_t *bytes, unsigned live, unsigned *out, uint8_
 // Subtract their mass to form the endpoint, then add the separate wa*inc
 // product. The leading coefficient uses the difference across both halves.
 template<class F>
-__device__ void prefix(const uint8_t *bytes, unsigned live, unsigned width, const F *low,
+__device__ void prefix(jolt::TraceRows rows, unsigned live, unsigned width, const F *low,
                        unsigned need_one, jolt::RoundEq<F> eq, F *partials) {
-    const auto *rows = reinterpret_cast<const Row *>(bytes);
     __shared__ unsigned masks[4][3*K];
     __shared__ unsigned writes[4];
     const unsigned t = thread(), lane = t % 32;
@@ -213,7 +211,7 @@ struct Buckets {
         return F::reduce_scalar(total);
     }
 
-    __device__ F scatter(const Row *rows, unsigned live, unsigned start,
+    __device__ F scatter(jolt::TraceRows rows, unsigned live, unsigned start,
                          unsigned width, const F *low) {
         for (unsigned i = threadIdx.x; i < K; i += blockDim.x) {
             first[i] = UINT32_MAX;
@@ -259,7 +257,7 @@ struct Window {
     bool active;
 
     template<bool Separate>
-    __device__ Window(const Row *rows, unsigned live, unsigned start, Buckets<F, Separate> &bins,
+    __device__ Window(jolt::TraceRows rows, unsigned live, unsigned start, Buckets<F, Separate> &bins,
                       unsigned k, unsigned width, const F *low) {
         inc = bins.scatter(rows, live, start, width, low);
         const unsigned first = bins.first[k], last = bins.last[k];
@@ -305,10 +303,9 @@ __device__ void emit(bool active, Point<F> l, Point<F> r, unsigned need_one,
 }
 
 template<class F>
-__device__ void windows(const uint8_t *bytes, unsigned live, unsigned width, const F *low,
+__device__ void windows(jolt::TraceRows rows, unsigned live, unsigned width, const F *low,
                         unsigned need_one, jolt::RoundEq<F> eq, F *partials) {
     __shared__ Buckets<F, false> bins;
-    const auto *rows = reinterpret_cast<const Row *>(bytes);
     const unsigned g = blockIdx.x, k = threadIdx.x, start = 2*g*width;
     Window<F> l(rows, live, start, bins, k, width, low);
     __syncthreads();
@@ -320,10 +317,9 @@ __device__ void windows(const uint8_t *bytes, unsigned live, unsigned width, con
 }
 
 template<class F>
-__device__ void materialize(const uint8_t *bytes, unsigned live, const unsigned *columns,
+__device__ void materialize(jolt::TraceRows rows, unsigned live, const unsigned *columns,
                             unsigned width, const F *low, uint64_t *edges, F *data) {
     __shared__ Buckets<F, true> bins;
-    const auto *rows = reinterpret_cast<const Row *>(bytes);
     const unsigned g = blockIdx.x, k = threadIdx.x, cols = blockDim.x;
     const Window<F> w(rows, live, g*width, bins, columns[k], width, low);
     auto *edge = edges + uint64_t(g)*boundaries();
@@ -413,17 +409,25 @@ __device__ void samples(unsigned groups, unsigned step, const uint64_t *edges, c
 }
 
 #define REGS(F,S) \
-extern "C" __global__ void reg_masks__##S(const uint8_t *r, unsigned n, unsigned *m, uint8_t *d, F x, F y, const F *e, unsigned h, unsigned i, unsigned j, F *p) { \
-    reg::masks(r,n,m,d,x,y,jolt::RoundEq<F>{e+i,e+j,h},p); \
+extern "C" __global__ void reg_masks__##S(                                                                   \
+    const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                                         \
+    unsigned n, unsigned *m, uint8_t *d, F x, F y, const F *e, unsigned h, unsigned i, unsigned j, F *p) {   \
+    reg::masks({slots, ids, tails},n,m,d,x,y,jolt::RoundEq<F>{e+i,e+j,h},p);                                 \
 } \
-extern "C" __global__ void reg_prefix__##S(const uint8_t *r, unsigned n, unsigned w, const F *l, unsigned one, const F *e, unsigned h, unsigned i, unsigned j, F *p) { \
-    reg::prefix(r,n,w,l,one,jolt::RoundEq<F>{e+i,e+j,h},p); \
+extern "C" __global__ void reg_prefix__##S(                                                                  \
+    const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                                         \
+    unsigned n, unsigned w, const F *l, unsigned one, const F *e, unsigned h, unsigned i, unsigned j, F *p) {\
+    reg::prefix({slots, ids, tails},n,w,l,one,jolt::RoundEq<F>{e+i,e+j,h},p);                                \
 } \
-extern "C" __global__ void reg_windows__##S(const uint8_t *r, unsigned n, unsigned w, const F *l, unsigned one, const F *e, unsigned h, unsigned i, unsigned j, F *p) { \
-    reg::windows(r,n,w,l,one,jolt::RoundEq<F>{e+i,e+j,h},p); \
+extern "C" __global__ void reg_windows__##S(                                                                 \
+    const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                                         \
+    unsigned n, unsigned w, const F *l, unsigned one, const F *e, unsigned h, unsigned i, unsigned j, F *p) {\
+    reg::windows({slots, ids, tails},n,w,l,one,jolt::RoundEq<F>{e+i,e+j,h},p);                               \
 } \
-extern "C" __global__ void reg_materialize__##S(const uint8_t *r, unsigned n, const unsigned *m, unsigned w, const F *l, uint64_t *b, F *d) { \
-    reg::materialize(r,n,m,w,l,b,d); \
+extern "C" __global__ void reg_materialize__##S(                                                             \
+    const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                                         \
+    unsigned n, const unsigned *m, unsigned w, const F *l, uint64_t *b, F *d) {                              \
+    reg::materialize({slots, ids, tails},n,m,w,l,b,d);                                                       \
 } \
 extern "C" __global__ void reg_bind__##S(unsigned n, unsigned step, uint64_t *e, F *d, F r) { \
     reg::bind(n,step,e,d,r); \

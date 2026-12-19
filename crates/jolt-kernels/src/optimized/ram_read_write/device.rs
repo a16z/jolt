@@ -6,6 +6,7 @@ use super::{
     SumcheckInputPoints, SumcheckKernel, SumcheckKernelError, SumcheckOutputClaims,
     SumcheckOutputPoints, UnivariatePoly,
 };
+use crate::optimized::support::RoundOrder;
 use crate::MaybeAllocative;
 
 /// The first address scan consumes the final cycle challenge.
@@ -20,7 +21,10 @@ pub enum RamAddressBind<F> {
 /// returns to this kernel.
 pub trait RamReadWriteScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Returns q(0) and the quadratic coefficient, and q(1) exactly when
-    /// `need_one` marks a singular hint.
+    /// `need_one` marks a singular hint. `gruen` is the split eq that
+    /// `DeviceRamReadWrite::prepare` passed to `scan`, bound by exactly the
+    /// `bind` challenges so far, so a scanner may plan every cycle round's eq
+    /// tables there.
     fn cycle(
         &self,
         bind: Option<F>,
@@ -40,8 +44,7 @@ pub struct DeviceRamReadWrite<F: JoltField, S> {
     scanner: S,
     gruen: GruenSplitEqPolynomial<F>,
     log_t: usize,
-    log_k: usize,
-    next_round: usize,
+    rounds: RoundOrder,
     openings: Option<[F; 4]>,
 }
 
@@ -79,8 +82,7 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> DeviceRamReadWrite<F, S> {
             scanner,
             gruen,
             log_t,
-            log_k,
-            next_round: 0,
+            rounds: RoundOrder::new(log_t + log_k),
             openings: None,
         }))
     }
@@ -97,9 +99,11 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> DeviceRamReadWrite<F, S> {
     }
 
     fn openings(&self) -> Result<[F; 4], SumcheckKernelError<F>> {
-        self.openings.ok_or(SumcheckKernelError::NotFullyBound {
-            remaining: self.num_rounds() - self.next_round.saturating_sub(1),
-        })
+        self.rounds.progress().require_complete()?;
+        self.openings
+            .ok_or(SumcheckKernelError::InvariantViolation {
+                reason: "RAM read/write openings missing after the final bind",
+            })
     }
 }
 
@@ -107,7 +111,7 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> ProveRounds<F, SumcheckKernelError
     for DeviceRamReadWrite<F, S>
 {
     fn num_rounds(&self) -> usize {
-        self.log_t + self.log_k
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -116,9 +120,7 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> ProveRounds<F, SumcheckKernelError
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round != self.next_round || round >= self.num_rounds() || bind.is_some() != (round > 0) {
-            return Err(eq_round_error(round).into());
-        }
+        self.rounds.check_round(bind.is_some(), round)?;
         if round < self.log_t {
             if let Some(r) = bind {
                 self.gruen
@@ -129,15 +131,18 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> ProveRounds<F, SumcheckKernelError
             let eq = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
             let need_one = eq.linear_evals().1.is_zero();
             let ([zero, leading], one) = self.scanner.cycle(bind, &self.gruen, need_one)?;
-            if one.is_some() != need_one {
-                return Err(SumcheckKernelError::InvariantViolation {
-                    reason: "RAM scanner must return q(1) exactly for a singular hint",
-                });
+            if bind.is_some() {
+                self.rounds.advance();
             }
-            let poly = eq.checked_cubic(zero, leading, previous_claim, round, || {
-                one.unwrap_or_else(F::zero)
-            })?;
-            self.next_round += 1;
+            let poly = eq.checked_scanned_cubic(
+                zero,
+                leading,
+                one,
+                previous_claim,
+                round,
+                "RAM scanner must return q(1) exactly for a singular hint",
+            )?;
+            self.rounds.record_message();
             return Ok(poly);
         }
         let bind = self.bind(bind.ok_or_else(|| eq_round_error(round))?, round)?;
@@ -145,16 +150,16 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> ProveRounds<F, SumcheckKernelError
             .scanner
             .address(bind)?
             .map(|x| x * self.gruen.current_scalar());
-        self.next_round += 1;
+        self.rounds.advance();
+        self.rounds.record_message();
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &values))
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if self.next_round != self.num_rounds() || self.openings.is_some() {
-            return Err(eq_round_error(self.next_round).into());
-        }
+        self.rounds.check_final_bind()?;
         let bind = self.bind(bind, self.num_rounds())?;
         self.openings = Some(self.scanner.finish(bind)?);
+        self.rounds.advance();
         Ok(())
     }
 }

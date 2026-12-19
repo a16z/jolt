@@ -6,7 +6,7 @@ use jolt_field::{One, Zero};
 use jolt_kernels::__device::InitialValue;
 use jolt_kernels::opening::{RamInitialOpening, RamInitialOpeningEvaluation};
 use jolt_kernels::{KernelError, ProofSession};
-use jolt_poly::TensorEqTable;
+use jolt_poly::{split_eq_vars, TensorEqTable};
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::InitialKernels;
@@ -56,7 +56,8 @@ struct AdviceShard {
 
 impl AdviceShard {
     fn new(vars: usize, workers: usize) -> Self {
-        let split = (vars / 2).max(workers.ilog2() as usize).min(vars);
+        let high = split_eq_vars(vars).high;
+        let split = high.max(workers.ilog2() as usize).min(vars);
         let outer = 1usize << split;
         let active = workers.min(outer);
         Self {

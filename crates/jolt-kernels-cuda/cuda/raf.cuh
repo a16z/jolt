@@ -4,8 +4,8 @@
 #include <jolt/field/fp128.cuh>
 
 extern "C" __global__ void raf_clear__bn254_fr(uint32_t, uint64_t*);
-extern "C" __global__ void raf_scatter__bn254_fr(uint8_t const*, uint32_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint64_t*);
+extern "C" __global__ void raf_scatter__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint32_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint64_t*);
 extern "C" __global__ void raf_reduce__bn254_fr(uint32_t, uint64_t const*, jolt::Bn254Fr*);
 extern "C" __global__ void raf_clear__fp128(uint32_t, uint64_t*);
-extern "C" __global__ void raf_scatter__fp128(uint8_t const*, uint32_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, uint64_t*);
+extern "C" __global__ void raf_scatter__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint32_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, uint64_t*);
 extern "C" __global__ void raf_reduce__fp128(uint32_t, uint64_t const*, jolt::Fp128*);

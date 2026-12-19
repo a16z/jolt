@@ -4,11 +4,10 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
-use jolt_field::{One, Zero};
+use jolt_field::Zero;
 use jolt_kernels::__device::{ValueScanner, ValueStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{EqPolynomial, TensorEqTable};
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage4::ram_val_check::RamValCheck;
 use jolt_verifier::stages::stage5::registers_val_evaluation::RegistersValEvaluation;
 use jolt_witness::JoltWitnessPlane;
@@ -17,7 +16,7 @@ use crate::abi::ValueKernels;
 use crate::prefix::dimension;
 use crate::ram::{address_eq_fields, address_eq_weights, address_log_width};
 use crate::reg_rw::RegWorker;
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
     combine, dense_rows, download, upload, BindPrefix, Buffer, HOST_PAIRS, TERMS, THREADS,
 };
@@ -67,7 +66,7 @@ fn plan_value(cx: PlanContext, log_t: usize, address: usize) -> Result<Plan, Dec
     }
     let low = 1usize << CudaValueScanner::low_vars(log_t);
     let high = cycles / low;
-    if high < cx.workers || local > u32::MAX as usize {
+    if local > u32::MAX as usize {
         return Err(Decline::UnsupportedShape("value LT shard"));
     }
     let lt = lt_fields(high / cx.workers, low);
@@ -166,6 +165,7 @@ pub(crate) enum ValRequest {
         source: Source,
         r: Scalar,
         rows: usize,
+        gather: bool,
     },
 }
 
@@ -177,17 +177,9 @@ impl ValueScanner<Scalar> for CudaValueScanner {
         lt_offset: Scalar,
     ) -> Result<[Scalar; TERMS], KernelError<Scalar>> {
         let weights: Arc<[Scalar]> = match self.source {
-            Source::Ram { .. } => {
-                let vars = address.len();
-                let eq = TensorEqTable::new_with_scaling_and_split(
-                    address,
-                    Scalar::one(),
-                    vars - address_log_width(vars),
-                );
-                address_eq_weights(&eq)
-                    .chain(cycle.iter().copied())
-                    .collect()
-            }
+            Source::Ram { .. } => address_eq_weights(&TensorEqTable::new(address))
+                .chain(cycle.iter().copied())
+                .collect(),
             Source::Registers => {
                 let mut eq = EqPolynomial::<Scalar>::evals(address, None);
                 eq.extend_from_slice(cycle);
@@ -230,13 +222,15 @@ impl ValueScanner<Scalar> for CudaValueScanner {
                 reason: "value gather crossed a worker boundary",
             });
         }
+        let gather = local <= GATHER_ROWS;
         let requests = (0..workers).map(|_| ValRequest::Bind {
             source: self.source,
             r,
             rows: local,
+            gather,
         });
         let shards = self.trace.value(requests).map_err(round_error)?;
-        if local > GATHER_ROWS {
+        if !gather {
             return Ok(ValueStep::Samples(combine(shards).map_err(round_error)?));
         }
         let mut inc = Vec::with_capacity(rows);
@@ -329,7 +323,7 @@ impl ValWorker {
         &mut self,
         context: &Context,
         id: u64,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         registers: &mut RegWorker,
         request: ValRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -342,7 +336,7 @@ impl ValWorker {
                 high,
                 lt_offset,
             } => {
-                let live = trace.len() / size_of::<JoltTraceRow>();
+                let live = trace.len();
                 if !high.is_power_of_two() {
                     return Err(size_error(high, high.next_power_of_two()));
                 }
@@ -355,7 +349,18 @@ impl ValWorker {
                         },
                         address_eq_fields(log_k),
                     ),
-                    Source::Ram { log_k, .. } => return Err(size_error(log_k, 31)),
+                    // Unreachable: RamVal::plan declines log_k >= 32.
+                    Source::Ram { log_k, .. } => {
+                        let words = u32::try_from(log_k)
+                            .ok()
+                            .and_then(|k| 1usize.checked_shl(k));
+                        return Err(CudaError::Contract {
+                            operation: "RAM value word count",
+                            violation: Violation::LaunchDimension {
+                                len: words.unwrap_or(usize::MAX),
+                            },
+                        });
+                    }
                     Source::Registers => {
                         let rd = match registers.take_destinations(id, live)? {
                             Some(rd) => rd,
@@ -429,7 +434,9 @@ impl ValWorker {
                         } => self.kernels.val_native.launch(
                             stream,
                             grid,
-                            trace,
+                            trace.values(),
+                            trace.ids(),
+                            trace.tails(),
                             dimension(live)?,
                             *lowest,
                             *words,
@@ -443,7 +450,9 @@ impl ValWorker {
                         Selector::Registers(rd) => self.kernels.val_reg_native.launch(
                             stream,
                             grid,
-                            trace,
+                            trace.values(),
+                            trace.ids(),
+                            trace.tails(),
                             dimension(live)?,
                             rd,
                             dimension(REGISTERS)?,
@@ -472,10 +481,15 @@ impl ValWorker {
                 let _ = self.tables.insert((id, source), tables);
                 Ok(values)
             }
-            ValRequest::Bind { source, r, rows } => {
+            ValRequest::Bind {
+                source,
+                r,
+                rows,
+                gather,
+            } => {
                 let tables = self.tables.get_mut(&(id, source)).ok_or_else(missing)?;
-                let result = tables.bind(&self.kernels, stream, trace, r, rows)?;
-                if rows <= GATHER_ROWS {
+                let result = tables.bind(&self.kernels, stream, trace, r, rows, gather)?;
+                if gather {
                     let _ = self.tables.remove(&(id, source));
                 }
                 Ok(result)
@@ -490,9 +504,10 @@ impl Tables {
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         r: Scalar,
         rows: usize,
+        gather: bool,
     ) -> Result<Vec<Scalar>, CudaError> {
         if rows < 2 {
             return Err(size_error(rows, 2));
@@ -500,7 +515,10 @@ impl Tables {
         if self.rows != 2 * rows {
             return Err(size_error(2 * rows, self.rows));
         }
-        let gather = if rows <= GATHER_ROWS { rows } else { 0 };
+        if gather && 3 * rows > self.partials.len() {
+            return Err(size_error(3 * rows, self.partials.len()));
+        }
+        let gathered = if gather { rows } else { 0 };
         let size = dimension(rows)?;
         let (terms, log_low, stride) = match size.cmp(&self.high) {
             Ordering::Greater => {
@@ -526,17 +544,17 @@ impl Tables {
             )?;
         }
         let bound = self.live.div_ceil(2);
-        let grid = Grid::new(dimension(blocks(bound.max(gather)))?, THREADS);
+        let grid = Grid::new(dimension(blocks(bound.max(gathered)))?, THREADS);
         let live = dimension(self.live)?;
         // SAFETY: the first bind reads the same rows, address weights and
         // rd as the native launch, which validated every address. Each
         // window produces one row, stored only once it fits, and later
         // binds write ceil(live/2) rows in a separate buffer. Gather writes
-        // three fields per row, including padding, in the reserved
-        // partials buffer.
+        // three fields per row, including padding, in partials, which the
+        // check above sized for them.
         unsafe {
             if let Some(native) = self.native.as_mut() {
-                let physical = dimension(trace.len() / size_of::<JoltTraceRow>())?;
+                let physical = dimension(trace.len())?;
                 let width = native.prefix.advance(stream, &mut self.spare, r)?;
                 let store = 2 * bound <= self.data.len();
                 match &native.selector {
@@ -547,7 +565,9 @@ impl Tables {
                     } => kernels.val_first.launch(
                         stream,
                         grid,
-                        trace,
+                        trace.values(),
+                        trace.ids(),
+                        trace.tails(),
                         physical,
                         *lowest,
                         *words,
@@ -561,14 +581,16 @@ impl Tables {
                         &self.spare,
                         width,
                         u32::from(store),
-                        dimension(gather)?,
+                        dimension(gathered)?,
                         &mut self.data,
                         &mut self.partials,
                     )?,
                     Selector::Registers(rd) => kernels.val_reg_first.launch(
                         stream,
                         grid,
-                        trace,
+                        trace.values(),
+                        trace.ids(),
+                        trace.tails(),
                         physical,
                         rd,
                         dimension(REGISTERS)?,
@@ -581,7 +603,7 @@ impl Tables {
                         &self.spare,
                         width,
                         u32::from(store),
-                        dimension(gather)?,
+                        dimension(gathered)?,
                         &mut self.data,
                         &mut self.partials,
                     )?,
@@ -600,7 +622,7 @@ impl Tables {
                     log_low,
                     stride,
                     r,
-                    dimension(gather)?,
+                    dimension(gathered)?,
                     &mut self.spare,
                     &mut self.partials,
                 )?;
@@ -609,7 +631,7 @@ impl Tables {
         }
         self.live = bound;
         self.rows = rows;
-        if gather > 0 {
+        if gather {
             return download(stream, &self.partials, 3 * rows);
         }
         self.reduce(kernels, stream, blocks(bound), TERMS)

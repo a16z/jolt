@@ -8,7 +8,6 @@ use jolt_kernels::{
     KernelError, OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError,
 };
 use jolt_poly::TensorEqTable;
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage5::ram_ra_claim_reduction::RamRaClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
@@ -16,7 +15,7 @@ use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, MIN_CYCLES, THREADS};
 use crate::ram::{address_eq_fields, address_eq_weights};
 use crate::ram_rw::RamWorker;
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, upload, Buffer};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -46,6 +45,7 @@ impl DeviceKernel<Relation> for RamRa {
         }
         let width = 1usize << cycle_prefix_vars(log_t);
         let high = local / width;
+        // Unreachable past MIN_CYCLES with at most 8 workers; guards build_q's chunks_exact.
         if high == 0 {
             return Err(Decline::UnsupportedShape("RAM RA shard splits a prefix"));
         }
@@ -168,6 +168,13 @@ struct Tables {
 #[derive(Default)]
 pub(crate) struct RaWorker(HashMap<u64, Tables>);
 
+fn size_error(from: usize, to: usize) -> CudaError {
+    CudaError::Contract {
+        operation: "RAM RA dimensions",
+        violation: Violation::LengthMismatch { from, to },
+    }
+}
+
 impl RaWorker {
     pub(crate) fn release(&mut self, id: u64) {
         let _ = self.0.remove(&id);
@@ -181,13 +188,13 @@ impl RaWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         kernels: &ClaimReductionKernels<Scalar>,
         ram: &mut RamWorker,
         request: RaRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         match request {
             RaRequest::Q {
                 lowest,
@@ -197,18 +204,21 @@ impl RaWorker {
                 width,
                 high,
             } => {
-                if !words.is_power_of_two()
-                    || !addr_width.is_power_of_two()
-                    || addr_width > words
-                    || !width.is_power_of_two()
-                    || !high.is_power_of_two()
-                    || weights.len() != addr_width + words / addr_width + TERMS * high
-                    || live > width * high
+                if let Some(n) = [words, addr_width, width, high]
+                    .into_iter()
+                    .find(|n| !n.is_power_of_two())
                 {
-                    return Err(CudaError::Contract {
-                        operation: "RAM RA scan shape",
-                        violation: Violation::LaunchDimension { len: live },
-                    });
+                    return Err(size_error(n, n.next_power_of_two()));
+                }
+                if addr_width > words {
+                    return Err(size_error(addr_width, words));
+                }
+                let needed = addr_width + words / addr_width + TERMS * high;
+                if weights.len() != needed {
+                    return Err(size_error(weights.len(), needed));
+                }
+                if live > width * high {
+                    return Err(size_error(live, width * high));
                 }
                 let log_addr = addr_width.ilog2();
                 let weights = upload(stream, &weights)?;
@@ -223,15 +233,23 @@ impl RaWorker {
                 let tiles = partials / width;
                 let mut out = Buffer::alloc(stream, lanes * partials)?;
                 let columns = dimension(lanes * width)?;
-                // SAFETY: each thread owns one low index in one tile. A cached
-                // map has the same validated domain and row count. Otherwise
-                // live bounds all trace reads and writes of packed entries.
-                // The extra lane records invalid addresses only on a cold scan.
+                // SAFETY: each of the tiles*width threads owns one low index
+                // in one tile. Trace reads and map writes stay below live:
+                // mapped is a fresh live-entry buffer or a cached map whose
+                // base, words and length take_mapped matched. ram_word, which
+                // packed every entry, marks only words below words, so address
+                // reads stay in the addr_width + words/addr_width factor fields
+                // of weights, and tiles*tile_rows = high keeps suffix reads in
+                // the 3*high fields after them. out holds lanes*partials
+                // fields; the extra lane records invalid addresses only on a
+                // cold scan.
                 unsafe {
                     kernels.ram_ra_q.launch(
                         stream,
                         Grid::new(dimension(partials)?.div_ceil(THREADS), THREADS),
-                        rows,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         live as u64,
                         lowest,
                         dimension(words)?,

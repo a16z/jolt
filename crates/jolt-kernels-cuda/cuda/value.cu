@@ -19,7 +19,7 @@ __device__ F increment(uint64_t before, uint64_t after) {
 
 template<class F>
 struct RamTrace {
-    const uint8_t *rows;
+    jolt::TraceRows rows;
     unsigned live;
     uint64_t lowest;
     unsigned words;
@@ -30,7 +30,7 @@ struct RamTrace {
     __device__ Row<F> read(uint64_t i) {
         Row<F> row{};
         if (i >= live) return row;
-        const auto &raw = reinterpret_cast<const jolt::TraceRow *>(rows)[i];
+        const auto &raw = rows[i];
         const auto access = jolt::ram_word(raw, lowest, words);
         invalid |= access.invalid;
         if (access.mapped)
@@ -43,7 +43,7 @@ struct RamTrace {
 
 template<class F>
 struct RegisterTrace {
-    const uint8_t *rows;
+    jolt::TraceRows rows;
     unsigned live;
     const uint8_t *destinations;
     unsigned words;
@@ -52,7 +52,7 @@ struct RegisterTrace {
 
     __device__ Row<F> read(uint64_t i) {
         if (i >= live) return {};
-        const auto &raw = reinterpret_cast<const jolt::TraceRow *>(rows)[i];
+        const auto &raw = rows[i];
         const unsigned id = destinations ? destinations[i] : raw.rd_index();
         if (id == (destinations ? UINT8_MAX : UINT32_MAX)) return {};
         if (id >= words) {
@@ -206,33 +206,39 @@ extern "C" __global__ void val_lt_bind__##suffix(                               
     val::bind_lt(table, high, low, terms, log_low, stride, r);                                \
 }                                                                                             \
 extern "C" __global__ void val_native__##suffix(                                              \
-    const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
+    const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                          \
+    unsigned live, uint64_t lowest, unsigned words,                                           \
     const F *address, unsigned log_width, const F *lt, unsigned high,                         \
     unsigned log_low, F *out) {                                                               \
-    val::native<F>(val::RamTrace<F>{rows, live, lowest, words, address, log_width},           \
+    val::native<F>(val::RamTrace<F>{{slots, ids, tails}, live, lowest, words, address,        \
+                                    log_width},                                               \
                    {lt, high, log_low, 1}, out);                                              \
 }                                                                                             \
 extern "C" __global__ void val_first__##suffix(                                               \
-    const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
+    const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                          \
+    unsigned live, uint64_t lowest, unsigned words,                                           \
     const F *address, unsigned log_width, const F *lt, unsigned high,                         \
     unsigned log_low, unsigned stride, F r, const F *weights, unsigned width,                 \
     unsigned store, unsigned gather, F *dst, F *out) {                                        \
-    val::bind(val::RamTrace<F>{rows, live, lowest, words, address, log_width},                \
+    val::bind(val::RamTrace<F>{{slots, ids, tails}, live, lowest, words, address,             \
+                               log_width},                                                    \
               val::Lt<F>{lt, high, log_low, stride}, r, gather, store ? dst : nullptr,        \
               out, weights, width);                                                           \
 }                                                                                             \
 extern "C" __global__ void val_reg_native__##suffix(                                          \
-    const uint8_t *rows, unsigned live, const uint8_t *rd, unsigned words,                    \
+    const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                          \
+    unsigned live, const uint8_t *rd, unsigned words,                                         \
     const F *address, const F *lt, unsigned high, unsigned log_low, F *out) {                 \
-    val::native<F>(val::RegisterTrace<F>{rows, live, rd, words, address},                     \
+    val::native<F>(val::RegisterTrace<F>{{slots, ids, tails}, live, rd, words, address},      \
                    {lt, high, log_low, 1}, out);                                              \
 }                                                                                             \
 extern "C" __global__ void val_reg_first__##suffix(                                           \
-    const uint8_t *rows, unsigned live, const uint8_t *rd, unsigned words,                    \
+    const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                          \
+    unsigned live, const uint8_t *rd, unsigned words,                                         \
     const F *address, const F *lt, unsigned high, unsigned log_low, unsigned stride,          \
     F r, const F *weights, unsigned width, unsigned store, unsigned gather, F *dst,           \
     F *out) {                                                                                 \
-    val::bind(val::RegisterTrace<F>{rows, live, rd, words, address},                          \
+    val::bind(val::RegisterTrace<F>{{slots, ids, tails}, live, rd, words, address},           \
               val::Lt<F>{lt, high, log_low, stride}, r, gather, store ? dst : nullptr,        \
               out, weights, width);                                                           \
 }                                                                                             \

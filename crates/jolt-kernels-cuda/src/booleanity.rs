@@ -12,7 +12,7 @@ use jolt_kernels::__device::{
     OptimizedBooleanityCycle, OptimizedHammingWeightClaimReduction,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::TensorEqTable;
+use jolt_poly::{split_eq_vars, TensorEqTable};
 use jolt_verifier::stages::stage6a::booleanity::BooleanityAddressPhase;
 use jolt_verifier::stages::stage6b::booleanity::Booleanity;
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
@@ -22,12 +22,13 @@ use crate::abi::{BooleanityKernels, SelectorMode};
 use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
 use crate::one_hot::{
-    self, Kernels as OneHot, Layout, Shape, Tables, BOOLEANITY_BYTES, GATHER_PAIRS,
+    self, Kernels as OneHot, Layout, Shape, Tables, BOOLEANITY_BYTES, LAST_ROUND,
 };
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, download, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, THREADS,
+    combine_endpoints, download, endpoint_terms, upload, Buffer, RoundPlan, RoundScratch,
+    BUCKET_SLOTS, THREADS,
 };
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -64,12 +65,10 @@ impl Shape {
 }
 
 impl Histogram {
-    fn new(shape: Shape, live: usize) -> Option<Self> {
-        if !shape.valid() {
-            return None;
-        }
+    fn new(shape: Shape, live: usize) -> Result<Self, CudaError> {
+        shape.check()?;
         let buckets = shape.columns() << shape.bits;
-        Some(Self {
+        Ok(Self {
             buckets,
             stripes: live.div_ceil(128).clamp(1, 128).next_power_of_two(),
         })
@@ -81,13 +80,17 @@ impl Histogram {
             return Err(Decline::UnsupportedShape("one-hot trace domain"));
         }
         let local = cycles / cx.workers;
-        let high = 1usize << (log_t / 2);
-        if local < MIN_CYCLES || high < cx.workers {
+        if local < MIN_CYCLES {
+            return Err(Decline::BelowMinimumSize);
+        }
+        let high = 1usize << split_eq_vars(log_t).high;
+        // Unreachable past MIN_CYCLES with at most 8 workers; guards masses' chunks_exact.
+        if high < cx.workers {
             return Err(Decline::BelowMinimumSize);
         }
         let physical = cx.rows.physical_cycles();
         let hist = Histogram::new(shape, local.min(physical))
-            .ok_or(Decline::UnsupportedShape("one-hot chunk dimensions"))?;
+            .map_err(|_| Decline::UnsupportedShape("one-hot chunk dimensions"))?;
         let fields = cycles / high + high / cx.workers + hist.buckets;
         cx.one_hot(
             HotSource::Both,
@@ -193,6 +196,7 @@ pub(crate) struct CycleRound {
     pairs: usize,
     bind: Option<Scalar>,
     need_one: bool,
+    gather: bool,
 }
 
 impl OneHotScanner<Scalar> for CudaHistogram {
@@ -270,18 +274,29 @@ impl BooleanityKernels<Scalar> {
         width: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
         let live = hot.len();
-        let invalid = || CudaError::Contract {
-            operation: "one-hot histogram shape",
-            violation: Violation::LaunchDimension { len: live },
+        let size_error = |from, to| CudaError::Contract {
+            operation: "one-hot histogram dimensions",
+            violation: Violation::LengthMismatch { from, to },
         };
-        let hist = Histogram::new(shape, live).ok_or_else(invalid)?;
-        if hot.ram.len() != live
-            || lookup.bits.len() != 2 * live
-            || !width.is_power_of_two()
-            || width.ilog2() >= 32
-            || weights.len() < width + live.div_ceil(width)
-        {
-            return Err(invalid());
+        let hist = Histogram::new(shape, live)?;
+        if hot.ram.len() != live {
+            return Err(size_error(hot.ram.len(), live));
+        }
+        if lookup.bits.len() != 2 * live {
+            return Err(size_error(lookup.bits.len(), 2 * live));
+        }
+        if !width.is_power_of_two() {
+            return Err(size_error(width, width.next_power_of_two()));
+        }
+        if width.ilog2() >= 32 {
+            return Err(CudaError::Contract {
+                operation: "one-hot histogram equality width",
+                violation: Violation::LaunchDimension { len: width },
+            });
+        }
+        let needed = width + live.div_ceil(width);
+        if weights.len() < needed {
+            return Err(size_error(weights.len(), needed));
         }
         if live == 0 {
             return Ok(vec![Scalar::zero(); hist.buckets]);
@@ -358,7 +373,7 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
             return Err(Decline::UnsupportedShape("booleanity cycle domain"));
         }
         let local = cycles / cx.workers;
-        if local < MIN_CYCLES || 1usize << (dims.log_t / 2) < cx.workers {
+        if local < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
         let fields = cycle_fields(Shape::from(dims), dims.log_t, cx.workers)?;
@@ -387,7 +402,7 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
             let tables: Arc<[Scalar]> = tables.into_iter().flatten().collect();
             let gamma: Arc<[Scalar]> = gamma.into();
             let plans =
-                RoundPlan::through(eq, trace.workers(), GATHER_PAIRS).map_err(device_error)?;
+                RoundPlan::through(eq, trace.workers(), LAST_ROUND).map_err(device_error)?;
             let requests = plans.into_iter().map(|plan| BooleanityRequest::Start {
                 layout,
                 plan,
@@ -419,22 +434,23 @@ impl BooleanityCycleScanner<Scalar> for CudaBooleanityCycle {
     ) -> Result<BooleanityCycleScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let pairs = pairs / workers;
+        let gather = LAST_ROUND.reached(pairs);
         let requests = (0..workers).map(|_| {
             BooleanityRequest::Round(CycleRound {
                 pairs,
                 bind,
                 need_one,
+                gather,
             })
         });
         let shards = self.trace.booleanity(requests).map_err(round_error)?;
-        if pairs == GATHER_PAIRS {
+        if gather {
             Ok(BooleanityCycleScan::Columns(
                 one_hot::columns(shards, self.columns).map_err(round_error)?,
             ))
         } else {
-            Ok(BooleanityCycleScan::Samples(
-                combine(shards).map_err(round_error)?,
-            ))
+            let (terms, one) = combine_endpoints(shards, need_one).map_err(round_error)?;
+            Ok(BooleanityCycleScan::Samples(terms, one))
         }
     }
 }
@@ -490,15 +506,21 @@ impl BooleanityWorker {
                 plan,
             } => {
                 let shape = layout.shape();
-                if gamma.len() != shape.columns()
-                    || hot.ram.len() != hot.len()
-                    || lookup.bits.len() != hot.len() * 2
-                    || hot.len() > 2 * pairs
-                {
-                    return Err(CudaError::Contract {
-                        operation: "booleanity cycle columns",
-                        violation: Violation::LaunchDimension { len: hot.len() },
-                    });
+                let size_error = |from, to| CudaError::Contract {
+                    operation: "booleanity cycle dimensions",
+                    violation: Violation::LengthMismatch { from, to },
+                };
+                for (from, to) in [
+                    (gamma.len(), shape.columns()),
+                    (hot.ram.len(), hot.len()),
+                    (lookup.bits.len(), 2 * hot.len()),
+                ] {
+                    if from != to {
+                        return Err(size_error(from, to));
+                    }
+                }
+                if hot.len() > 2 * pairs {
+                    return Err(size_error(hot.len(), 2 * pairs));
                 }
                 let state = CycleState {
                     shape,
@@ -515,7 +537,7 @@ impl BooleanityWorker {
                     operation: "booleanity cycle round",
                     violation: Violation::MissingAllocation,
                 })?;
-                let gather = round.pairs == GATHER_PAIRS;
+                let gather = round.gather;
                 let result = state.round(stream, &self.kernels, common, hot, lookup, round)?;
                 if gather {
                     self.release(id);
@@ -544,6 +566,7 @@ impl CycleState {
             pairs,
             bind,
             need_one,
+            gather,
         } = round;
         let level = self.scratch.next(pairs, bind.is_some())?;
         let step = self.tables.step(common, stream, pairs, bind)?;
@@ -625,16 +648,18 @@ impl CycleState {
                 )?;
             }
         }
-        if pairs == GATHER_PAIRS {
+        if gather {
             self.tables.download(stream)
         } else {
-            one_hot::reduce(
+            let mut terms = one_hot::reduce(
                 common,
                 stream,
                 &self.scratch.partials,
                 blocks,
                 &mut self.scratch.out,
-            )
+            )?;
+            terms.truncate(endpoint_terms(need_one));
+            Ok(terms)
         }
     }
 }

@@ -47,7 +47,6 @@ pub(super) fn header() -> String {
     let mut s = format!("{GENERATED}#include <jolt/field/bn254_fr.cuh>\n#include <jolt/field/fp128.cuh>\n#include \"jolt/operands.cuh\"\n\n");
     s.push_str(&OuterKernels::<Fr>::prototypes());
     s.push_str(&OuterKernels::<Fp128>::prototypes());
-    let row_type = "jolt::TraceRow";
     let bytes = bytemuck::bytes_of(&JoltTraceRow::default())
         .iter()
         .map(u8::to_string)
@@ -55,10 +54,13 @@ pub(super) fn header() -> String {
         .join(", ");
     let _ = writeln!(
         s,
-        "
+        r"
 namespace outer {{
+using jolt::TraceRow;
 constexpr int domain = {DOMAIN}, wires = {WIRES};
-constexpr int {}_groups = {}, {}_groups = {};\n__device__ constexpr {row_type} padding = {{{{{bytes}}}}};
+constexpr int {}_groups = {}, {}_groups = {};
+alignas(16) __device__ constexpr uint8_t padding[] = {{{bytes}}};
+static_assert(sizeof(padding) == 2 * TraceRow::half);
 constexpr int virt = {}, first = {};
 __device__ constexpr int extension[domain-1][domain] = {{",
         Fr::SUFFIX,
@@ -89,7 +91,7 @@ __device__ constexpr int extension[domain-1][domain] = {{",
                 .join(", ")
         );
     }
-    s.push_str("};\nstruct Row {\n    __int128 lo[wires]{}, hi[wires]{};\n    __device__ Row(const jolt::TraceRow &r, uint64_t next_upc, uint64_t next_bits) {\n        const auto op = jolt::operands(r);\n        const auto product = op.left_input * op.right_input_abs;\n        const auto sign = op.right_input_negative ? -1 : 1;\n        const auto flags = r.read<uint32_t>(jolt::TraceRow::meta);\n        lo[0] = 1;\n");
+    s.push_str("};\nstruct Row {\n    __int128 lo[wires]{}, hi[wires]{};\n    __device__ Row(const TraceRow &r, uint64_t next_upc, uint64_t next_bits) {\n        const auto op = jolt::operands(r);\n        const auto product = op.left_input * op.right_input_abs;\n        const auto sign = op.right_input_negative ? -1 : 1;\n        const auto flags = r.read<uint32_t, TraceRow::meta>();\n        lo[0] = 1;\n");
     for (i, input) in SPARTAN_OUTER_R1CS_INPUTS.iter().take(WIRES - 1).enumerate() {
         let (lo, hi) = match input {
             Input::LeftInstructionInput => ("op.left_input", None),
@@ -105,7 +107,7 @@ __device__ constexpr int extension[domain-1][domain] = {{",
             Input::PC => ("r.pc()", None),
             Input::UnexpandedPC => ("r.upc()", None),
             Input::Imm => (
-                "(r.imm_negative() ? -1 : 1) * __int128(r.read<uint64_t>(jolt::TraceRow::imm_abs))",
+                "(r.imm_negative() ? -1 : 1) * __int128(r.read<uint64_t, TraceRow::imm_abs>())",
                 None,
             ),
             Input::RamAddress => ("r.ram_address()", None),

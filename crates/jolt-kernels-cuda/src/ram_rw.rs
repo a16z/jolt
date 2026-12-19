@@ -3,14 +3,16 @@ use std::sync::Arc;
 use jolt_cuda::{AbiType, CudaError, Violation};
 use jolt_kernels::__device::{DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner};
 use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::GruenSplitEqPolynomial;
+use jolt_poly::{split_eq_vars, GruenSplitEqPolynomial};
 use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RamCell;
 use crate::output::Output;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::rounds::{
+    combine_endpoints, split_endpoints, LastRound, RoundPlan, RoundScratch, TERMS, THREADS,
+};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -51,7 +53,7 @@ impl DeviceKernel<Relation> for RamRw {
         }
         let workers = cx.workers;
         let local = cx.rows.cycles() / workers;
-        if local < 2 || 1usize << (log_t / 2) < workers {
+        if local < 2 || 1usize << split_eq_vars(log_t).high < workers {
             return Err(Decline::BelowMinimumSize);
         }
         let words = 1usize << log_k;
@@ -124,7 +126,7 @@ impl DeviceKernel<Relation> for RamRw {
         DeviceKernelImpl::prepare(session, witness, inputs.relation, |session, eq, image| {
             let trace = ResidentTrace::acquire(runtime, session, plan)?;
             let workers = trace.workers();
-            let plans = RoundPlan::through(eq, workers, 1).map_err(device_error)?;
+            let plans = RoundPlan::through(eq, workers, LastRound::FINAL).map_err(device_error)?;
             let counts = trace.ram_counts().ok_or_else(|| {
                 device_error(CudaError::Contract {
                     operation: "RAM trace upload",
@@ -193,6 +195,8 @@ pub(crate) enum RamRequest {
         need_one: bool,
     },
     Address(RamAddressBind<Scalar>),
+    /// The final bind, which leaves one dense triple.
+    Finish(RamAddressBind<Scalar>),
 }
 
 impl CudaRamReadWrite {
@@ -220,21 +224,17 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
         let workers = self.trace.workers();
         let rounds = gruen.remaining_rounds();
         let shared = workers.ilog2() as usize;
-        let terms = if rounds > shared {
+        if rounds > shared {
             let scans = (0..workers).map(|_| RamRequest::Cycle { bind, need_one });
             let shards = self.trace.ram(scans).map_err(round_error)?;
-            if need_one {
-                Vec::from(combine::<3>(shards).map_err(round_error)?)
-            } else {
-                Vec::from(combine::<2>(shards).map_err(round_error)?)
-            }
+            combine_endpoints(shards, need_one).map_err(round_error)
         } else {
             let bind = if rounds == shared {
                 let r = bind.ok_or(SumcheckKernelError::InvariantViolation {
                     reason: "missing RAM worker-boundary bind",
                 })?;
                 let rows = self.trace.gather_ram(r).map_err(round_error)?;
-                let plan = RoundPlan::through(gruen, 1, 1)
+                let plan = RoundPlan::through(gruen, 1, LastRound::FINAL)
                     .map_err(round_error)?
                     .pop()
                     .ok_or_else(|| {
@@ -252,16 +252,13 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
             } else {
                 bind
             };
-            self.trace
+            let terms = self
+                .trace
                 .ram_first(RamRequest::Cycle { bind, need_one })
-                .map_err(round_error)?
-        };
-        match (terms.as_slice(), need_one) {
-            (&[zero, leading], false) => Ok(([zero, leading], None)),
-            (&[zero, leading, one], true) => Ok(([zero, leading], Some(one))),
-            _ => Err(SumcheckKernelError::InvariantViolation {
+                .map_err(round_error)?;
+            split_endpoints(&terms, need_one).ok_or(SumcheckKernelError::InvariantViolation {
                 reason: "wrong RAM round result length",
-            }),
+            })
         }
     }
 
@@ -276,6 +273,6 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
         &self,
         bind: RamAddressBind<Scalar>,
     ) -> Result<[Scalar; 4], SumcheckKernelError<Scalar>> {
-        self.first(RamRequest::Address(bind))
+        self.first(RamRequest::Finish(bind))
     }
 }

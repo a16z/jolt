@@ -4,7 +4,8 @@ use jolt_kernels_cuda::abi::{
     BooleanityKernels, BytecodeKernels, ClaimReductionKernels, InitialKernels, InputKernels,
     LookupKernels, OneHotKernels, OutputKernels, ProductKernels, RafKernels, RamCell, RamRwKernels,
     ReadRafKernels, RegRwKernels, SelectorMode, ShiftKernels, ValueKernels, VirtualKernels,
-    BYTECODE_MAX_DEGREE, READ_RAF_RUN, READ_RAF_SLOTS,
+    BYTECODE_MAX_DEGREE, RA_CORNERS, RA_CORNER_TABLE, RA_MAX_RAM_FACTORS, READ_RAF_RUN,
+    READ_RAF_SLOTS,
 };
 use jolt_lookup_tables::tables::suffixes::ALL_SUFFIXES;
 use jolt_riscv::trace_row::layout::{
@@ -13,7 +14,6 @@ use jolt_riscv::trace_row::layout::{
 };
 use jolt_riscv::{
     Flags, InstructionFlags, JoltInstruction, JoltInstructionKind as Kind, JoltInstructionRow,
-    JoltTraceRow,
 };
 use std::fmt::Write as _;
 #[cfg(test)]
@@ -90,6 +90,10 @@ constexpr unsigned octet_lazy = {}, octet_materialize = {}, pairs = {};
     let mut ra = includes.clone();
     ra.push_str(&VirtualKernels::<Fr>::prototypes());
     ra.push_str(&VirtualKernels::<Fp128>::prototypes());
+    let _ = writeln!(
+        ra,
+        "namespace ra {{ constexpr unsigned max_ram_factors = {RA_MAX_RAM_FACTORS}, corner_table = {RA_CORNER_TABLE}, corners = {RA_CORNERS}; }}"
+    );
     let mut read_raf = includes.clone();
     read_raf.push_str(&ReadRafKernels::<Fr>::prototypes());
     read_raf.push_str(&ReadRafKernels::<Fp128>::prototypes());
@@ -135,11 +139,12 @@ enum class Tag : uint16_t {{
     let _ = write!(
         row,
         "}};
-struct alignas({}) TraceRow {{
-    uint8_t bytes[{}];
+struct TraceRow {{
+    const uint8_t *slots, *tail;
+    static constexpr unsigned half = {};
+    static constexpr uint32_t noop_pc = {NOOP_PC};
 ",
-        align_of::<JoltTraceRow>(),
-        SIZE
+        SIZE / 2
     );
     for (field, offset) in FIELDS {
         let _ = writeln!(row, "    static constexpr unsigned {field} = {offset};");
@@ -147,21 +152,26 @@ struct alignas({}) TraceRow {{
     let _ = writeln!(
         row,
         "
-    template <class T> __device__ T read(unsigned offset) const {{
+    static_assert(values == 0 && unexpanded_pc == half);
+    template <class T, unsigned offset> __device__ __forceinline__ T read() const {{
+        static_assert(offset < 2 * half && offset % half + sizeof(T) <= half);
+        static_assert(offset % alignof(T) == 0);
+        const auto *base = static_cast<const uint8_t *>(
+            __builtin_assume_aligned(offset < half ? slots : tail, alignof(T)));
         T value;
-        memcpy(&value, bytes + offset, sizeof(T));
+        memcpy(&value, base + offset % half, sizeof(T));
         return value;
     }}
-    __device__ bool load() const {{ return read<uint32_t>(meta) & {:#x}u; }}
-    __device__ bool store() const {{ return read<uint32_t>(meta) & {:#x}u; }}
-    __device__ bool imm_negative() const {{ return read<uint8_t>(control) & {:#x}u; }}
-    __device__ Tag tag() const {{ return read<Tag>(jolt_tag); }}
-    __device__ uint32_t pc() const {{ return read<uint32_t>(bytecode_pc); }}
-    __device__ uint64_t upc() const {{ return read<uint64_t>(unexpanded_pc); }}
-    __device__ bool is_noop() const {{ return pc() == {NOOP_PC}; }}
-    __device__ bool is_virtual() const {{ return read<uint32_t>(meta) & {:#x}u; }}
-    __device__ bool is_first_in_sequence() const {{ return read<uint32_t>(meta) & {:#x}u; }}
-    __device__ bool writes_lookup_output() const {{ return read<uint32_t>(meta) & {:#x}u; }}
+    __device__ bool load() const {{ return read<uint32_t, meta>() & {:#x}u; }}
+    __device__ bool store() const {{ return read<uint32_t, meta>() & {:#x}u; }}
+    __device__ bool imm_negative() const {{ return read<uint8_t, control>() & {:#x}u; }}
+    __device__ Tag tag() const {{ return read<Tag, jolt_tag>(); }}
+    __device__ uint32_t pc() const {{ return read<uint32_t, bytecode_pc>(); }}
+    __device__ uint64_t upc() const {{ return read<uint64_t, unexpanded_pc>(); }}
+    __device__ bool is_noop() const {{ return pc() == noop_pc; }}
+    __device__ bool is_virtual() const {{ return read<uint32_t, meta>() & {:#x}u; }}
+    __device__ bool is_first_in_sequence() const {{ return read<uint32_t, meta>() & {:#x}u; }}
+    __device__ bool writes_lookup_output() const {{ return read<uint32_t, meta>() & {:#x}u; }}
     __device__ bool is_branch() const {{",
         LOAD, STORE, IMM_NEGATIVE, VIRTUAL, FIRST, WRITE_LOOKUP_OUTPUT
     );
@@ -196,11 +206,11 @@ struct alignas({}) TraceRow {{
     for (name, mask) in ["rs1", "rs2", "rd"].into_iter().zip(INTEGER_MASKS) {
         let _ = writeln!(
             row,
-            "    __device__ unsigned {name}_index() const {{ return read<uint8_t>(control) & {mask:#x}u ? read<uint8_t>({name}_id) : UINT32_MAX; }}"
+            "    __device__ unsigned {name}_index() const {{ return read<uint8_t, control>() & {mask:#x}u ? read<uint8_t, {name}_id>() : UINT32_MAX; }}"
         );
     }
     let read = |offset: Option<usize>| {
-        offset.map_or_else(|| "0".to_owned(), |n| format!("read<uint64_t>({n})"))
+        offset.map_or_else(|| "0".to_owned(), |n| format!("read<uint64_t, {n}>()"))
     };
     for v in VALUES {
         let mut expr = read(v.other);
@@ -216,7 +226,20 @@ struct alignas({}) TraceRow {{
             v.name
         );
     }
-    let _ = writeln!(row, "}};\nstatic_assert(sizeof(TraceRow) == {});\n}}", SIZE);
+    row.push_str(
+        "};
+struct TraceRows {
+    const uint8_t *values;
+    const uint32_t *ids;
+    const uint8_t *tails;
+
+    __device__ __forceinline__ TraceRow operator[](uint64_t i) const {
+        return {values + i * TraceRow::half, tails + uint64_t(ids[i]) * TraceRow::half};
+    }
+};
+}
+",
+    );
     [
         ("cuda/claim_reduction.cuh", prototypes),
         ("cuda/bytecode.cuh", bytecode),

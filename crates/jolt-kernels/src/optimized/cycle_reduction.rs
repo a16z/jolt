@@ -7,7 +7,7 @@ use jolt_sumcheck::ProveRounds;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::support::{bind_pairs, gamma_powers_array, map_reduce_chunks, RoundProgress};
+use super::support::{bind_pairs, gamma_powers_array, map_reduce_chunks, RoundOrder};
 use crate::reference::views::eq_table;
 use crate::{KernelError, MaybeAllocative, SumcheckKernelError};
 
@@ -54,7 +54,7 @@ struct CycleEq<F> {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(super) struct CycleReduction<F: JoltField, S, const TERMS: usize, const COLUMNS: usize> {
-    progress: RoundProgress,
+    rounds: RoundOrder,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gamma_powers: [F; TERMS],
     eq: [CycleEq<F>; TERMS],
@@ -116,7 +116,7 @@ impl<
         };
 
         Ok(Self {
-            progress: RoundProgress::new(log_t),
+            rounds: RoundOrder::new(log_t),
             gamma_powers,
             eq,
             phase,
@@ -124,12 +124,12 @@ impl<
     }
 
     pub(super) fn bound_eq(&self) -> Result<[F; TERMS], SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         Ok(self.eq.each_ref().map(|term| term.bound))
     }
 
     pub(super) fn outputs(&self) -> Result<[F; COLUMNS], SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let Phase::Suffix(h) = &self.phase else {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "cycle reduction fully bound but still in the prefix phase",
@@ -139,8 +139,9 @@ impl<
     }
 
     fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.advance();
-        let remaining = self.progress.total() - self.progress.bound();
+        self.rounds.advance();
+        let progress = self.rounds.progress();
+        let remaining = progress.total() - progress.bound();
         for term in &mut self.eq {
             let t = term.point[remaining];
             term.bound *= (F::one() - t) * (F::one() - r) + t * r;
@@ -192,7 +193,8 @@ impl<
     }
 
     fn message(&self, previous_claim: F) -> UnivariatePoly<F> {
-        let index = self.progress.total() - self.progress.bound() - 1;
+        let progress = self.rounds.progress();
+        let index = progress.total() - progress.bound() - 1;
         let tables = match &self.phase {
             Phase::Prefix { q, .. } => q.each_ref().map(Vec::as_slice),
             Phase::Suffix(h) => core::array::from_fn(|i| h[i / (TERMS / COLUMNS)].as_slice()),
@@ -241,7 +243,7 @@ impl<
     > ProveRounds<F, SumcheckKernelError<F>> for CycleReduction<F, S, TERMS, COLUMNS>
 {
     fn num_rounds(&self) -> usize {
-        self.progress.total()
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -250,26 +252,17 @@ impl<
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round >= self.num_rounds()
-            || round != self.progress.bound() + usize::from(bind.is_some())
-            || bind.is_some() != (round != 0)
-        {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "invalid cycle reduction round",
-            });
-        }
+        self.rounds.check_round(bind.is_some(), round)?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        Ok(self.message(previous_claim))
+        let message = self.message(previous_claim);
+        self.rounds.record_message();
+        Ok(message)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if self.progress.bound() + 1 != self.num_rounds() {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "cycle reduction expected its final challenge",
-            });
-        }
+        self.rounds.check_final_bind()?;
         self.bind(bind)
     }
 }

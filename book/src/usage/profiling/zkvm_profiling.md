@@ -364,7 +364,8 @@ decline names the CPU fallback in `kernel` and reports the requested and
 available bytes in `declined`. `devices` lists the descriptors in worker order.
 Once a device slot is admitted, `transfers` reports `host_to_device` and
 `device_to_host` counts, bytes and summed worker wall time in nanoseconds.
-`trace_upload_gbps` divides the physical trace bytes by the elapsed time of
+`trace_upload_gbps` divides `trace_bytes`, the value slots, dictionary IDs
+and dictionary sent for the physical rows, by the elapsed time of
 `ResidentTrace::upload` in decimal GB/s. Implicit padding costs no transfer.
 If no admitted slot needed trace rows, `trace_bytes` is 0 and
 `trace_upload_gbps` is `null`.

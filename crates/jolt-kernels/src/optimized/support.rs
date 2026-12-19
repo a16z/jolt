@@ -67,13 +67,31 @@ impl RoundProgress {
     }
 }
 
-/// [`RoundProgress`] plus the driver's round order: round 0 comes without a
+/// A bound-round count against its total, as [`RoundOrder`] reads it.
+pub(crate) trait RoundCount {
+    fn bound(&self) -> usize;
+    fn total(&self) -> usize;
+}
+
+impl RoundCount for RoundProgress {
+    fn bound(&self) -> usize {
+        RoundProgress::bound(self)
+    }
+
+    fn total(&self) -> usize {
+        RoundProgress::total(self)
+    }
+}
+
+/// A bound-round count plus the driver's round order: round 0 comes without a
 /// bind and each later round binds the round before it. Round 0 counts once
 /// its message is recorded, so an unbound round 0 whose message fails leaves
 /// the order unchanged; a later round counts once its bind advances the order.
+/// A kernel that revisits its challenges keeps them in the order as
+/// [`RoundChallenges`], so their number is its one bound-round count.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(crate) struct RoundOrder {
-    progress: RoundProgress,
+pub(crate) struct RoundOrder<P = RoundProgress> {
+    progress: P,
     started: bool,
 }
 
@@ -85,12 +103,28 @@ impl RoundOrder {
         }
     }
 
-    pub(crate) fn progress(&self) -> &RoundProgress {
-        &self.progress
-    }
-
     pub(crate) fn advance(&mut self) {
         self.progress.advance();
+    }
+}
+
+impl<F: JoltField> RoundOrder<RoundChallenges<F>> {
+    pub(crate) fn with_challenges(total: usize) -> Self {
+        Self {
+            progress: RoundChallenges::new(total),
+            started: false,
+        }
+    }
+
+    /// Advances the order, keeping the bound round's `challenge`.
+    pub(crate) fn push(&mut self, challenge: F) {
+        self.progress.push(challenge);
+    }
+}
+
+impl<P: RoundCount> RoundOrder<P> {
+    pub(crate) fn progress(&self) -> &P {
+        &self.progress
     }
 
     pub(crate) fn check_round<F: JoltField>(
@@ -99,8 +133,8 @@ impl RoundOrder {
         round: usize,
     ) -> Result<(), SumcheckKernelError<F>> {
         if bind != self.started
-            || round != self.progress.bound + usize::from(self.started)
-            || round >= self.progress.total
+            || round != self.progress.bound() + usize::from(self.started)
+            || round >= self.progress.total()
         {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "sumcheck round out of order",
@@ -114,7 +148,7 @@ impl RoundOrder {
     }
 
     pub(crate) fn check_final_bind<F: JoltField>(&self) -> Result<(), SumcheckKernelError<F>> {
-        if !self.started || self.progress.bound + 1 != self.progress.total {
+        if !self.started || self.progress.bound() + 1 != self.progress.total() {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "final bind out of order",
             });
@@ -700,6 +734,16 @@ impl<F: JoltField> RoundChallenges<F> {
     }
 }
 
+impl<F: JoltField> RoundCount for RoundChallenges<F> {
+    fn bound(&self) -> usize {
+        RoundChallenges::bound(self)
+    }
+
+    fn total(&self) -> usize {
+        RoundChallenges::total(self)
+    }
+}
+
 /// Pin a kernel-maintained derived value (typically its fully bound split-eq
 /// scalar) against the verifier's own `derive_output_term` — the optimized
 /// tier's drift detector for tables it never materializes, mirroring the
@@ -785,6 +829,31 @@ pub(crate) trait GruenRoundMessage<F: JoltField> {
         q_at_zero: impl FnOnce() -> F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>>;
 
+    /// [`Self::checked_cubic`] with `q(1)` from a scanner, which must return it
+    /// exactly when `ℓ(1) = 0`, the only case that reads it. Any other
+    /// presence is a [`SumcheckKernelError::InvariantViolation`] with `reason`.
+    fn checked_scanned_cubic(
+        &self,
+        q_zero: F,
+        q_leading: F,
+        q_one: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>>;
+
+    /// [`Self::checked_toom`] with `q(0)` from a scanner, which must return it
+    /// exactly when `ℓ(0) = 0`, the only case that reads it. Any other
+    /// presence is a [`SumcheckKernelError::InvariantViolation`] with `reason`.
+    fn checked_scanned_toom(
+        &self,
+        q_evals: &[F],
+        q_zero: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>>;
+
     #[cfg(feature = "field-inline")]
     fn checked_linear(
         &self,
@@ -851,6 +920,41 @@ impl<F: JoltField> GruenRoundMessage<F> for GruenRound<'_, F> {
                 expected: previous_claim,
                 actual,
             })
+    }
+
+    fn checked_scanned_cubic(
+        &self,
+        q_zero: F,
+        q_leading: F,
+        q_one: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if q_one.is_some() != self.linear_evals().1.is_zero() {
+            return Err(SumcheckKernelError::InvariantViolation { reason });
+        }
+        self.checked_cubic(q_zero, q_leading, previous_claim, round, || {
+            q_one.unwrap_or_else(F::zero)
+        })
+        .map_err(Into::into)
+    }
+
+    fn checked_scanned_toom(
+        &self,
+        q_evals: &[F],
+        q_zero: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if q_zero.is_some() != self.linear_evals().0.is_zero() {
+            return Err(SumcheckKernelError::InvariantViolation { reason });
+        }
+        self.checked_toom(q_evals, previous_claim, round, || {
+            q_zero.unwrap_or_else(F::zero)
+        })
+        .map_err(Into::into)
     }
 
     #[cfg(feature = "field-inline")]
@@ -1890,5 +1994,45 @@ mod prefix_cycle_weights_tests {
             );
             assert_eq!(got, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod round_order_tests {
+    use jolt_field::Fr;
+
+    use super::RoundOrder;
+    use crate::SumcheckKernelError;
+
+    fn accepts(order: &RoundOrder, bind: bool, round: usize) -> bool {
+        order.check_round::<Fr>(bind, round).is_ok()
+    }
+
+    /// `ProveRounds`' contract: no bind on round 0, the previous round's
+    /// challenge on each later round, then one final bind.
+    #[test]
+    fn accepts_only_the_driver_order() {
+        assert!(RoundOrder::new(1).check_final_bind::<Fr>().is_err());
+
+        let mut order = RoundOrder::new(2);
+        assert!(!accepts(&order, true, 0));
+        assert!(!accepts(&order, true, 1));
+        assert!(accepts(&order, false, 0));
+        order.record_message();
+        assert!(!accepts(&order, false, 0));
+        assert!(!accepts(&order, false, 1));
+        assert!(order.check_final_bind::<Fr>().is_err());
+        assert!(accepts(&order, true, 1));
+        order.advance();
+        order.record_message();
+        assert!(!accepts(&order, true, 2));
+        assert!(matches!(
+            order.progress().require_complete::<Fr>(),
+            Err(SumcheckKernelError::NotFullyBound { remaining: 1 })
+        ));
+        assert!(order.check_final_bind::<Fr>().is_ok());
+        order.advance();
+        assert!(order.check_final_bind::<Fr>().is_err());
+        assert!(order.progress().require_complete::<Fr>().is_ok());
     }
 }

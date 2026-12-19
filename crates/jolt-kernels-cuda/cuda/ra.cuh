@@ -11,3 +11,4 @@ extern "C" __global__ void instruction_corners__fp128(jolt::Fp128 const*, jolt::
 extern "C" __global__ void instruction_ra__fp128(uint64_t const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128 const*, jolt::Fp128*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void instruction_tile__fp128(uint64_t const*, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128*, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void ram_virtual__fp128(uint32_t const*, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128 const*, jolt::Fp128*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+namespace ra { constexpr unsigned max_ram_factors = 8, corner_table = 256, corners = 4096; }
