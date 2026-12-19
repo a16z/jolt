@@ -56,6 +56,16 @@
 //!   packed, and the conditional-parallelism helpers in
 //!   `solinas::parallel`).
 //! - `binary` — the binary-field backend, off by default.
+//! - `f128-external-mul` enables a linked provider for `F128`'s `Mul` and
+//!   `MulAssign`. Define `#[unsafe(no_mangle)] pub extern "Rust" fn
+//!   __jolt_f128_mul(a: u128, b: u128) -> u128` exactly once in each executable
+//!   that uses these operations, including host executables that link this
+//!   feature-enabled library through a dependency. In each argument and the
+//!   result, bit `i` is the coefficient of `x^i`. The function must return the
+//!   carry-less product reduced modulo `x^128 + x^7 + x^2 + x + 1`. It must be
+//!   safe for all inputs and concurrent calls on the target CPU. It must never
+//!   unwind or reenter the hook.
+//! - `binary-mul-count` — enables process-wide `F128` operation counters.
 //! - `asm` — opts into architecture-specific Fp128 assembly kernels on
 //!   AArch64 and x86-64. Without it, Fp128 uses portable Rust.
 //! - `parallel` — activates rayon behind the `cfg_*!` helper macros.
@@ -66,6 +76,12 @@
 //! The `binary` backend also provides `F8`, the AES polynomial field.
 //! `From<F8>` embeds it into `F64` and `F128` by sending x to the smallest
 //! raw root of x^8 + x^4 + x^3 + x + 1, and into `F192` through `F64`.
+//!
+//! Binary backend selection follows Cargo's target features. A per-crate
+//! `cargo rustc` flag that disables a feature the build script selected can
+//! cause a compile error. Set target features through Cargo's `RUSTFLAGS` or
+//! `[target.<triple>].rustflags` configuration so the build script and rustc
+//! use the same features.
 //!
 //! # Byte compatibility (hard invariants)
 //!
@@ -190,7 +206,10 @@ compile_error!(
      field-inline-guest-fp128, not both"
 );
 #[cfg(feature = "binary")]
-pub use binary::{F128, F192, F64, F8};
+pub use binary::{F128Accumulator, F128, F192, F64, F8};
+#[cfg(all(test, feature = "f128-external-mul"))]
+#[path = "../tests/support/f128_external_mul.rs"]
+mod f128_external_mul;
 #[cfg(feature = "bls12-381")]
 pub use bls12_381::{Fq as Bls12381Fq, Fr as Bls12381Fr};
 #[cfg(feature = "bn254")]

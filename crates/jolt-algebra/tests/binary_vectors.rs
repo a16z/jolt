@@ -649,3 +649,7 @@ fn akita_f192_vectors() {
         F192::from_base_fn(|i| F64::from_raw(words[i]))
     });
 }
+
+#[cfg(feature = "f128-external-mul")]
+#[path = "support/f128_external_mul.rs"]
+mod f128_external_mul;
