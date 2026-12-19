@@ -7,7 +7,7 @@ use jolt_claims::protocols::field_inline::geometry::bytecode::FieldBytecodeLeg;
 use jolt_claims::protocols::jolt::geometry::bytecode::READ_RAF_CYCLE_STAGES;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::{One, Zero};
-use jolt_kernels::__device::{BytecodeAddressInput, BytecodeAddressScanner};
+use jolt_kernels::__device::{BytecodeAddressInput, BytecodeAddressScanner, Decline};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{split_eq_vars, EqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage6a::bytecode_read_raf::BytecodeReadRafAddressPhase;
@@ -19,7 +19,7 @@ use crate::hot::{Hot, HotSource};
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{combine, download, upload, Buffer, BUCKET_SLOTS, THREADS};
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Device = <Scalar as AbiType>::Device;

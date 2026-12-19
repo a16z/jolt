@@ -193,6 +193,11 @@ jobs:
               exit 1
             fi
           done
+      # Only jolt-kernels' `metal` feature enables jolt-program's page-aligned
+      # trace storage, and the Linux metal lint below builds jolt-program and
+      # tracer only as libraries; lint their own targets with it here.
+      - name: cargo clippy -p jolt-program -p tracer --features page-aligned-trace
+        run: cargo clippy -p jolt-program -p tracer --all-targets --features jolt-program/page-aligned-trace
       # jolt-poly's and jolt-sumcheck's binary features gate the F8 sumcheck
       # domain. No workspace crate enables them, so build them explicitly.
       - name: cargo clippy -p jolt-poly -p jolt-sumcheck --features binary
@@ -238,6 +243,10 @@ jobs:
         run: cargo clippy -p jolt-prover --all-targets --features akita,profiling
       - name: cargo clippy -p jolt-prover --features akita,profiling,allocative
         run: cargo clippy -p jolt-prover --all-targets --features akita,profiling,allocative
+      # metal.yml lints the metal feature on macOS only. Off macOS it compiles
+      # no Metal code and must stay warning-free.
+      - name: cargo clippy -p jolt-kernels -p jolt-akita --features metal
+        run: cargo clippy -p jolt-kernels -p jolt-akita --all-targets --features jolt-kernels/metal
       # The field-inline feature is not enabled by host/zk/default, so the
       # workspace-wide invocations above never build it. Lint the crates that
       # define it explicitly so the feature keeps compiling.
@@ -1195,6 +1204,9 @@ jobs:
       - name: Test jolt-utils with parallel
         if: matrix.shard == 2
         run: cargo nextest run -p jolt-utils --features parallel --cargo-quiet
+      - name: Test jolt-program with page-aligned-trace
+        if: matrix.shard == 2
+        run: cargo nextest run -p jolt-program --features page-aligned-trace --cargo-quiet
       - name: Test jolt-crypto with bls12-381
         if: matrix.shard == 1
         run: |
@@ -1426,6 +1438,8 @@ jobs:
       # The Akita chain's two-limb field value encoding on the tracer side.
       - name: Run tracer tests with field-inline,fp128-field-inline
         run: cargo nextest run --cargo-profile ci -p tracer --features test-utils,field-inline,fp128-field-inline --cargo-quiet
+      - name: Run tracer execution-backend tests on page-aligned trace rows
+        run: cargo nextest run --cargo-profile ci -p tracer --features test-utils,jolt-program/page-aligned-trace --cargo-quiet -E 'test(/^execution_backend::/)'
       - name: Check field limb macro compile-time bounds
         run: python3 jolt-sdk/tests/field_limb_compile.py
       # The guest platform crate the tracer shares with guests, including the

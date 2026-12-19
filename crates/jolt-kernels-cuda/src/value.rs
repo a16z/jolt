@@ -5,7 +5,7 @@ use std::sync::Arc;
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
-use jolt_kernels::__device::{ValueScanner, ValueStep};
+use jolt_kernels::__device::{Decline, ValueScanner, ValueStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{EqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage4::ram_val_check::RamValCheck;
@@ -20,7 +20,7 @@ use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
     combine, dense_rows, download, upload, BindPrefix, Buffer, HOST_PAIRS, TERMS, THREADS,
 };
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RamVal;

@@ -3,13 +3,13 @@ use std::sync::Arc;
 use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, Context, CudaError, CudaField, DeviceBuffer, Grid, Lane, Module};
 use jolt_field::{Ring, Zero};
-use jolt_kernels::__device::claim_reduction_suffix_vars;
+use jolt_kernels::__device::{claim_reduction_suffix_vars, Decline};
 use jolt_kernels::{KernelError, SumcheckKernelError};
 
 use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
 use crate::resident::{DeviceRows, ResidentTrace};
-use crate::slot::{device_error, round_error, Decline, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/claim_reduction.fatbin"));

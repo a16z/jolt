@@ -127,27 +127,38 @@ impl<F: JoltField> CycleScanner<F, TERMS, 1> for HostRamRa<F> {
     }
 }
 
+/// The trace and address variable counts and the RAF, read-write and
+/// value-check input points, after their geometry checks.
+type CheckedPoints<'a, F> = Result<(usize, usize, [&'a [F]; TERMS]), KernelError<F>>;
+
+fn checked_points<'a, F: JoltField>(
+    inputs: &'a ProverInputs<'_, F, RamRaClaimReduction<F>>,
+) -> CheckedPoints<'a, F> {
+    let log_t = inputs.relation.trace_dimensions().log_t();
+    let ram_log_k = inputs.relation.ram_log_k();
+    let points = [
+        inputs.points.raf(),
+        inputs.points.read_write(),
+        inputs.points.val_check(),
+    ];
+    if log_t >= usize::BITS as usize
+        || ram_log_k >= usize::BITS as usize
+        || points.iter().any(|point| point.len() != ram_log_k + log_t)
+    {
+        return Err(KernelError::InvariantViolation {
+            reason: "RAM RA claim-reduction has invalid dimensions",
+        });
+    }
+    Ok((log_t, ram_log_k, points))
+}
+
 impl OptimizedBackend {
     #[doc(hidden)]
     pub fn ram_ra_with_scanner<F: JoltField, S: CycleScanner<F, TERMS, 1>>(
         inputs: ProverInputs<'_, F, RamRaClaimReduction<F>>,
         scanner: impl FnOnce(usize, &[F]) -> Result<S, KernelError<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRaClaimReduction<F>>>, KernelError<F>> {
-        let log_t = inputs.relation.trace_dimensions().log_t();
-        let ram_log_k = inputs.relation.ram_log_k();
-        let points = [
-            inputs.points.raf(),
-            inputs.points.read_write(),
-            inputs.points.val_check(),
-        ];
-        if log_t >= usize::BITS as usize
-            || ram_log_k >= usize::BITS as usize
-            || points.iter().any(|point| point.len() != ram_log_k + log_t)
-        {
-            return Err(KernelError::InvariantViolation {
-                reason: "RAM RA claim-reduction has invalid dimensions",
-            });
-        }
+        let (log_t, ram_log_k, points) = checked_points(&inputs)?;
         // derive_opening_points requires a shared address prefix.
         let scanner = scanner(log_t, &points[1][..ram_log_k])?;
         let cycle_points = points.map(|p| &p[ram_log_k..]);
@@ -156,6 +167,37 @@ impl OptimizedBackend {
             inputs.challenges.gamma,
             scanner,
         )?))
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+type ReductionKernelBox<F> = Box<dyn SumcheckKernel<F, Relation = RamRaClaimReduction<F>>>;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl OptimizedBackend {
+    /// Validates the geometry and address column before returning a job that builds the tables.
+    pub(crate) fn ram_ra_claim_reduction_later<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RamRaClaimReduction<F>>,
+    ) -> Result<
+        impl FnOnce() -> Result<ReductionKernelBox<F>, KernelError<F>> + Send + 'static,
+        KernelError<F>,
+    > {
+        let (log_t, ram_log_k, points) = checked_points(inputs)?;
+        let addresses = SharedRamAddresses::shared(session, witness, log_t)?;
+        super::ram_trace::validate_addresses(&addresses, 1usize << ram_log_k)?;
+        let points = points.map(<[F]>::to_vec);
+        let gamma = inputs.challenges.gamma;
+        Ok(move || {
+            // derive_opening_points requires a shared address prefix.
+            let scanner = HostRamRa {
+                accesses: RamAccesses::Column(addresses),
+                eq_address: eq_table(&points[1][..ram_log_k]),
+            };
+            let cycle_points = points.each_ref().map(|point| &point[ram_log_k..]);
+            Ok(Box::new(CycleReduction::new(cycle_points, gamma, scanner)?) as Box<_>)
+        })
     }
 }
 

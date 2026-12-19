@@ -147,6 +147,8 @@ where
         Self {
             commit: Box::new(commit),
             round_scheduler: Box::new(ReferenceBackend),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            metal: None,
             spartan_outer_uniskip: Box::new(ReferenceBackend),
             spartan_outer_remainder: Box::new(ReferenceOuterRemainder),
             spartan_product_uniskip: Box::new(ReferenceBackend),

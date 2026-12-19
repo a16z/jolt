@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use jolt_cuda::AbiType;
 use jolt_field::{One, Ring, Zero};
 use jolt_kernels::__device::{
-    claim_reduction_suffix_vars, OptimizedProductRemainder, OptimizedProductUniskip,
+    claim_reduction_suffix_vars, Decline, OptimizedProductRemainder, OptimizedProductUniskip,
     ProductScanner, SpartanRound,
 };
 use jolt_kernels::uniskip::{ProductUniskipUpstream, UniskipKernel};
@@ -15,7 +15,7 @@ use jolt_witness::RandomAccessRows;
 use crate::prefix::MIN_CYCLES;
 use crate::resident::ResidentTrace;
 use crate::rounds::{combine, Factors, RoundScratch, THREADS};
-use crate::slot::{device_error, round_error, Decline, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Kernel, Plan, PlanContext};
 use crate::spartan::{dense_cycles, Scan, Source};
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;

@@ -43,11 +43,14 @@ pub mod akita;
 mod backend;
 mod commitment;
 pub mod committed_program;
+mod device;
 mod error;
 #[cfg(feature = "field-inline")]
 pub mod field_inline;
 mod kernel;
 pub mod mem;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod metal;
 pub mod opening;
 pub mod optimized;
 pub mod precommitted_reduction;
@@ -77,6 +80,7 @@ pub use reference::ReferenceBackend;
 
 #[doc(hidden)]
 pub mod __device {
+    pub use crate::device::{Admission, AdmitKernel, Decline, DeviceSlot, Policy};
     pub use crate::optimized::booleanity::{
         BooleanityCycleScan, BooleanityCycleScanner, OptimizedBooleanityAddress,
         OptimizedBooleanityCycle,

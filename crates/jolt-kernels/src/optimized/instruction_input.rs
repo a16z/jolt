@@ -252,6 +252,43 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         })
     }
 
+    /// The kernel resumed after a device ran `bound_rounds` rounds, passing
+    /// its already-bound split-eq state and the active prefix (`0..prefix_len`,
+    /// with implicit zero suffix) of all ten tables in output-claim order.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn resume_dense_prefix(
+        gruen: GruenSplitEqPolynomial<F>,
+        gamma: F,
+        total_rounds: usize,
+        bound_rounds: usize,
+        prefix_len: usize,
+        tables: Vec<Vec<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let remaining = total_rounds.checked_sub(bound_rounds);
+        if tables.len() != NUM_TABLES
+            || remaining.is_none_or(|remaining| {
+                prefix_len > (1usize << remaining)
+                    || tables.iter().any(|table| table.len() != prefix_len)
+            })
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "instruction input dense handoff has the wrong shape",
+            });
+        }
+        let mut progress = RoundProgress::new(total_rounds);
+        for _ in 0..bound_rounds {
+            progress.advance();
+        }
+        Ok(Self {
+            prefix_len,
+            tail: [F::zero(); NUM_TABLES],
+            progress,
+            gamma,
+            state: InputState::Dense(tables),
+            gruen,
+        })
+    }
+
     /// Constant and leading coefficients of the native quadratic, with its
     /// endpoint at one when the equality factor cannot recover it.
     fn native_q_terms<const TERMS: usize>(

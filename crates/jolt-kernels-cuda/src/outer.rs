@@ -6,7 +6,7 @@ use jolt_claims::protocols::composed::r1cs::{
 use jolt_cuda::{AbiType, CudaError, Violation};
 use jolt_field::{One, Ring};
 use jolt_kernels::__device::{
-    OptimizedOuterRemainder, OptimizedOuterUniskip, OuterScanner, SpartanRound,
+    Decline, OptimizedOuterRemainder, OptimizedOuterUniskip, OuterScanner, SpartanRound,
 };
 use jolt_kernels::uniskip::UniskipKernel;
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
@@ -17,7 +17,7 @@ use jolt_witness::RandomAccessRows;
 use crate::abi::OuterKernels;
 use crate::resident::ResidentTrace;
 use crate::rounds::{combine, dense_rows, reduction_chunks, Factors, RoundScratch, TERMS, THREADS};
-use crate::slot::{device_error, round_error, Decline, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Kernel, Plan, PlanContext};
 use crate::spartan::{self, Scan, Source};
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;

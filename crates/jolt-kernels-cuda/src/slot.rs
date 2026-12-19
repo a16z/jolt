@@ -3,33 +3,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use jolt_cuda::CudaError;
-use jolt_kernels::{
-    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
-};
+use jolt_kernels::__device::{Admission, AdmitKernel, Decline};
+use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows};
-use tracing::{field, Span};
+use tracing::Span;
 
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
-use crate::{CudaConfig, Policy, Scalar};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(crate) enum Decline {
-    BelowMinimumSize,
-    Capacity { needed: u64, free: u64 },
-    UnsupportedShape(&'static str),
-}
-
-impl Decline {
-    fn reason(self) -> &'static str {
-        match self {
-            Self::BelowMinimumSize => "below the device kernel's minimum cycles per worker",
-            Self::Capacity { .. } => "insufficient free device memory",
-            Self::UnsupportedShape(reason) => reason,
-        }
-    }
-}
+use crate::{CudaConfig, Scalar};
 
 pub(crate) fn round_error(error: CudaError) -> SumcheckKernelError<Scalar> {
     SumcheckKernelError::ComputeBackend {
@@ -57,13 +38,19 @@ pub(crate) struct Fallback {
 }
 
 impl Fallback {
-    pub fn record(&self) {
+    fn record_plan(&self) {
         let span = Span::current();
         let _ = span.record("gang_size", self.workers);
         if let Some(bytes) = self.plan_bytes {
             let _ = span.record("plan_bytes", bytes);
         }
-        let _ = span.record("declined", field::debug(self.decline));
+    }
+
+    /// Replays the front's decline on a paired remainder's span.
+    #[cfg(not(feature = "field-inline"))]
+    pub fn record(&self) {
+        self.record_plan();
+        let _ = Span::current().record("declined", tracing::field::debug(self.decline));
     }
 }
 
@@ -149,7 +136,10 @@ impl PlanContext<'_> {
 }
 
 impl CudaConfig {
-    pub(crate) fn admit_trace(
+    /// Plans against the gang's free memory before any device allocation,
+    /// upload or launch, and records the gang size and the plan's bytes. The
+    /// caller owns a decline.
+    fn plan_trace(
         &self,
         runtime: &Runtime,
         session: &ProofSession,
@@ -197,14 +187,23 @@ impl CudaConfig {
                 let _ = span.record("gang_size", workers);
                 let _ = span.record("plan_bytes", plan.bytes());
             }
-            TracePlan::Declined(fallback) => {
-                fallback.record();
-                if self.policy == Policy::Strict {
-                    return Err(KernelError::Unsupported {
-                        reason: fallback.decline.reason(),
-                    });
-                }
-            }
+            TracePlan::Declined(fallback) => fallback.record_plan(),
+        }
+        Ok(decision)
+    }
+
+    /// [`Self::plan_trace`] for a slot that no `DeviceSlot` wraps: a decline
+    /// goes through the config's policy here.
+    pub(crate) fn admit_trace(
+        &self,
+        runtime: &Runtime,
+        session: &ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+        plan: impl FnOnce(PlanContext) -> Result<Plan, Decline>,
+    ) -> Result<TracePlan, KernelError<Scalar>> {
+        let decision = self.plan_trace(runtime, session, witness, plan)?;
+        if let TracePlan::Declined(fallback) = &decision {
+            self.policy.decline(fallback.decline)?;
         }
         Ok(decision)
     }
@@ -250,36 +249,36 @@ pub(crate) trait DeviceKernel<R: ConcreteSumcheck<Scalar>> {
     ) -> Kernel<R>;
 }
 
-pub(crate) struct DeviceSlot<K, R: ConcreteSumcheck<Scalar>> {
+/// Admits a [`DeviceKernel`]'s plan against the gang's free memory before any
+/// device allocation, upload or launch. After admission a device failure is
+/// an error, never a decline.
+pub(crate) struct Planned<K> {
     pub device: K,
-    pub fallback: Box<dyn PrepareKernel<Scalar, R>>,
     pub config: CudaConfig,
     pub runtime: Arc<Runtime>,
 }
 
-impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> PrepareKernel<Scalar, R>
-    for DeviceSlot<K, R>
-{
-    fn prepare(
+impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> AdmitKernel<Scalar, R> for Planned<K> {
+    fn admit(
         &self,
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
-    ) -> Kernel<R> {
+    ) -> Result<Admission<Scalar, R>, KernelError<Scalar>> {
         let decline = self.device.preflight(witness)?;
         match self
             .config
-            .admit_trace(&self.runtime, session, witness, |cx| {
+            .plan_trace(&self.runtime, session, witness, |cx| {
                 if let Some(decline) = decline {
                     return Err(decline);
                 }
                 self.device.plan(cx, &inputs)
             })? {
-            TracePlan::Admitted(plan) => {
-                self.device
-                    .prepare(&self.runtime, plan, session, witness, inputs)
-            }
-            TracePlan::Declined(_) => self.fallback.prepare(session, witness, inputs),
+            TracePlan::Admitted(plan) => self
+                .device
+                .prepare(&self.runtime, plan, session, witness, inputs)
+                .map(Ok),
+            TracePlan::Declined(fallback) => Ok(Err(fallback.decline)),
         }
     }
 }
