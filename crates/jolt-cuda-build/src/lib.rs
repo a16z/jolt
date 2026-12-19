@@ -18,12 +18,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::cmp::Reverse;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Error, Result, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 const DEFAULT_ARCHS: &str = "75;80;86;89;90;120";
 
@@ -76,6 +80,7 @@ impl Build {
     /// Select nvcc via NVCC, CUDA_PATH/bin/nvcc, or PATH, in that order.
     /// JOLT_CUDA_ARCHS selects native targets separated by semicolons.
     /// Always include compute_75 PTX for forward compatibility.
+    /// Families compile concurrently, at most Cargo's NUM_JOBS at a time.
     pub fn compile(mut self) -> Result<()> {
         let out =
             PathBuf::from(env::var_os("OUT_DIR").ok_or_else(|| Error::other("missing OUT_DIR"))?);
@@ -116,36 +121,32 @@ impl Build {
                 fs::remove_file(path)?;
             }
         }
+        let mut jobs = Vec::new();
         for file in files
             .iter()
             .filter(|p| p.extension().is_some_and(|e| e == "cu"))
         {
             let fatbin = out.join(file).with_extension("fatbin");
             if let Some(flags) = &flags {
-                self.run(&self.dir.join(file), &fatbin, flags)?;
+                jobs.push(self.job(self.dir.join(file), fatbin, flags));
             } else {
                 fs::write(fatbin.with_added_extension("cmd"), self.owner())?;
                 fs::write(fatbin, [])?;
             }
         }
         if let Some(check) = self.check.as_ref().filter(|_| self.enabled) {
-            self.run(check, &out.join("driver.o"), &["-c", "-arch=sm_75"])?;
+            jobs.push(self.job(check.clone(), out.join("driver.o"), &["-c", "-arch=sm_75"]));
         }
-        Ok(())
+        self.run(&out, jobs)
     }
 
     fn owner(&self) -> String {
         format!("jolt-cuda-build {}\n", self.name)
     }
 
-    fn run(&self, source: &Path, output: &Path, flags: &[impl AsRef<OsStr>]) -> Result<()> {
-        let nvcc = env::var_os("NVCC")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("CUDA_PATH").map(|dir| PathBuf::from(dir).join("bin/nvcc")))
-            .unwrap_or_else(|| PathBuf::from("nvcc"));
+    fn job(&self, source: PathBuf, output: PathBuf, flags: &[impl AsRef<OsStr>]) -> Job {
         let depfile = output.with_added_extension("d");
-        let stamp = output.with_added_extension("cmd");
-        let mut command = Command::new(&nvcc);
+        let mut command = Command::new(nvcc());
         let _ = command
             .args(["-std=c++17", "-MD", "-MT", "jolt", "-MF"])
             .arg(&depfile)
@@ -153,62 +154,131 @@ impl Build {
         for include in &self.includes {
             let _ = command.arg("-I").arg(include);
         }
-        let _ = command.arg(source).arg("-o").arg(output);
-
-        // Cargo reruns the whole script when any header changes. Reuse a family
-        // only if its own prerequisites and compiler invocation are unchanged.
+        let _ = command.arg(&source).arg("-o").arg(&output);
         let invocation = format!("{}{command:?}", self.owner());
-        let cached = || {
-            if output.metadata().ok()?.len() == 0 || fs::read_to_string(&stamp).ok()? != invocation
-            {
-                return None;
+        Job {
+            source,
+            stamp: output.with_added_extension("cmd"),
+            output,
+            depfile,
+            command,
+            invocation,
+            status: None,
+        }
+    }
+
+    fn run(&self, out: &Path, mut jobs: Vec<Job>) -> Result<()> {
+        // The slowest job bounds the build, so start the largest sources first.
+        jobs.sort_by_cached_key(|job| Reverse(fs::metadata(&job.source).map_or(0, |m| m.len())));
+        let mut deps = Vec::with_capacity(jobs.len());
+        let mut stale = Vec::new();
+        for job in &mut jobs {
+            if let Some(cached) = job.cached() {
+                deps.push(cached);
+            } else {
+                fs::write(&job.stamp, self.owner())?;
+                fs::write(job.pending(), &job.invocation)?;
+                stale.push(job);
             }
-            let start = stamp.metadata().ok()?.modified().ok()?;
-            let deps = dependencies(&fs::read_to_string(&depfile).ok()?).ok()?;
-            for path in &deps {
-                if path.metadata().ok()?.modified().ok()? > start {
-                    return None;
+        }
+        let width = env::var("NUM_JOBS")
+            .ok()
+            .and_then(|jobs| jobs.parse().ok())
+            .unwrap_or(1)
+            .max(1)
+            .min(stale.len());
+        let queue = Mutex::new(stale.iter_mut());
+        let failed = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for _ in 0..width {
+                let _ = scope.spawn(|| {
+                    while !failed.load(Ordering::Relaxed) {
+                        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                        let Some(job) = next else { break };
+                        let status = job.command.status();
+                        if !status.as_ref().is_ok_and(ExitStatus::success) {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        job.status = Some(status);
+                    }
+                });
+            }
+        });
+        // Keep every job that succeeded, then report the first one that did not.
+        let mut failure = None;
+        for job in stale {
+            let error = match &job.status {
+                Some(Ok(status)) if status.success() => {
+                    deps.push(dependencies(&fs::read_to_string(&job.depfile)?)?);
+                    fs::rename(job.pending(), &job.stamp)?;
+                    continue;
                 }
-            }
-            Some(deps)
-        };
-        let deps = if let Some(deps) = cached() {
-            deps
-        } else {
-            fs::write(&stamp, self.owner())?;
-            let pending = stamp.with_added_extension("pending");
-            fs::write(&pending, invocation)?;
-            let status = command.status().map_err(|err| {
-                Error::other(format!(
-                    "{}: could not execute {} ({err}). Set NVCC or CUDA_PATH",
-                    self.name,
-                    nvcc.display()
-                ))
-            })?;
-            if !status.success() {
-                return Err(Error::other(format!(
-                    "{}: nvcc failed for {} with {status}",
-                    self.name,
-                    source.display()
-                )));
-            }
-            let deps = dependencies(&fs::read_to_string(depfile)?)?;
-            fs::rename(pending, stamp)?;
-            deps
-        };
+                Some(Ok(status)) => {
+                    format!("nvcc failed for {} with {status}", job.source.display())
+                }
+                Some(Err(err)) => format!(
+                    "could not execute {} ({err}). Set NVCC or CUDA_PATH",
+                    nvcc().display()
+                ),
+                None => format!("{} was not compiled after a failure", job.source.display()),
+            };
+            failure = failure.or(Some(Error::other(format!("{}: {error}", self.name))));
+        }
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
         // A prerequisite this build generated into OUT_DIR is newer than the
         // script's start, so watching it would make Cargo run the script
         // again on the next build.
-        let generated = output.parent();
         let mut stdout = io::stdout().lock();
-        for path in deps
-            .iter()
-            .filter(|path| generated.is_none_or(|out| !path.starts_with(out)))
-        {
+        for path in deps.iter().flatten().filter(|path| !path.starts_with(out)) {
             writeln!(stdout, "cargo:rerun-if-changed={}", path.display())?;
         }
         Ok(())
     }
+}
+
+/// One nvcc invocation. Its stamp records the invocation once the output is built.
+struct Job {
+    source: PathBuf,
+    output: PathBuf,
+    depfile: PathBuf,
+    stamp: PathBuf,
+    command: Command,
+    invocation: String,
+    /// `None` until the job runs; jobs after a failure never run.
+    status: Option<Result<ExitStatus>>,
+}
+
+impl Job {
+    fn pending(&self) -> PathBuf {
+        self.stamp.with_added_extension("pending")
+    }
+
+    /// Cargo reruns the whole script when any header changes. Reuse a job
+    /// only if its own prerequisites and compiler invocation are unchanged.
+    fn cached(&self) -> Option<Vec<PathBuf>> {
+        if self.output.metadata().ok()?.len() == 0
+            || fs::read_to_string(&self.stamp).ok()? != self.invocation
+        {
+            return None;
+        }
+        let start = self.stamp.metadata().ok()?.modified().ok()?;
+        let deps = dependencies(&fs::read_to_string(&self.depfile).ok()?).ok()?;
+        for path in &deps {
+            if path.metadata().ok()?.modified().ok()? > start {
+                return None;
+            }
+        }
+        Some(deps)
+    }
+}
+
+fn nvcc() -> PathBuf {
+    env::var_os("NVCC")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("CUDA_PATH").map(|dir| PathBuf::from(dir).join("bin/nvcc")))
+        .unwrap_or_else(|| PathBuf::from("nvcc"))
 }
 
 fn fatbin_flags(arches: &str) -> Result<Vec<String>> {
