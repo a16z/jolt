@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797662055416,
+  "lastUpdate": 1797668918124,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -293986,6 +293986,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 912472,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0029819dcc0b65e868dbc9c0c214b4c42fc21ef2",
+          "message": "perf(cuda): split resident trace rows into values and indexed metadata (#2640)\n\nEach physical shard is read once during upload. The four value slots of a\nrow are packed straight into pinned buffers and its remaining 32 bytes are\ninterned into a per-shard dictionary, so a resident row holds 32 bytes of\nvalues and a 4-byte metadata index instead of a 64-byte row. Large shards\npack on a private pool of up to 16 threads. Shards above 2^18 rows\nalternate between two pinned halves, which each worker keeps across\nproofs, so the CPU packs one batch while the GPU receives the previous\none; smaller shards pack once and copy once. Every resident scanner reads\nvalues and metadata through the generated row accessors, and the split\nrows stay resident until the session releases the trace: the Akita\nbytecode pass on shards of 2^28 rows or more no longer replaces them with\n16-byte update pairs. Admission charges 36 bytes per physical row plus 32\nbytes per dictionary entry, assuming one entry per row until the upload\nhas run, and declines a shard too long for u32 metadata indices. The\nprofiler reports the actual upload bytes including the dictionary, and the\nNsight analysis separates the three allocations from setup and scratch.\n\njolt-cuda's Staging, DeviceBuffer::copy_in_staged and\nCudaError::StagingAbandoned are removed with their tests, and jolt-cuda no\nlonger depends on rayon: the previous trace upload was their only\nproduction caller.\n\nFixes that earlier PRs in the stack deferred to its top:\n\n* Each split-eq scan decides its last device round once on the host,\n  through rounds::LastRound, and sends the decision in its request as a\n  gather flag: Spartan outer and product, instruction input, read-RAF,\n  Booleanity cycle, bytecode cycle, both RA virtualizations and register\n  read/write. The RAM and register value scans send their own flag.\n  Instruction input, Spartan and register read/write reject a gather\n  before their tables are dense with a typed error; instruction input\n  previously handed the host uninitialized rows.\n\n* RAM read/write sends its final bind as RamRequest::Finish, and its\n  worker checks each request against the remaining length. An address\n  round that reached length one used to return the bound claims instead\n  of samples.\n\n* jolt-poly's split_eq_vars, returning SplitEqVars { high, low }, owns the\n  equality split that TensorEqTable and GruenSplitEqPolynomial use, and\n  the CUDA planners that size tables in that split take it from there.\n  The Spartan outer row split has one owner, row_inner_vars.\n\n* The Booleanity cycle, Spartan, instruction input, read-RAF and register\n  scanners return a requested endpoint as an Option, and the CPU kernels\n  reject a reply whose endpoint presence disagrees with the request. One\n  set of helpers owns the endpoint term count and split.\n\n* RoundOrder now also checks the round order of Booleanity, bytecode and\n  instruction read RAF, the RAM RA and increment cycle reductions, RAM\n  read/write's device wrapper, register read/write, the RAM and register\n  value kernels and the precommitted reductions. The cycle reductions now\n  reject a repeated round 0, a bind on the first call and a final bind\n  with no message.\n\n* Size and shape faults report their own values as LengthMismatch, now\n  displayed as held against expected, instead of MissingAllocation or a\n  LaunchDimension of an unrelated length. A count that overflows a u32\n  launch argument reports LaunchDimension with that count. Request-order\n  faults report the new Violation::OutOfOrder.\n\n* Bytecode and read-RAF device code read split-eq weights through RoundEq,\n  device code takes the padding PC, the RA factor bound and the corner\n  layout from generated headers, and packed RAM words are decoded through\n  RamWord.\n\n* Plan declines that cannot fire are removed. Five that protect a\n  chunks_exact split stay as guards commented with the bound that makes\n  them unreachable, and the bytecode address plan declines on\n  ProductTables::check, the worker's own predicate.\n\n* Docs state the scanner call and eq contracts, the register hand-off,\n  how a declined device-only seam falls back, which derived device columns\n  stay resident until session release, and when the upload uses two pinned\n  halves. Tests pin RoundOrder to the driver's round order, the register\n  read/write address-first decline, the packer round trip and the split\n  that split_eq_vars gives each equality factor.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T23:23:55-08:00",
+          "tree_id": "0766e7e61077b44a1a223a33ad7fc5d7ff69af72",
+          "url": "https://github.com/a16z/jolt/commit/0029819dcc0b65e868dbc9c0c214b4c42fc21ef2"
+        },
+        "date": 1797668907806,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.0705,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888860,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2051,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464292,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464188,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464408,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6553,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463940,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 889540,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.4485,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464000,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.8824,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463724,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 3.881,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131136,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.5784,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 891016,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.513,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464568,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3745,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463856,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 20.6854,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463596,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.418,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 464012,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 28.9407,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 743592,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.3476,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 600328,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 59.9061,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629764,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.4939,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464000,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7419,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463548,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 15.4238,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 891140,
             "unit": "KB",
             "extra": ""
           }
