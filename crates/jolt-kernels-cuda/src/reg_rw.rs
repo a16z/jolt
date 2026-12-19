@@ -10,14 +10,16 @@ use jolt_kernels::__device::{
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::EqPolynomial;
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage4::registers_read_write_checking::RegistersReadWriteChecking;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RegRwKernels;
 use crate::prefix::dimension;
-use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, download_at, Buffer, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
+use crate::rounds::{
+    download, download_at, endpoint_terms, split_endpoints, Buffer, LastRound, RoundPlan,
+    RoundScratch, TERMS, THREADS,
+};
 use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -72,7 +74,7 @@ impl DeviceKernel<Relation> for RegRw {
         }
         let workers = cx.workers;
         let local = cycles / workers;
-        if local < 2 * TILE || 1usize << (log_t / 2) < workers {
+        if local < 2 * TILE {
             return Err(Decline::BelowMinimumSize);
         }
         let physical = cx.rows.physical_cycles();
@@ -104,7 +106,8 @@ impl DeviceKernel<Relation> for RegRw {
         OptimizedRegistersReadWrite::with_scanner(session, inputs, |session, eq| {
             let trace = ResidentTrace::acquire(runtime, session, plan)?;
             let local = trace.cycles / trace.workers();
-            let plans = RoundPlan::through(eq, trace.workers(), 1).map_err(device_error)?;
+            let plans =
+                RoundPlan::through(eq, trace.workers(), LastRound::FINAL).map_err(device_error)?;
             let requests = plans
                 .into_iter()
                 .map(|plan| RegRequest::Start { plan, local, gamma });
@@ -191,6 +194,7 @@ pub(crate) struct RegRound {
     pairs: usize,
     bind: Option<Scalar>,
     need_one: bool,
+    gather: bool,
     low: Option<Arc<[Scalar]>>,
 }
 
@@ -210,6 +214,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
     ) -> Result<RegisterScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.0.workers();
         let pairs = pairs / workers;
+        let gather = LastRound::FINAL.reached(pairs);
         let low: Option<Arc<[Scalar]>> = if challenges.len() <= MAX_WINDOW.ilog2() as usize {
             let point: Vec<_> = challenges.iter().rev().copied().collect();
             let mut values = EqPolynomial::<Scalar>::evals(&point, None);
@@ -229,19 +234,26 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
             pairs,
             bind: challenges.last().copied(),
             need_one,
+            gather,
             low,
         };
         let requests = (0..workers).map(|_| RegRequest::Round(round.clone()));
-        let mut endpoints = [Scalar::zero(); TERMS];
+        let mut endpoints = [Scalar::zero(); 2];
+        let mut one = need_one.then(Scalar::zero);
         let mut groups = Vec::new();
         for reply in self.0.reg_rw(requests).map_err(round_error)? {
             match reply {
-                RegReply::Scan(RegisterScan::Endpoints(terms)) if pairs > 1 => {
+                RegReply::Scan(RegisterScan::Endpoints(terms, at_one))
+                    if !gather && at_one.is_some() == need_one =>
+                {
                     for (sum, x) in endpoints.iter_mut().zip(terms) {
                         *sum += x;
                     }
+                    for (sum, x) in one.iter_mut().zip(at_one) {
+                        *sum += x;
+                    }
                 }
-                RegReply::Scan(RegisterScan::Groups(rows)) if pairs == 1 => groups.extend(rows),
+                RegReply::Scan(RegisterScan::Groups(rows)) if gather => groups.extend(rows),
                 _ => {
                     return Err(SumcheckKernelError::InvariantViolation {
                         reason: "unexpected register worker reply",
@@ -249,10 +261,10 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
                 }
             }
         }
-        if pairs == 1 {
+        if gather {
             Ok(RegisterScan::Groups(groups))
         } else {
-            Ok(RegisterScan::Endpoints(endpoints))
+            Ok(RegisterScan::Endpoints(endpoints, one))
         }
     }
 }
@@ -393,11 +405,11 @@ impl RegWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         request: RegRequest,
     ) -> Result<RegReply, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         match request {
             RegRequest::Download => {
                 let dest = self
@@ -430,7 +442,9 @@ impl RegWorker {
                         self.kernels.reg_masks.launch(
                             stream,
                             Grid::new(n.div_ceil(THREADS), THREADS),
-                            rows,
+                            rows.values(),
+                            rows.ids(),
+                            rows.tails(),
                             n,
                             &mut masks,
                             &mut dest,
@@ -474,7 +488,7 @@ impl RegWorker {
                     violation: Violation::MissingAllocation,
                 })?;
                 let scan = state.round(&self.kernels, stream, rows, &round)?;
-                if round.pairs == 1 {
+                if round.gather {
                     let _ = self.states.remove(&id);
                 }
                 Ok(RegReply::Scan(scan))
@@ -492,38 +506,53 @@ impl State {
         &mut self,
         kernels: &RegRwKernels<Scalar>,
         stream: Stream<'_>,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         round: &RegRound,
     ) -> Result<RegisterScan<Scalar>, CudaError> {
         let RegRound {
             pairs,
             bind,
             need_one,
+            gather,
             ref low,
         } = *round;
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         let width = self.width;
+        if gather && live != 0 && width < self.window {
+            return Err(CudaError::Contract {
+                operation: "register gather",
+                violation: Violation::OutOfOrder,
+            });
+        }
         self.width *= 2;
         if width == 1 && live != 0 {
             return self.endpoints(kernels, stream, dimension(partials(live))?, need_one);
         }
         let eq = self.scratch.next(pairs, bind.is_some())?;
         if live == 0 {
-            return if pairs == 1 {
+            return if gather {
                 self.data.gather(stream, 0, 1, &self.columns)
             } else {
-                Ok(RegisterScan::Endpoints([Scalar::zero(); 3]))
+                Ok(RegisterScan::Endpoints(
+                    [Scalar::zero(); 2],
+                    need_one.then(Scalar::zero),
+                ))
             };
         }
         let n = dimension(live)?;
         let low = low.as_deref();
-        let expected = (width <= MAX_WINDOW).then_some(2 * width);
-        if low.map(<[Scalar]>::len) != expected {
+        if low.is_some() != (width <= MAX_WINDOW) {
+            return Err(CudaError::Contract {
+                operation: "register window weights",
+                violation: Violation::OutOfOrder,
+            });
+        }
+        if let Some(low) = low.filter(|low| low.len() != 2 * width) {
             return Err(CudaError::Contract {
                 operation: "register window weights",
                 violation: Violation::LengthMismatch {
-                    from: low.map_or(0, <[Scalar]>::len),
-                    to: expected.unwrap_or(0),
+                    from: low.len(),
+                    to: 2 * width,
                 },
             });
         }
@@ -578,7 +607,9 @@ impl State {
                     kernels.reg_prefix.launch(
                         stream,
                         Grid::new(blocks, THREADS),
-                        rows,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         n,
                         dimension(width)?,
                         &self.low,
@@ -593,7 +624,9 @@ impl State {
                     kernels.reg_windows.launch(
                         stream,
                         Grid::new(blocks, THREADS),
-                        rows,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         n,
                         dimension(width)?,
                         &self.low,
@@ -616,7 +649,9 @@ impl State {
                     kernels.reg_materialize.launch(
                         stream,
                         Grid::new(dimension(self.groups)?, threads),
-                        rows,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         n,
                         &self.header,
                         dimension(width)?,
@@ -643,7 +678,7 @@ impl State {
                 }
                 self.groups = next;
             }
-            if pairs == 1 {
+            if gather {
                 return self.data.gather(stream, self.groups, step, &self.columns);
             }
             blocks = dimension(self.groups.div_ceil(2))?;
@@ -680,7 +715,7 @@ impl State {
         need_one: bool,
     ) -> Result<RegisterScan<Scalar>, CudaError> {
         let scratch = &mut self.scratch;
-        let count = if need_one { TERMS } else { TERMS - 1 };
+        let count = endpoint_terms(need_one);
         // SAFETY: each scan emitted at least count rows of blocks partials.
         unsafe {
             kernels.reg_reduce.launch(
@@ -691,16 +726,14 @@ impl State {
                 &mut scratch.out,
             )?;
         }
-        let mut values = download(stream, &scratch.out, count)?;
-        if !need_one {
-            values.push(Scalar::zero());
-        }
-        let terms = values
-            .try_into()
-            .map_err(|_: Vec<Scalar>| CudaError::Contract {
-                operation: "register endpoints",
-                violation: Violation::MissingAllocation,
-            })?;
-        Ok(RegisterScan::Endpoints(terms))
+        let values = download(stream, &scratch.out, count)?;
+        let (terms, one) = split_endpoints(&values, need_one).ok_or(CudaError::Contract {
+            operation: "register endpoints",
+            violation: Violation::LengthMismatch {
+                from: values.len(),
+                to: count,
+            },
+        })?;
+        Ok(RegisterScan::Endpoints(terms, one))
     }
 }

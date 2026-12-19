@@ -35,6 +35,12 @@ pub(crate) fn dense_cycles(local: usize) -> usize {
     }
 }
 
+/// Low cycle variables in the row kernels' inner equality factor; the outer
+/// factor holds the rest.
+fn row_inner_vars(log_t: usize) -> usize {
+    log_t / 2
+}
+
 pub(crate) fn grid(cycles: u32, width: u32, uniskip: bool) -> (u32, u32, u32) {
     const GROUPS: u32 = OuterKernels::<Scalar>::OPENING_GROUPS;
     let threads = if cfg!(feature = "akita") {
@@ -66,7 +72,7 @@ impl Paired for CudaOuter {
         if local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("outer shard too large"));
         }
-        let inner = 1 << (log_t / 2);
+        let inner = 1 << row_inner_vars(log_t);
         let outer = local / inner;
         let (front_blocks, ..) = grid(local as u32, inner as u32, true);
         let front = NODES * (front_blocks as usize + 1) + 5 * inner + outer;
@@ -162,7 +168,7 @@ impl CudaOuter {
         cycle: &[Scalar],
         kernel: RowKernel,
     ) -> Result<[Scalar; N], CudaError> {
-        let (outer, inner) = cycle.split_at(cycle.len().div_ceil(2));
+        let (outer, inner) = cycle.split_at(cycle.len() - row_inner_vars(cycle.len()));
         let outer = EqPolynomial::evals(outer, None);
         let inner = EqPolynomial::evals(inner, None);
         let factors = Factors::shards(&inner, &outer, kernel.scales(), self.trace.workers());

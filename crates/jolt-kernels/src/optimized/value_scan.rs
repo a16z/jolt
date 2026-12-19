@@ -11,7 +11,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use super::ram_val_check::RamValCheckKernel;
 use super::registers_val_evaluation::ValEvaluationKernel;
-use super::support::{RoundProgress, SplitLt};
+use super::support::{RoundOrder, SplitLt};
 use crate::{
     KernelError, MaybeAllocative, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
@@ -59,10 +59,9 @@ pub trait ValueScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static {
 }
 
 pub(super) trait ValueTail<F: JoltField>: SumcheckKernel<F> + Sized + 'static {
-    fn progress(&self) -> &RoundProgress;
-
+    /// Continues the rounds from the scan's started `rounds`.
     fn from_columns(
-        progress: RoundProgress,
+        rounds: RoundOrder,
         inc: Vec<F>,
         selector: Vec<F>,
         lt: SplitLt<F>,
@@ -77,7 +76,7 @@ pub(super) trait ValueTail<F: JoltField>: SumcheckKernel<F> + Sized + 'static {
         let first = scanner.start(address, cycle, lt_offset)?;
         Ok(Box::new(ScannedValue::<F, S, Self>::Scan {
             scanner,
-            progress: RoundProgress::new(cycle.len()),
+            rounds: RoundOrder::new(cycle.len()),
             first: Some(first),
         }))
     }
@@ -87,33 +86,33 @@ pub(super) trait ValueTail<F: JoltField>: SumcheckKernel<F> + Sized + 'static {
 enum ScannedValue<F: JoltField, S, H> {
     Scan {
         scanner: S,
-        progress: RoundProgress,
+        rounds: RoundOrder,
         first: Option<[F; 3]>,
     },
     Host(Box<H>),
 }
 
-impl<F: JoltField, S, H: ValueTail<F>> ScannedValue<F, S, H> {
-    fn progress(&self) -> &RoundProgress {
-        match self {
-            Self::Scan { progress, .. } => progress,
-            Self::Host(host) => host.progress(),
-        }
-    }
-
-    fn incomplete(&self) -> SumcheckKernelError<F> {
-        let progress = self.progress();
-        SumcheckKernelError::NotFullyBound {
-            remaining: progress.total() - progress.bound(),
-        }
-    }
+/// The scan's `finish_rounds` rejects the final bind without advancing its
+/// order, so claims requested from a scan with rounds are early. A zero-round
+/// scan is complete but never hands its columns to the host.
+fn scanning<F: JoltField>(rounds: &RoundOrder) -> SumcheckKernelError<F> {
+    rounds
+        .progress()
+        .require_complete()
+        .err()
+        .unwrap_or(SumcheckKernelError::InvariantViolation {
+            reason: "zero-round value scan has no columns",
+        })
 }
 
 impl<F: JoltField, S: ValueScanner<F>, H: ValueTail<F>> ProveRounds<F, SumcheckKernelError<F>>
     for ScannedValue<F, S, H>
 {
     fn num_rounds(&self) -> usize {
-        self.progress().total()
+        match self {
+            Self::Scan { rounds, .. } => rounds.progress().total(),
+            Self::Host(host) => host.num_rounds(),
+        }
     }
 
     fn prove_round(
@@ -122,39 +121,29 @@ impl<F: JoltField, S: ValueScanner<F>, H: ValueTail<F>> ProveRounds<F, SumcheckK
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round >= self.num_rounds()
-            || round != self.progress().bound() + usize::from(bind.is_some())
-            || bind.is_some() != (round > 0)
-        {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "invalid value round",
-            });
-        }
-        let (scanner, progress, first) = match self {
+        let (scanner, rounds, first) = match self {
             Self::Host(host) => return host.prove_round(bind, round, previous_claim),
             Self::Scan {
                 scanner,
-                progress,
+                rounds,
                 first,
-            } => (scanner, progress, first),
+            } => (scanner, rounds, first),
         };
-        if first.is_some() && bind.is_some() {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "invalid first value round",
-            });
-        }
+        rounds.check_round(bind.is_some(), round)?;
         let Some(r) = bind else {
             let samples = first
                 .take()
                 .ok_or(SumcheckKernelError::InvariantViolation {
                     reason: "missing first value samples",
                 })?;
+            rounds.record_message();
             return Ok(UnivariatePoly::from_evals_and_hint(
                 previous_claim,
                 &samples,
             ));
         };
-        progress.advance();
+        rounds.advance();
+        let progress = rounds.progress();
         let rows = 1usize << (progress.total() - progress.bound());
         let (inc, selector, lt) = match scanner.bind(r, rows)? {
             ValueStep::Samples(samples) => {
@@ -175,7 +164,7 @@ impl<F: JoltField, S: ValueScanner<F>, H: ValueTail<F>> ProveRounds<F, SumcheckK
             }
         };
         let (host, evals) = H::from_columns(
-            std::mem::replace(progress, RoundProgress::new(0)),
+            std::mem::replace(rounds, RoundOrder::new(0)),
             inc,
             selector,
             SplitLt::Dense(lt),
@@ -186,12 +175,13 @@ impl<F: JoltField, S: ValueScanner<F>, H: ValueTail<F>> ProveRounds<F, SumcheckK
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         match self {
-            Self::Host(host) if host.progress().bound() + 1 == host.progress().total() => {
-                host.finish_rounds(bind)
+            Self::Host(host) => host.finish_rounds(bind),
+            Self::Scan { rounds, .. } => {
+                rounds.check_final_bind()?;
+                Err(SumcheckKernelError::InvariantViolation {
+                    reason: "value scanner kept its columns through the final bind",
+                })
             }
-            _ => Err(SumcheckKernelError::InvariantViolation {
-                reason: "unexpected value final bind",
-            }),
         }
     }
 }
@@ -207,7 +197,7 @@ impl<F: JoltField, S: ValueScanner<F>, H: ValueTail<F>> SumcheckKernel<F>
     ) -> Result<SumcheckOutputClaims<F, Self::Relation>, SumcheckKernelError<F>> {
         match self {
             Self::Host(host) => host.output_claims(inputs),
-            Self::Scan { .. } => Err(self.incomplete()),
+            Self::Scan { rounds, .. } => Err(scanning(rounds)),
         }
     }
 
@@ -222,7 +212,7 @@ impl<F: JoltField, S: ValueScanner<F>, H: ValueTail<F>> SumcheckKernel<F>
             Self::Host(host) => {
                 host.validate_derived_tables(relation, input_points, output_points, challenges)
             }
-            Self::Scan { .. } => Err(self.incomplete()),
+            Self::Scan { rounds, .. } => Err(scanning(rounds)),
         }
     }
 }

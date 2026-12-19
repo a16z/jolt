@@ -6,6 +6,7 @@ use super::{
     JoltWitnessPlane, KernelError, MultilinearEvaluation, ProveRounds, ProverInputs, StageVal,
     SumcheckInputClaims, SumcheckKernel, SumcheckKernelError, SumcheckOutputClaims, UnivariatePoly,
 };
+use crate::optimized::support::{RoundChallenges, RoundOrder};
 use crate::MaybeAllocative;
 use std::ops::Range;
 
@@ -100,9 +101,7 @@ pub trait BytecodeAddressScanner<F: JoltField>: Send + MaybeAllocative + Sized +
             scanner: self,
             count,
             openings,
-            rounds: inputs.relation.rounds(),
-            next_round: 0,
-            challenges: Vec::new(),
+            rounds: RoundOrder::with_challenges(inputs.relation.rounds()),
             bound: None,
         }))
     }
@@ -113,9 +112,7 @@ struct DeviceBytecodeAddress<F: JoltField, S> {
     scanner: S,
     count: usize,
     openings: Vec<Option<(usize, F)>>,
-    rounds: usize,
-    next_round: usize,
-    challenges: Vec<F>,
+    rounds: RoundOrder<RoundChallenges<F>>,
     bound: Option<Vec<F>>,
 }
 
@@ -123,7 +120,7 @@ impl<F: JoltField, S: BytecodeAddressScanner<F>> ProveRounds<F, SumcheckKernelEr
     for DeviceBytecodeAddress<F, S>
 {
     fn num_rounds(&self) -> usize {
-        self.rounds
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -132,32 +129,27 @@ impl<F: JoltField, S: BytecodeAddressScanner<F>> ProveRounds<F, SumcheckKernelEr
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round >= self.rounds || round != self.next_round || bind.is_some() != (round != 0) {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "bytecode address round order",
-            });
+        self.rounds.check_round(bind.is_some(), round)?;
+        let evals = self
+            .scanner
+            .sample(bind, 1 << (self.num_rounds() - round - 1))?;
+        if let Some(r) = bind {
+            self.rounds.push(r);
         }
-        let evals = self.scanner.sample(bind, 1 << (self.rounds - round - 1))?;
-        self.challenges.extend(bind);
-        self.next_round += 1;
+        self.rounds.record_message();
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if self.next_round != self.rounds || self.bound.is_some() {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "bytecode address incomplete or already bound",
-            });
-        }
+        self.rounds.check_final_bind()?;
         let bound = self.scanner.finish(bind)?;
         if bound.len() != self.count + 1 {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "wrong number of bound bytecode stage terms",
             });
         }
-        self.challenges.push(bind);
-        self.challenges.reverse();
         self.bound = Some(bound);
+        self.rounds.push(bind);
         Ok(())
     }
 }
@@ -175,15 +167,24 @@ impl<F: JoltField, S: BytecodeAddressScanner<F>> SumcheckKernel<F> for DeviceByt
         &mut self,
         _: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<SumcheckOutputClaims<F, Self::Relation>, SumcheckKernelError<F>> {
+        self.rounds.progress().require_complete()?;
         let bound = self
             .bound
             .as_ref()
-            .ok_or(SumcheckKernelError::NotFullyBound {
-                remaining: self.rounds - self.challenges.len(),
+            .ok_or(SumcheckKernelError::InvariantViolation {
+                reason: "bound bytecode address terms missing after the final bind",
             })?;
         // Weights multiply the pushforwards only. Subtracting RAF recovers
         // the committed raw values even if the batching gamma was zero.
-        let int = IdentityPolynomial::new(self.rounds).evaluate(&self.challenges);
+        let point: Vec<F> = self
+            .rounds
+            .progress()
+            .as_slice()
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let int = IdentityPolynomial::new(self.num_rounds()).evaluate(&point);
         let val_stages = self
             .openings
             .iter()

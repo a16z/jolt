@@ -1,17 +1,16 @@
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
-use jolt_field::Zero;
+use jolt_field::{One, Zero};
 use jolt_kernels::__device::{Decline, RamRafScanner};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs};
 use jolt_poly::{EqPolynomial, TensorEqTable};
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage2::ram_raf_evaluation::RamRafEvaluation;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RafKernels;
 use crate::prefix::{dimension, MIN_CYCLES};
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, upload, Buffer, BUCKET_SLOTS, THREADS};
 use crate::slot::{device_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -92,7 +91,7 @@ impl RamRafScanner<Scalar> for CudaRafScanner {
         let bits = low_bits(tau_low.len(), self.trace.cycles / workers);
         let (high, low) = tau_low.split_at(tau_low.len() - 2 * bits);
         let high_eq = EqPolynomial::<Scalar>::evals(high, None);
-        let eq = TensorEqTable::new(low);
+        let eq = TensorEqTable::new_with_scaling_and_split(low, Scalar::one(), bits);
         let height = high_eq.len() / workers;
         let requests = high_eq.chunks_exact(height).map(|shard| RafRequest {
             weights: eq
@@ -145,7 +144,7 @@ impl RafKernels<Scalar> {
     pub(crate) fn scan(
         &self,
         context: &Context,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         request: RafRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let RafRequest {
@@ -155,7 +154,7 @@ impl RafKernels<Scalar> {
             lowest,
         } = request;
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         if !width.is_power_of_two() || width.ilog2() >= 16 {
             return Err(CudaError::Contract {
                 operation: "RAM RAF equality factor width",
@@ -186,7 +185,9 @@ impl RafKernels<Scalar> {
                 self.raf_scatter.launch(
                     stream,
                     Grid::new(live.div_ceil(THREADS), THREADS),
-                    rows,
+                    rows.values(),
+                    rows.ids(),
+                    rows.tails(),
                     live,
                     lowest,
                     n,

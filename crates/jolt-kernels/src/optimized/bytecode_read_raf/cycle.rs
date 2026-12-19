@@ -6,7 +6,10 @@ use super::{
     LazyRows, Polynomial, ProveRounds, ProverInputs, RoundProgress, SumcheckInputClaims,
     SumcheckKernel, SumcheckKernelError, SumcheckOutputClaims, UnivariatePoly,
 };
+use crate::optimized::support::RoundOrder;
 use crate::MaybeAllocative;
+
+const UNGATHERED: &str = "bytecode cycle columns never reached the host";
 
 pub enum BytecodeCycleStep<F> {
     /// Samples at zero and 2 through degree.
@@ -31,8 +34,7 @@ pub trait BytecodeCycleScanner<F: JoltField>: MaybeAllocative + Send + Sized + '
         let input = BytecodeCycleInput::new(&inputs)?;
         self.start(&input)?;
         Ok(Box::new(DeviceBytecodeCycle {
-            rounds: inputs.relation.rounds(),
-            next_round: 0,
+            rounds: RoundOrder::new(inputs.relation.rounds()),
             degree: inputs.relation.degree(),
             state: State::Device {
                 scanner: self,
@@ -54,8 +56,7 @@ enum State<F: JoltField, S> {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct DeviceBytecodeCycle<F: JoltField, S> {
-    rounds: usize,
-    next_round: usize,
+    rounds: RoundOrder,
     degree: usize,
     state: State<F, S>,
 }
@@ -64,7 +65,7 @@ impl<F: JoltField, S: BytecodeCycleScanner<F>> ProveRounds<F, SumcheckKernelErro
     for DeviceBytecodeCycle<F, S>
 {
     fn num_rounds(&self) -> usize {
-        self.rounds
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -73,18 +74,15 @@ impl<F: JoltField, S: BytecodeCycleScanner<F>> ProveRounds<F, SumcheckKernelErro
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round != self.next_round || round >= self.rounds || bind.is_some() != (round > 0) {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "bytecode cycle round order",
-            });
-        }
+        self.rounds.check_round(bind.is_some(), round)?;
+        let total = self.rounds.progress().total();
         let poly = match &mut self.state {
             State::Host(inner) => inner.prove_round(bind, round, previous_claim)?,
             State::Device {
                 scanner,
                 output_openings,
             } => {
-                let pairs = 1usize << (self.rounds - round - 1);
+                let pairs = 1usize << (total - round - 1);
                 match scanner.step(bind, pairs)? {
                     BytecodeCycleStep::Samples(evals) => {
                         if evals.len() != self.degree {
@@ -112,7 +110,7 @@ impl<F: JoltField, S: BytecodeCycleScanner<F>> ProveRounds<F, SumcheckKernelErro
                         if columns.len() != output_openings.len() {
                             return Err(error());
                         }
-                        let mut progress = RoundProgress::new(self.rounds);
+                        let mut progress = RoundProgress::new(total);
                         for _ in 0..round {
                             progress.advance();
                         }
@@ -139,21 +137,21 @@ impl<F: JoltField, S: BytecodeCycleScanner<F>> ProveRounds<F, SumcheckKernelErro
                 }
             }
         };
-        self.next_round += 1;
+        if bind.is_some() {
+            self.rounds.advance();
+        }
+        self.rounds.record_message();
         Ok(poly)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if let State::Host(inner) = &mut self.state {
-            if self.next_round == self.rounds {
-                inner.finish_rounds(bind)?;
-                self.next_round += 1;
-                return Ok(());
-            }
-        }
-        Err(SumcheckKernelError::InvariantViolation {
-            reason: "bytecode cycle incomplete or already bound",
-        })
+        self.rounds.check_final_bind()?;
+        let State::Host(inner) = &mut self.state else {
+            return Err(SumcheckKernelError::InvariantViolation { reason: UNGATHERED });
+        };
+        inner.finish_rounds(bind)?;
+        self.rounds.advance();
+        Ok(())
     }
 }
 
@@ -163,11 +161,10 @@ impl<F: JoltField, S: BytecodeCycleScanner<F>> SumcheckKernel<F> for DeviceBytec
         &mut self,
         inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<SumcheckOutputClaims<F, Self::Relation>, SumcheckKernelError<F>> {
-        match &mut self.state {
-            State::Host(inner) => inner.output_claims(inputs),
-            State::Device { .. } => Err(SumcheckKernelError::NotFullyBound {
-                remaining: self.rounds - self.next_round.saturating_sub(1),
-            }),
-        }
+        self.rounds.progress().require_complete()?;
+        let State::Host(inner) = &mut self.state else {
+            return Err(SumcheckKernelError::InvariantViolation { reason: UNGATHERED });
+        };
+        inner.output_claims(inputs)
     }
 }

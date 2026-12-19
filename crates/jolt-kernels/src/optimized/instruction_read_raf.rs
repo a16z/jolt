@@ -86,7 +86,7 @@ use super::support::{
     accumulate_product_grid, collect_par_map, map_indices, map_reduce_chunks,
     product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, BundleAccess,
     BundleStore, GruenRoundMessage, LowDegreeProductSum, PrefixCycleWeights, RepeatCache,
-    RoundProgress, TailFactorProducts,
+    RoundOrder, TailFactorProducts,
 };
 use crate::reference::instruction_read_raf::InstructionReadRafWitness;
 use crate::reference::views::eq_table;
@@ -1597,7 +1597,7 @@ pub struct OptimizedInstructionReadRafKernel<F: JoltField> {
     /// otherwise the output claims compute them inline.
     #[cfg_attr(feature = "allocative", allocative(skip))]
     early_flag_masses: Option<JoinHandle<Vec<F>>>,
-    progress: RoundProgress,
+    rounds: RoundOrder,
     /// The backend installs the address-phase sums through `metal_install_address_phase`.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     external_address_phases: bool,
@@ -1855,7 +1855,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             cycle: None,
             claim_columns,
             early_flag_masses: None,
-            progress: RoundProgress::new(dimensions.sumcheck_rounds()),
+            rounds: RoundOrder::new(dimensions.sumcheck_rounds()),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             external_address_phases: false,
             #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -2313,7 +2313,7 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<InstructionReadRafOutputClaims<F>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let cycle = self
             .cycle
             .as_ref()

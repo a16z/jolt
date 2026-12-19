@@ -12,16 +12,16 @@ struct Native {
     bool selected, negative;
 };
 
-__device__ Native native(const TraceRow *rows, uint64_t live, unsigned shift,
+__device__ Native native(jolt::TraceRows rows, uint64_t live, unsigned shift,
                          uint64_t cycle, unsigned column) {
     if (cycle >= live) return {};
     const auto &row = rows[cycle];
-    const uint32_t flags = row.read<uint32_t>(TraceRow::meta) >> shift;
+    const uint32_t flags = row.read<uint32_t, TraceRow::meta>() >> shift;
     switch (column) {
         case 0: return {row.rs1_value(), bool(flags & TraceRow::LEFT_RS1), false};
         case 1: return {row.upc(), bool(flags & TraceRow::LEFT_PC), false};
         case 2: return {row.rs2_value(), bool(flags & TraceRow::RIGHT_RS2), false};
-        case 3: return {row.read<uint64_t>(TraceRow::imm_abs), bool(flags & TraceRow::RIGHT_IMM),
+        case 3: return {row.read<uint64_t, TraceRow::imm_abs>(), bool(flags & TraceRow::RIGHT_IMM),
                         row.imm_negative()};
         default: return {row.rd_write_value(), bool(flags & TraceRow::RIGHT_RD), false};
     }
@@ -33,7 +33,7 @@ struct Operand {
 };
 
 template <unsigned Count, class F>
-__device__ void bind_native(const TraceRow *rows, uint64_t live, unsigned shift,
+__device__ void bind_native(jolt::TraceRows rows, uint64_t live, unsigned shift,
                             uint64_t pair, unsigned start, F lo, F hi, const F *weights,
                             unsigned width, Operand<F> (&out)[Count]) {
     const uint64_t base = pair * width;
@@ -77,11 +77,10 @@ __device__ void sample(F zero, F leading, F one, jolt::RoundEq<F> eq,
 }
 
 template <class F>
-__device__ void first_samples(const uint8_t *bytes, uint64_t live, unsigned shift,
+__device__ void first_samples(jolt::TraceRows rows, uint64_t live, unsigned shift,
                               unsigned pairs, jolt::RoundEq<F> eq,
                               F gamma, bool need_one, F *partials) {
     const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
     F zero{}, leading{}, one{};
     if (i < pairs && 2 * i < live) {
 #pragma unroll
@@ -106,7 +105,7 @@ __device__ void first_samples(const uint8_t *bytes, uint64_t live, unsigned shif
 }
 
 template <bool First, class F>
-__device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift,
+__device__ void bind_samples(jolt::TraceRows rows, uint64_t live, unsigned shift,
                              const F *data, unsigned width, unsigned count, jolt::RoundEq<F> eq,
                              F gamma, F bind, bool need_one, F *out, F *partials) {
     const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -115,7 +114,6 @@ __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift
     const uint64_t source_stride = 2ull * count;
     F zero{}, leading{}, one{};
     if (i < pairs) {
-        const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
         const F lo = F::from_u64(1) - bind;
         // BN254 exceeds the register budget with five operands live.
         // Reducing its products eagerly also avoids three wide accumulators.
@@ -187,19 +185,21 @@ __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift
 
 #define INPUT(F, suffix)                                                                 \
     extern "C" __global__ void input_native__##suffix(                                   \
-        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,              \
+        const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                 \
+        uint64_t live, uint32_t shift, uint32_t pairs,                                   \
         const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                 \
         F gamma, uint32_t need_one, F *partials) {                                       \
-        first_samples(rows, live, shift, pairs,                                          \
+        first_samples({slots, ids, tails}, live, shift, pairs,                           \
                       jolt::RoundEq<F>{eq + inner, eq + outer, log_width},               \
                       gamma, need_one, partials);                                        \
     }                                                                                    \
     extern "C" __global__ void input_first__##suffix(                                    \
-        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,              \
+        const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                 \
+        uint64_t live, uint32_t shift, uint32_t pairs,                                   \
         const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                 \
         F gamma, F bind, const F *weights, unsigned width, unsigned store,               \
         uint32_t need_one, F *out, F *partials) {                                        \
-        bind_samples<true, F>(rows, live, shift, weights, width, pairs,                  \
+        bind_samples<true, F>({slots, ids, tails}, live, shift, weights, width, pairs,   \
                               jolt::RoundEq<F>{eq + inner, eq + outer, log_width},       \
                               gamma, bind, need_one, store ? out : nullptr, partials);   \
     }                                                                                    \
@@ -207,7 +207,7 @@ __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift
         const F *data, uint32_t source_pairs, const F *eq, uint32_t log_width,           \
         uint32_t inner, uint32_t outer, F gamma, F bind, uint32_t need_one,              \
         F *out, F *partials) {                                                           \
-        bind_samples<false>(nullptr, 0, 0, data, 2, source_pairs,                        \
+        bind_samples<false>({}, 0, 0, data, 2, source_pairs,                             \
                             jolt::RoundEq<F>{eq + inner, eq + outer, log_width},         \
                             gamma, bind, need_one, out, partials);                       \
     }                                                                                    \

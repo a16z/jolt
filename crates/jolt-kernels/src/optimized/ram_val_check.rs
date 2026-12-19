@@ -25,7 +25,7 @@ use super::ram_trace::{ram_access_columns_bytes, RamAccessColumns, RamAddresses,
 use super::rw_matrix::SparseCycleColumn;
 use super::support::{
     accumulate_triple_product, bound_pair, map_indices, pin_derived_term,
-    triple_product_round_evals, RoundProgress, SplitLt,
+    triple_product_round_evals, RoundOrder, RoundProgress, SplitLt,
 };
 use super::value_scan::{ValueScanner, ValueTail};
 use super::OptimizedBackend;
@@ -306,25 +306,21 @@ enum IncColumn<F: JoltField> {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(super) struct RamValCheckKernel<F: JoltField> {
-    progress: RoundProgress,
+    rounds: RoundOrder,
     inc: IncColumn<F>,
     ra: LazyFoldedRa<F, RamAddressIndices>,
     lt: SplitLt<F>,
 }
 
 impl<F: JoltField> ValueTail<F> for RamValCheckKernel<F> {
-    fn progress(&self) -> &RoundProgress {
-        &self.progress
-    }
-
     fn from_columns(
-        progress: RoundProgress,
+        rounds: RoundOrder,
         inc: Vec<F>,
         selector: Vec<F>,
         lt: SplitLt<F>,
     ) -> (Self, [F; 3]) {
         let host = Self {
-            progress,
+            rounds,
             lt,
             inc: IncColumn::Bound(inc),
             ra: LazyFoldedRa::Prefix {
@@ -368,7 +364,7 @@ impl<F: JoltField> RamValCheckKernel<F> {
         let addresses = Arc::clone(&columns.addresses);
 
         Ok(Self {
-            progress: RoundProgress::new(log_t),
+            rounds: RoundOrder::new(log_t),
             inc: IncColumn::Raw(columns),
             ra: LazyFoldedRa::new(vec![eq_table(r_address)], RamAddressIndices { addresses }),
             lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma),
@@ -432,34 +428,36 @@ impl<F: JoltField> RamValCheckKernel<F> {
         }
         self.ra.bind(challenge);
         self.lt.bind(challenge);
-        self.progress.advance();
+        self.rounds.advance();
         // Return freed `T`-sized columns before the stage boundary.
         if freed_columns {
-            crate::mem::purge_retained_memory(self.progress.total());
+            crate::mem::purge_retained_memory(self.rounds.progress().total());
         }
     }
 }
 
 impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for RamValCheckKernel<F> {
     fn num_rounds(&self) -> usize {
-        self.progress.total()
+        self.rounds.progress().total()
     }
 
     fn prove_round(
         &mut self,
         bind: Option<F>,
-        _round: usize,
+        round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.rounds.check_round(bind.is_some(), round)?;
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
         let evals = self.round_evals();
-
+        self.rounds.record_message();
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        self.rounds.check_final_bind()?;
         self.bind(bind);
         Ok(())
     }
@@ -472,7 +470,7 @@ impl<F: JoltField> SumcheckKernel<F> for RamValCheckKernel<F> {
         &mut self,
         inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RamValCheckOutputClaims<F>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let ram_inc = match &self.inc {
             IncColumn::Raw(columns) => columns.increment(0),
             IncColumn::RawBound { columns, r1 } => bound_pair(|j| columns.increment(j), *r1, 0),
@@ -488,7 +486,7 @@ impl<F: JoltField> SumcheckKernel<F> for RamValCheckKernel<F> {
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         pin_lt(relation, input_points, output_points, challenges, &self.lt)
     }
 }

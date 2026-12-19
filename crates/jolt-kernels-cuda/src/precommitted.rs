@@ -34,7 +34,7 @@ where
         let words = u32::try_from(schedule.poly_opening_round_permutation_be().len())
             .ok()
             .and_then(|vars| 1usize.checked_shl(vars))
-            .filter(|&words| ProductTables::fits(words, 1))
+            .filter(|&words| ProductTables::check(words, 1).is_ok())
             .ok_or(Decline::UnsupportedShape("precommitted table offsets"))?;
         let fields = 2 * words + ProductTables::scratch(words, 1);
         cx.plan(TraceUse::AddressOnly, |i| {

@@ -7,6 +7,10 @@
 namespace booleanity {
 __device__ unsigned tid() { return blockIdx.x * blockDim.x + threadIdx.x; }
 
+// Both branches skip digit zero of the instruction and bytecode columns,
+// the only columns hot on every cycle. The host's checked_masses owns those
+// buckets: it recovers them from total mass one, which covers implicit
+// padding, or zeroes them where Akita omits digit zero.
 template<class F>
 __device__ void scatter(jolt::HotRows rows, jolt::Chunks chunks,
                         jolt::RoundEq<F> eq, unsigned stripes, uint64_t *sums) {
@@ -68,10 +72,6 @@ __device__ void scatter(jolt::HotRows rows, jolt::Chunks chunks,
         const F weight = eq(t);
         for (unsigned col = 0; col < chunks.columns(); ++col) {
             const auto digit = rows.get(chunks, col, t);
-            // Only instruction and bytecode are hot on every cycle. The host's
-            // checked_masses owns their zero buckets: it recovers them from total
-            // mass one, which covers implicit padding, or zeroes them where Akita
-            // omits digit zero.
             if (!digit.hot || (digit.value == 0 && col < chunks.instruction + chunks.bytecode)) continue;
             const unsigned key = offset + (col << chunks.bits) + digit.value;
             jolt::bucket_add_grouped(sums + key, weight, buckets * stripes);
@@ -197,6 +197,7 @@ __device__ void cycle(jolt::Selectors<F> selectors, const F *gamma, unsigned act
     }
     jolt::partial(constant, 0, partials);
     jolt::partial(leading, 1, partials);
+    // The worker reduces all three columns and drops the third unless NEED_ONE.
     if constexpr (NEED_ONE) jolt::partial(one, 2, partials);
     else if (!threadIdx.x) partials[2*gridDim.x + blockIdx.x] = F{};
 }

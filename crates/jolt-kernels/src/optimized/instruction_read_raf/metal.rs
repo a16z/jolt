@@ -96,7 +96,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         let [val] = val.as_slice() else {
             return None;
         };
-        (self.progress.bound() == self.address_bits()
+        (self.rounds.progress().bound() == self.address_bits()
             && val.len() == 256
             && columns.len() == self.dimensions.num_virtual_ra_polys()
             && columns.iter().all(|column| column.len() == 1 << 16))
@@ -108,7 +108,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     }
 
     pub(crate) fn metal_address_phase_request(&self) -> Option<(usize, usize, Option<&[F]>)> {
-        let bound = self.progress.bound();
+        let bound = self.rounds.progress().bound();
         if !self.external_address_phases
             || bound >= self.address_bits()
             || !bound.is_multiple_of(CHUNK_LEN)
@@ -165,8 +165,12 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         self.bind(challenge)
     }
 
-    pub(crate) fn metal_address_message(&self, previous_claim: F) -> UnivariatePoly<F> {
-        self.address_message(previous_claim)
+    /// Counts as the round's message in the kernel's round order, so the
+    /// host rounds after the handoff continue from it.
+    pub(crate) fn metal_address_message(&mut self, previous_claim: F) -> UnivariatePoly<F> {
+        let message = self.address_message(previous_claim);
+        self.rounds.record_message();
+        message
     }
 
     pub(crate) fn metal_snap_claim_columns(&mut self) {
@@ -195,7 +199,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     }
 
     pub(crate) fn metal_at_cycle_entry(&self) -> bool {
-        self.progress.bound() + 1 == self.address_bits()
+        self.rounds.progress().bound() + 1 == self.address_bits()
     }
 
     pub(crate) fn metal_address_rounds(&self) -> usize {
@@ -207,7 +211,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     }
 
     pub(crate) fn metal_enter_cycle(&mut self, challenge: F) -> Result<(), SumcheckKernelError<F>> {
-        if self.progress.bound() + 1 != self.address_bits() {
+        if self.rounds.progress().bound() + 1 != self.address_bits() {
             return Err(missing_eval_source(
                 "Metal read-RAF cycle entry off the last address round",
             )
@@ -216,12 +220,16 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         self.bind(challenge)
     }
 
+    /// Counts as the round's message in the kernel's round order, so the
+    /// host rounds after the handoff continue from it.
     pub(crate) fn metal_host_cycle_message(
-        &self,
+        &mut self,
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        self.cycle_message(round, previous_claim)
+        let message = self.cycle_message(round, previous_claim)?;
+        self.rounds.record_message();
+        Ok(message)
     }
 
     pub(crate) fn metal_release_cycle_factors(&mut self) -> Result<(), SumcheckError<F>> {
@@ -237,24 +245,27 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     }
 
     pub(crate) fn metal_bind_offloaded(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
-        let round = self.progress.bound();
+        let round = self.rounds.progress().bound();
         self.cycle_mut("Metal read-RAF bind before the cycle rounds")?
             .gruen
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         self.push_cycle_challenge(challenge);
-        self.progress.advance();
+        self.rounds.advance();
         Ok(())
     }
 
+    /// Counts as the round's message in the kernel's round order, so the
+    /// host rounds after the handoff continue from it.
     pub(crate) fn metal_cycle_message(
-        &self,
+        &mut self,
         q_evals: &[F],
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        let round = self.progress.bound();
-        self.cycle_ref("Metal read-RAF message before the cycle rounds")?
+        let round = self.rounds.progress().bound();
+        let message = self
+            .cycle_ref("Metal read-RAF message before the cycle rounds")?
             .gruen
             .round()
             .ok_or_else(|| eq_round_error(round))?
@@ -263,7 +274,9 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 previous_claim,
                 round,
                 "Metal read-RAF round with a vanishing eq factor",
-            )
+            )?;
+        self.rounds.record_message();
+        Ok(message)
     }
 
     pub(crate) fn metal_restore_dense(

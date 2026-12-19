@@ -86,16 +86,10 @@ they have completed, so a borrowed slice is never touched afterwards. If
 waiting for the copy fails, the call returns the error; that the driver then
 leaves the slice alone is undocumented behaviour the crate relies on. The
 slice may be pageable memory or a `PinnedBuffer`, page-locked host memory that
-the device copies at its DMA rate. `copy_in_staged` copies a pageable slice
-through the two page-locked halves of a `Staging`: while one half's copy runs,
-the host fills the other, waiting first for the copy that last read it. If a
-staged copy can be neither followed by an event nor waited for, the `Staging`
-is abandoned: that upload fails with `StagingAbandoned`, every later upload
-through it fails without enqueueing anything, and dropping it leaks every
-half whose copies it cannot wait for, the one the copy read among them.
-Uploads need `T: NoUninit` and direct downloads need `T: Pod` (`bytemuck`).
-`copy_out_bits` downloads the raw bits of a `CheckedBitPattern` type.
-`copy_from` copies between two buffers on the device.
+the device copies at its DMA rate. Uploads need `T: NoUninit` and direct
+downloads need `T: Pod` (`bytemuck`). `copy_out_bits` downloads the raw bits
+of a `CheckedBitPattern` type. `copy_from` copies between two buffers on the
+device.
 
 Each context tallies its completed host copies (`Context::transfers`): count,
 bytes and wall time per direction.
@@ -142,7 +136,7 @@ that status with the operation `earlier CUDA wave`.
 | `Unavailable` | no driver, no device, a device without memory pools, a device the prover integration refuses for a compute capability below `ComputeCapability::FLOOR`, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
 | `Setup` | module load or symbol lookup failure, whatever the driver's status | report the failure and use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
-| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a noncanonical field element read back from the device, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
+| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, a noncanonical field element read back from the device, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
 
 The runtime leaves fallback decisions to the caller. When
 `CudaError::is_sticky()` is true, CUDA requires a fresh process. A gang

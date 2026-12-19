@@ -3641,7 +3641,6 @@ dependencies = [
  "libloading",
  "paste",
  "rand 0.8.7",
- "rayon",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -3964,6 +3963,7 @@ dependencies = [
  "jolt-sumcheck",
  "jolt-verifier",
  "jolt-witness",
+ "rayon",
  "tracing",
 ]
 

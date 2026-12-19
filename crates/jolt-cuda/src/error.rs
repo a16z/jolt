@@ -32,11 +32,10 @@ pub enum ErrorClass {
     /// The device or the work failed: an illegal or misaligned address, a
     /// launch failure or timeout, an uncorrectable ECC error, a call that
     /// broke the runtime's contract, page-locked memory the driver returned
-    /// unusable, a staging a failed wait abandoned, a field element the
-    /// device returned in noncanonical form, a gang worker that panicked or
-    /// stopped, a call on a retired gang, or any status this crate does not
-    /// single out. Fail the proof, and never retry it on the device
-    /// silently; it may be proved again on the CPU.
+    /// unusable, a field element the device returned in noncanonical form, a
+    /// gang worker that panicked or stopped, a call on a retired gang, or any
+    /// status this crate does not single out. Fail the proof, and never retry
+    /// it on the device silently; it may be proved again on the CPU.
     Fault,
 }
 
@@ -160,15 +159,6 @@ pub enum CudaError {
     #[error("cuMemHostAlloc returned address {address:#x}, which is null or not aligned to {align} bytes")]
     UnusablePinnedMemory { address: usize, align: usize },
 
-    /// A staged copy may have been enqueued, but neither an event after it
-    /// nor waiting for its lane could order it, so the device may still read
-    /// the half of the [`Staging`](crate::Staging) it copies from. That half
-    /// is never written or freed again, and every later upload through the
-    /// staging fails without enqueueing anything: with this error once the
-    /// upload's contract checks pass.
-    #[error("a staged copy could not be waited for, so its staging is abandoned")]
-    StagingAbandoned,
-
     #[error("could not start a CUDA gang worker: {source}")]
     WorkerSpawn { source: IoError },
 
@@ -208,7 +198,7 @@ pub enum Violation {
     /// A buffer was used on a lane other than the one that owns it.
     #[error("the buffer belongs to the {owner:?} lane, not the {lane:?} lane")]
     WrongLane { owner: Lane, lane: Lane },
-    /// A buffer, staging or module was used with a stream of another context.
+    /// A buffer or module was used with a stream of another context.
     #[error("the argument or module belongs to another context")]
     OtherContext,
     /// Bytes `[offset, offset + len)` do not lie inside a buffer of
@@ -219,8 +209,10 @@ pub enum Violation {
         len: usize,
         capacity: usize,
     },
-    /// A copy between buffers of different lengths, in elements.
-    #[error("the source holds {from} elements and the destination {to}")]
+    /// A length or dimension `from` where its use expects `to`, exactly, as a
+    /// bound or as a divisor, such as a copy's source length against its
+    /// destination's.
+    #[error("held {from}, expected {to}")]
     LengthMismatch { from: usize, to: usize },
     /// `len` elements of `element_bytes` bytes overflow `usize`.
     #[error("{len} elements of {element_bytes} bytes overflow usize")]
@@ -237,6 +229,11 @@ pub enum Violation {
     UnknownService,
     #[error("the requested allocation is absent from this worker")]
     MissingAllocation,
+    /// A request does not follow the previous request on the same state: it
+    /// needs an earlier step that has not run, or repeats or skips one, such
+    /// as a bind challenge on a first round or none on a later round.
+    #[error("the request does not follow the state's previous request")]
+    OutOfOrder,
 }
 
 impl CudaError {
@@ -282,8 +279,7 @@ impl CudaError {
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
             Self::InvalidReadback { .. }
             | Self::Contract { .. }
-            | Self::UnusablePinnedMemory { .. }
-            | Self::StagingAbandoned => ErrorClass::Fault,
+            | Self::UnusablePinnedMemory { .. } => ErrorClass::Fault,
         }
     }
 }
@@ -440,7 +436,6 @@ mod tests {
                 },
                 ErrorClass::Fault,
             ),
-            (CudaError::StagingAbandoned, ErrorClass::Fault),
             (
                 CudaError::WorkerSpawn {
                     source: IoError::other("thread limit reached"),

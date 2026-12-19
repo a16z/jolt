@@ -527,13 +527,13 @@ impl ProveRounds<AkitaField, SumcheckKernelError<AkitaField>> for MetalBooleanit
             return self.cpu.prove_round(bind, round, previous_claim);
         };
         let lanes = if let Some(challenge) = bind {
-            let bound = self.cpu.progress.bound();
+            let bound = self.cpu.rounds.progress().bound();
             self.cpu
                 .eq
                 .round_mut()
                 .ok_or_else(|| eq_round_error(bound))?
                 .bind(challenge);
-            self.cpu.progress.advance();
+            self.cpu.rounds.advance();
             sequence.bind_and_message(
                 challenge,
                 self.cpu.eq.e_in_current(),
@@ -563,6 +563,9 @@ impl ProveRounds<AkitaField, SumcheckKernelError<AkitaField>> for MetalBooleanit
                 "Booleanity device round cannot serve a zero eq coordinate",
             ));
         }
+        // Counts as the round's message in the CPU kernel's round order, so
+        // the host rounds after the handoff continue from it.
+        self.cpu.rounds.record_message();
         Ok(message)
     }
 

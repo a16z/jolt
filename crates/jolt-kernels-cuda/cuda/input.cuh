@@ -3,11 +3,11 @@
 #include <jolt/field/bn254_fr.cuh>
 #include <jolt/field/fp128.cuh>
 
-extern "C" __global__ void input_native__bn254_fr(uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void input_first__bn254_fr(uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*);
+extern "C" __global__ void input_native__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void input_first__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*);
 extern "C" __global__ void input_bind__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*);
 extern "C" __global__ void input_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void input_native__fp128(uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, uint32_t, jolt::Fp128*);
-extern "C" __global__ void input_first__fp128(uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128*);
+extern "C" __global__ void input_native__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, uint32_t, jolt::Fp128*);
+extern "C" __global__ void input_first__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128*);
 extern "C" __global__ void input_bind__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128, uint32_t, jolt::Fp128*, jolt::Fp128*);
 extern "C" __global__ void input_reduce__fp128(jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*);

@@ -13,15 +13,15 @@
 //! one stream per [`Lane`]. A [`DeviceBuffer`] is device memory from the
 //! context's stream-ordered pool, used only on the lane that owns it until
 //! [`DeviceBuffer::hand_to`] moves it; host copies go through pageable
-//! memory, a page-locked [`PinnedBuffer`], or a two-buffer [`Staging`], and
-//! the context tallies them. A [`Fence`] is a recorded point on a lane that
-//! any thread may wait on. [`kernels!`] declares a family of kernels with
-//! typed launchers, and [`Module::load`] resolves it from a fatbin that
-//! `jolt-cuda-build` compiled. [`DeviceGang`] runs a thread per worker, each
-//! with its own context and installed [`GangService`]s. A [`CudaField`] has
-//! matching device arithmetic under `include/jolt/field`, and
-//! [`CudaField::read`] rejects a noncanonical value read back. Every failure
-//! is a [`CudaError`] whose [`ErrorClass`] says what the caller may do.
+//! memory or a page-locked [`PinnedBuffer`], and the context tallies them.
+//! A [`Fence`] is a recorded point on a lane that any thread may wait on.
+//! [`kernels!`] declares a family of kernels with typed launchers, and
+//! [`Module::load`] resolves it from a fatbin that `jolt-cuda-build`
+//! compiled. [`DeviceGang`] runs a thread per worker, each with its own
+//! context and installed [`GangService`]s. A [`CudaField`] has matching
+//! device arithmetic under `include/jolt/field`, and [`CudaField::read`]
+//! rejects a noncanonical value read back. Every failure is a [`CudaError`]
+//! whose [`ErrorClass`] says what the caller may do.
 //! Design: `specs/2585-cuda-scaffolding.md`.
 
 #![deny(
@@ -49,7 +49,7 @@ mod sys;
 pub use field::{Bn254FrLimbs, CudaField};
 pub use launch::{AbiType, DevicePtr, DevicePtrMut, Grid};
 
-pub use buffer::{DeviceBuffer, Staging};
+pub use buffer::DeviceBuffer;
 pub use context::{Context, ContextOptions, TransferTally, Transfers};
 pub use device::{ComputeCapability, Device, DeviceDescriptor, DriverVersion, PciAddress};
 pub use error::{CudaError, DriverStatus, ErrorClass, Violation, WorkerFailure};

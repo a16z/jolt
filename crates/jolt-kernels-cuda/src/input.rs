@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
+use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::{
     Decline, InstructionInputScan, InstructionInputScanner, InstructionInputTables,
@@ -10,17 +10,16 @@ use jolt_kernels::__device::{
 use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::GruenSplitEqPolynomial;
 use jolt_riscv::trace_row::layout::INSTRUCTION_SHIFT;
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage3::outputs::InstructionInput;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::InputKernels;
 use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, dense_rows, download, reduction_chunks, BindPrefix, Buffer, RoundPlan, RoundScratch,
-    HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+    combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, state_error,
+    BindPrefix, Buffer, LastRound, RoundPlan, RoundScratch, REDUCE_THREADS, THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{round_error, DeviceKernel, Kernel, Plan, PlanContext};
@@ -67,11 +66,10 @@ impl DeviceKernel<Relation> for Input {
             ));
         }
         let local = cycles / cx.workers;
-        if local / 2 <= HOST_PAIRS {
+        if LastRound::HOST.reached(local / 2) {
             return Err(Decline::BelowMinimumSize);
         }
-        let outer = 1usize << (log_t / 2);
-        if local > u32::MAX as usize || outer < cx.workers {
+        if local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape(
                 "instruction input grid does not fit",
             ));
@@ -79,10 +77,10 @@ impl DeviceKernel<Relation> for Input {
         let reduction = RoundScratch::fields(log_t, cx.workers);
         // Stage 3 serializes scans, but both input buffers survive between
         // rounds. At each fold the preceding round had one pair per high index.
-        let shift = Shift::fold_plan(log_t).fields(&cx, HOST_PAIRS);
+        let shift = Shift::fold_plan(log_t).fields(&cx, Some(LastRound::HOST));
         let registers = Reduction::Registers
             .fold_plan(log_t)
-            .fields(&cx, HOST_PAIRS);
+            .fields(&cx, Some(LastRound::HOST));
         let folds = shift.max(registers);
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|worker| {
@@ -142,7 +140,7 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
             });
         }
         let pairs = inner.len() * outer.len() / workers;
-        let gather = pairs <= HOST_PAIRS;
+        let gather = LastRound::HOST.reached(pairs);
         let request = |pass| InputRequest {
             pass,
             gamma,
@@ -159,25 +157,26 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
         }
         .map_err(round_error)?;
         let dense = if gather {
+            let count = endpoint_terms(need_one);
             let mut columns = std::array::from_fn(|_| Vec::with_capacity(2 * pairs * workers));
             for shard in &mut shards {
-                let rows = shard.len().saturating_sub(TERMS) / COLUMNS;
+                let rows = shard.len().saturating_sub(count) / COLUMNS;
                 if rows == 0
                     || !rows.is_multiple_of(2)
                     || rows > 2 * pairs
-                    || shard.len() != TERMS + COLUMNS * rows
+                    || shard.len() != count + COLUMNS * rows
                 {
                     return Err(SumcheckKernelError::InvariantViolation {
                         reason: "wrong instruction input table length",
                     });
                 }
-                let (_, tables) = shard.split_at(TERMS);
+                let (_, tables) = shard.split_at(count);
                 for (column, values) in columns.iter_mut().zip(tables.chunks_exact(rows)) {
                     let end = column.len() + 2 * pairs;
                     column.extend_from_slice(values);
                     column.resize(end, Scalar::zero());
                 }
-                shard.truncate(TERMS);
+                shard.truncate(count);
             }
             Some(InstructionInputTables {
                 columns,
@@ -186,8 +185,8 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
         } else {
             None
         };
-        let terms = combine(shards).map_err(round_error)?;
-        Ok(InstructionInputScan { terms, dense })
+        let (terms, one) = combine_endpoints(shards, need_one).map_err(round_error)?;
+        Ok(InstructionInputScan { terms, one, dense })
     }
 }
 
@@ -224,7 +223,7 @@ impl InputWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         request: InputRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let InputRequest {
@@ -235,7 +234,7 @@ impl InputWorker {
             gather,
         } = request;
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         let bind = match pass {
             Pass::Native(plan) => {
                 let active = live.div_ceil(2).max(1);
@@ -285,7 +284,9 @@ impl InputWorker {
                     self.kernels.input_native.launch(
                         stream,
                         grid,
-                        rows,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         live,
                         INSTRUCTION_SHIFT,
                         n,
@@ -308,7 +309,9 @@ impl InputWorker {
                     self.kernels.input_first.launch(
                         stream,
                         grid,
-                        rows,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         live,
                         INSTRUCTION_SHIFT,
                         n,
@@ -353,7 +356,7 @@ impl InputWorker {
                 std::mem::swap(&mut tables.data, &mut tables.spare);
             }
         }
-        let terms = if need_one { TERMS as u32 } else { 2 };
+        let terms = endpoint_terms(need_one) as u32;
         let reduce = |src: &Buffer, count, chunks, dst: &mut Buffer| {
             let needed = (terms * chunks) as usize;
             if dst.len() < needed {
@@ -392,12 +395,11 @@ impl InputWorker {
             }
             download(stream, &scratch.out, terms as usize)?
         };
-        values.resize(TERMS, Scalar::zero());
         if gather {
-            let tables = self.tables.remove(&id).ok_or(CudaError::Contract {
-                operation: "instruction input gather",
-                violation: Violation::MissingAllocation,
-            })?;
+            let tables = match self.tables.remove(&id) {
+                Some(tables) if tables.prefix.is_none() => tables,
+                other => return Err(state_error("instruction input gather", other)),
+            };
             values.extend(download(stream, &tables.data, COLUMNS * 2 * n as usize)?);
         }
         Ok(values)

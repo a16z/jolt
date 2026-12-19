@@ -1,20 +1,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
-use jolt_field::{Ring, Zero};
+use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Stream, Violation};
+use jolt_field::Ring;
 use jolt_kernels::__device::SpartanRound;
 use jolt_kernels::SumcheckKernelError;
 use jolt_poly::GruenSplitEqPolynomial;
 use jolt_riscv::trace_row::layout::NOOP_PC;
-use jolt_riscv::JoltTraceRow;
 
 use crate::abi::{OuterKernels, ProductKernels};
 use crate::outer::{self, RowKernel};
-use crate::resident::ResidentTrace;
+use crate::resident::{DeviceRows, ResidentTrace};
 use crate::rounds::{
-    combine, dense_rows, download, reduction_chunks, upload, BindPrefix, Buffer, Factors,
-    RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+    combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, state_error, upload,
+    BindPrefix, Buffer, Factors, LastRound, RoundPlan, RoundScratch, REDUCE_THREADS, THREADS,
 };
 use crate::slot::round_error;
 use crate::uniskip::Next;
@@ -118,6 +117,7 @@ pub(crate) enum Scan {
         bind: Option<Scalar>,
         pairs: usize,
         need_one: bool,
+        gather: bool,
     },
 }
 
@@ -147,20 +147,23 @@ impl ResidentTrace {
         need_one: bool,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
         let pairs = pairs / self.workers();
+        let gather = LastRound::HOST.reached(pairs);
         let requests = (0..self.workers()).map(|_| Scan::Round {
             bind,
             pairs,
             need_one,
+            gather,
         });
         let shards = self.spartan(requests).map_err(round_error)?;
-        if pairs <= HOST_PAIRS {
+        if gather {
             let values = shards
                 .into_iter()
                 .flat_map(|v| v.as_chunks::<2>().0.to_vec())
                 .collect();
             Ok(SpartanRound::Dense(values))
         } else {
-            let [zero, infinity, one] = combine(shards).map_err(round_error)?;
+            let ([zero, infinity], one) =
+                combine_endpoints(shards, need_one).map_err(round_error)?;
             Ok(SpartanRound::Endpoints {
                 zero,
                 infinity,
@@ -228,11 +231,11 @@ impl SpartanWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         scan: Scan,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
+        let live = rows.len() as u64;
         let (terms, columns) = match &scan {
             Scan::OuterRows { eq, kernel, .. } => {
                 kernel.check(eq)?;
@@ -318,7 +321,9 @@ impl SpartanWorker {
                         RowKernel::Uniskip(_) => self.outer.outer_uniskip.launch(
                             stream,
                             grid,
-                            rows,
+                            rows.values(),
+                            rows.ids(),
+                            rows.tails(),
                             live,
                             next.upc,
                             next.bits,
@@ -330,7 +335,9 @@ impl SpartanWorker {
                         RowKernel::Openings(_) => self.outer.outer_openings.launch(
                             stream,
                             grid,
-                            rows,
+                            rows.values(),
+                            rows.ids(),
+                            rows.tails(),
                             live,
                             next.upc,
                             next.bits,
@@ -348,11 +355,9 @@ impl SpartanWorker {
                 plan,
                 local,
             } => {
-                let Some(tables) = self.tables.get_mut(&id).filter(|t| t.rounds.is_none()) else {
-                    return Err(CudaError::Contract {
-                        operation: "Spartan table reservation",
-                        violation: Violation::MissingAllocation,
-                    });
+                let tables = match self.tables.get_mut(&id) {
+                    Some(tables) if tables.rounds.is_none() => tables,
+                    other => return Err(state_error("Spartan table reservation", other)),
                 };
                 let (pairs, dense) = match source {
                     Source::Outer(_) => (local, outer::dense_cycles(local)),
@@ -390,7 +395,9 @@ impl SpartanWorker {
                     self.product.product_uniskip.launch(
                         stream,
                         grid,
-                        rows,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         live,
                         next.noop(),
                         n,
@@ -402,39 +409,50 @@ impl SpartanWorker {
                 }
             }
             Scan::ProductFold { next, eq, high } => {
+                let width = u32::try_from(eq.len())
+                    .ok()
+                    .filter(|&width| width <= i32::MAX as u32)
+                    .ok_or(CudaError::Contract {
+                        operation: "Spartan grid",
+                        violation: Violation::LaunchDimension { len: eq.len() },
+                    })?;
                 let weights = upload(stream, &eq)?;
                 let mut out = Buffer::alloc(stream, high * 10)?;
-                // SAFETY: live bounds the trace, the prefix plan caps the
+                // SAFETY: live bounds the trace, the check above keeps the
                 // width below 2^31, and each full-warp block owns ten outputs.
                 unsafe {
                     self.product.product_fold.launch(
                         stream,
                         Grid::new(n, THREADS),
-                        rows,
+                        rows.values(),
+                        rows.ids(),
+                        rows.tails(),
                         live,
                         next.noop(),
                         &weights,
-                        eq.len() as u32,
+                        width,
                         Scalar::from_u128(1 << 64),
                         &mut out,
                     )?;
                 }
                 return download(stream, &out, high * 10);
             }
-            Scan::Round { bind, need_one, .. } => {
-                let Some(Tables {
-                    data,
-                    spare,
-                    rounds: Some(Rounds { scratch, stage }),
-                }) = self.tables.get_mut(&id)
-                else {
-                    return Err(CudaError::Contract {
-                        operation: "Spartan round",
-                        violation: Violation::MissingAllocation,
-                    });
+            Scan::Round {
+                bind,
+                need_one,
+                gather,
+                ..
+            } => {
+                let (data, spare, scratch, stage) = match self.tables.get_mut(&id) {
+                    Some(Tables {
+                        data,
+                        spare,
+                        rounds: Some(Rounds { scratch, stage }),
+                    }) => (data, spare, scratch, stage),
+                    other => return Err(state_error("Spartan round", other)),
                 };
                 let eq = scratch.next(terms, bind.is_some())?;
-                let count = if need_one { TERMS } else { TERMS - 1 };
+                let count = endpoint_terms(need_one);
                 let need_one = u32::from(need_one);
                 if let Stage::Prefix(front) = stage {
                     let write = data.len() == 4 * terms;
@@ -458,7 +476,9 @@ impl SpartanWorker {
                             Source::Outer(_) if cache => self.outer.outer_cache.launch(
                                 stream,
                                 grid,
-                                rows,
+                                rows.values(),
+                                rows.ids(),
+                                rows.tails(),
                                 live,
                                 next.upc,
                                 next.bits,
@@ -475,7 +495,9 @@ impl SpartanWorker {
                             Source::Outer(_) => self.outer.outer_tables.launch(
                                 stream,
                                 grid,
-                                rows,
+                                rows.values(),
+                                rows.ids(),
+                                rows.tails(),
                                 live,
                                 next.upc,
                                 next.bits,
@@ -494,7 +516,9 @@ impl SpartanWorker {
                             Source::Product(_) => self.product.product_tables.launch(
                                 stream,
                                 grid,
-                                rows,
+                                rows.values(),
+                                rows.ids(),
+                                rows.tails(),
                                 live,
                                 next.noop(),
                                 n,
@@ -519,7 +543,7 @@ impl SpartanWorker {
                 } else {
                     let r = bind.ok_or(CudaError::Contract {
                         operation: "Spartan dense bind",
-                        violation: Violation::MissingAllocation,
+                        violation: Violation::OutOfOrder,
                     })?;
                     if matches!(stage, Stage::Cached) {
                         // SAFETY: the cache transition occurs exactly once,
@@ -569,16 +593,20 @@ impl SpartanWorker {
                         std::mem::swap(data, spare);
                     }
                 }
-                if terms <= HOST_PAIRS {
+                if gather {
+                    if !matches!(stage, Stage::Dense) {
+                        return Err(CudaError::Contract {
+                            operation: "Spartan hand-off",
+                            violation: Violation::OutOfOrder,
+                        });
+                    }
                     let result = download(stream, data, 4 * terms)?;
                     self.release(id);
                     return Ok(result);
                 }
                 let temp = (!matches!(stage, Stage::Cached)).then_some(spare);
                 reduce(&scratch.partials, count as u32, &mut scratch.out, temp)?;
-                let mut values = download(stream, &scratch.out, count)?;
-                values.resize(TERMS, Scalar::zero());
-                return Ok(values);
+                return download(stream, &scratch.out, count);
             }
         }
         let mut out = Buffer::alloc(stream, columns)?;

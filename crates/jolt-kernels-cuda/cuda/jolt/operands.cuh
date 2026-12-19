@@ -33,7 +33,7 @@ __device__ inline T rotate_right(T x, unsigned shift) {
 __device__ inline Operands operands(const TraceRow &row) {
     const Tag tag = row.tag();
     const uint64_t x = row.rs1_value(), r = row.rs2_value();
-    const __int128_t magnitude = row.read<uint64_t>(TraceRow::imm_abs);
+    const __int128_t magnitude = row.read<uint64_t, TraceRow::imm_abs>();
     const __int128_t imm = row.imm_negative() ? -magnitude : magnitude;
     const uint64_t i = uint64_t(imm);
     const uint64_t pc = row.upc();

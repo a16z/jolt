@@ -13,11 +13,11 @@ __device__ void clear(uint32_t words, uint64_t *sums) {
 }
 
 template<class F>
-__device__ void scatter(const uint8_t *bytes, uint32_t live, uint64_t lowest,
+__device__ void scatter(jolt::TraceRows rows, uint32_t live, uint64_t lowest,
                         uint32_t words, const F *eq, uint32_t log_width, uint64_t *sums) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (t >= live) return;
-    const auto &row = reinterpret_cast<const jolt::TraceRow *>(bytes)[t];
+    const auto &row = rows[t];
     const auto address = jolt::ram_word(row, lowest, words);
     auto *slots = reinterpret_cast<unsigned long long *>(sums);
     if (address.invalid) atomicExch(slots + 2ull * F::LIMBS * words, 1ull);
@@ -43,9 +43,10 @@ __device__ void reduce(uint32_t words, const uint64_t *sums, F *out) {
         raf::clear<F>(words, sums);                                                       \
     }                                                                                     \
     extern "C" __global__ void raf_scatter__##suffix(                                      \
-        const uint8_t *rows, uint32_t live, uint64_t lowest, uint32_t words,               \
+        const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                   \
+        uint32_t live, uint64_t lowest, uint32_t words,                                    \
         const F *eq, uint32_t log_width, uint64_t *sums) {                                \
-        raf::scatter(rows, live, lowest, words, eq, log_width, sums);                      \
+        raf::scatter({slots, ids, tails}, live, lowest, words, eq, log_width, sums);       \
     }                                                                                     \
     extern "C" __global__ void raf_reduce__##suffix(                                       \
         uint32_t words, const uint64_t *sums, F *out) {                                    \

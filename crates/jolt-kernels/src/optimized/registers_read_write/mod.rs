@@ -31,7 +31,7 @@ use rayon::prelude::*;
 use std::convert::Infallible;
 
 use super::read_write::ReadWriteOrder;
-use super::support::{pin_derived_term, GruenRoundMessage, RoundChallenges};
+use super::support::{pin_derived_term, GruenRoundMessage, RoundChallenges, RoundOrder};
 use crate::{
     KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
     SumcheckKernelError,
@@ -189,13 +189,13 @@ impl OptimizedRegistersReadWrite {
             });
         }
         let mut gruen = GruenSplitEqPolynomial::new(r_cycle, BindingOrder::LowToHigh);
-        let mut challenges = RoundChallenges::new(log_t + dimensions.log_k());
+        let mut rounds = RoundOrder::with_challenges(dimensions.read_write_rounds());
         for (round, &challenge) in cycle_challenges.iter().enumerate() {
             gruen
                 .round_mut()
                 .ok_or_else(|| eq_round_error(round))?
                 .bind(challenge);
-            challenges.push(challenge);
+            rounds.push(challenge);
         }
         let mut address = RegisterAddressState {
             ra: vec![F::zero(); k],
@@ -222,8 +222,7 @@ impl OptimizedRegistersReadWrite {
             },
             gruen,
             address,
-            challenges,
-            started: false,
+            rounds,
         }))
     }
 }
@@ -262,6 +261,12 @@ fn read_write_order<F: JoltField>(
     Ok(order)
 }
 
+/// One register's entry in a handed-over row, which
+/// `CycleState::from_groups` turns into a sparse entry. `before` and `after`
+/// are the register's integer value entering and leaving the row's window of
+/// cycles; the sparse bind and round sums take an absent neighbour's value
+/// from them. `value`, `rs1`, `rs2` and `wa` are the bound register value,
+/// `rs1` and `rs2` read selectors and `rd` write selector.
 #[doc(hidden)]
 pub struct BoundRegister<F> {
     pub before: u64,
@@ -272,15 +277,25 @@ pub struct BoundRegister<F> {
     pub wa: F,
 }
 
+/// One bound cycle row of [`RegisterScan::Groups`].
 #[doc(hidden)]
 pub struct RegisterGroup<F> {
+    /// The bound `rd` increment.
     pub inc: F,
+    /// One entry per register, indexed by register number: `Some` for every
+    /// register that a cycle of the row's window reads or writes. A `None`
+    /// register keeps one value across the window, which the kernel reads as
+    /// the `before` or `after` of the other row of its pair, and contributes
+    /// nothing when absent from both.
     pub registers: Vec<Option<BoundRegister<F>>>,
 }
 
 #[doc(hidden)]
 pub enum RegisterScan<F> {
-    Endpoints([F; 3]),
+    Endpoints([F; 2], Option<F>),
+    /// The kernel checks only the shape, `2·pairs` rows of
+    /// `2^REGISTER_ADDRESS_BITS` entries; a row that breaks the contract on
+    /// [`RegisterGroup`] and [`BoundRegister`] corrupts the remaining rounds.
     Groups(Vec<RegisterGroup<F>>),
 }
 
@@ -294,8 +309,11 @@ pub trait RegisterDestinations<F: JoltField>: Send + MaybeAllocative + 'static {
 #[doc(hidden)]
 pub trait RegisterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Bind the last challenge and return q(0), its leading coefficient
-    /// and (for a singular hint) q(1), or hand over every remaining row in
-    /// cycle order.
+    /// and, exactly when `need_one` is set, q(1), or hand over every
+    /// remaining row in cycle order. The split eq that
+    /// `OptimizedRegistersReadWrite::with_scanner` passed to `prepare` is
+    /// bound by exactly `challenges`, so a scanner may plan every round's eq
+    /// tables there.
     fn scan(
         &self,
         challenges: &[F],
@@ -386,8 +404,7 @@ struct ReadWriteKernel<F: JoltField, S = Infallible> {
     cycle: CycleSource<F, S>,
     gruen: GruenSplitEqPolynomial<F>,
     address: RegisterAddressState<F>,
-    challenges: RoundChallenges<F>,
-    started: bool,
+    rounds: RoundOrder<RoundChallenges<F>>,
 }
 
 impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
@@ -415,8 +432,7 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
             cycle,
             gruen,
             address: RegisterAddressState::default(),
-            challenges: RoundChallenges::new(dimensions.log_t() + dimensions.log_k()),
-            started: false,
+            rounds: RoundOrder::with_challenges(dimensions.read_write_rounds()),
         }
     }
 
@@ -427,13 +443,21 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         let e_in = self.gruen.e_in_current();
         let e_out = self.gruen.e_out_current();
-        let r = self.challenges.as_slice();
+        let r = self.rounds.progress().as_slice();
         if let CycleSource::Scanner { scanner, gamma } = &self.cycle {
             let pairs = e_in.len() * e_out.len();
             let eq = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
-            match scanner.scan(r, pairs, eq.linear_evals().1.is_zero())? {
-                RegisterScan::Endpoints([zero, leading, one]) => {
-                    return Ok(eq.checked_cubic(zero, leading, previous_claim, round, || one)?);
+            let need_one = eq.linear_evals().1.is_zero();
+            match scanner.scan(r, pairs, need_one)? {
+                RegisterScan::Endpoints([zero, leading], one) => {
+                    return eq.checked_scanned_cubic(
+                        zero,
+                        leading,
+                        one,
+                        previous_claim,
+                        round,
+                        "register scanner must return q(1) exactly for a singular hint",
+                    );
                 }
                 RegisterScan::Groups(groups) => {
                     if groups.len() != pairs * 2
@@ -501,9 +525,9 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
     }
 
     fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
-        let round = self.challenges.bound();
+        let round = self.rounds.progress().bound();
         let mut layout_transitioned = false;
-        if self.challenges.bound() < self.dimensions.log_t() {
+        if round < self.dimensions.log_t() {
             self.gruen
                 .round_mut()
                 .ok_or_else(|| eq_round_error(round))?
@@ -520,9 +544,9 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
         } else {
             self.address.bind(r);
         }
-        self.challenges.push(r);
+        self.rounds.push(r);
 
-        if self.challenges.bound() == self.dimensions.log_t() {
+        if self.rounds.progress().bound() == self.dimensions.log_t() {
             let k = 1usize << self.dimensions.log_k();
             // Replacing the state frees the entry allocation here rather
             // than at kernel drop.
@@ -640,7 +664,7 @@ impl<F: JoltField, S: RegisterScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
     for ReadWriteKernel<F, S>
 {
     fn num_rounds(&self) -> usize {
-        self.dimensions.read_write_rounds()
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -649,28 +673,21 @@ impl<F: JoltField, S: RegisterScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round >= self.num_rounds()
-            || round != self.challenges.bound() + usize::from(self.started)
-            || bind.is_some() != self.started
-        {
-            return Err(eq_round_error(round).into());
-        }
+        self.rounds.check_round(bind.is_some(), round)?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        let message = if self.challenges.bound() < self.dimensions.log_t() {
+        let message = if self.rounds.progress().bound() < self.dimensions.log_t() {
             self.cycle_round_message(round, previous_claim)?
         } else {
             self.address.round_message(round, previous_claim)?
         };
-        self.started = true;
+        self.rounds.record_message();
         Ok(message)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if !self.started || self.challenges.bound() + 1 != self.num_rounds() {
-            return Err(eq_round_error(self.challenges.bound()).into());
-        }
+        self.rounds.check_final_bind()?;
         self.bind(bind)
     }
 }
@@ -682,10 +699,10 @@ impl<F: JoltField, S: RegisterScanner<F>> SumcheckKernel<F> for ReadWriteKernel<
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RegistersReadWriteOutputClaims<F>, SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let point = self
             .dimensions
-            .read_write_opening_point(self.challenges.as_slice())
+            .read_write_opening_point(self.rounds.progress().as_slice())
             .map_err(|_| SumcheckKernelError::InvariantViolation {
                 reason: "invalid register read/write opening point",
             })?;
@@ -712,7 +729,7 @@ impl<F: JoltField, S: RegisterScanner<F>> SumcheckKernel<F> for ReadWriteKernel<
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
+        self.rounds.progress().require_complete()?;
         pin_derived_term(
             relation,
             JoltDerivedId::from(RegistersReadWritePublic::EqCycle),

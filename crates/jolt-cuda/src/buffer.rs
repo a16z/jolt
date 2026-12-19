@@ -8,7 +8,7 @@ use bytemuck::{must_cast_slice, must_cast_slice_mut, CheckedBitPattern, NoUninit
 use crate::context::{Context, ContextInner, Direction};
 use crate::error::{CudaError, Violation};
 use crate::stream::{Lane, Stream};
-use crate::sys::{byte_len, DeviceAllocation, PinnedBuffer, RawStaging};
+use crate::sys::{byte_len, DeviceAllocation, PinnedBuffer};
 
 /// The byte [`ContextOptions::debug_poison`](crate::ContextOptions) fills new
 /// buffers with.
@@ -161,43 +161,6 @@ impl<T: NoUninit> DeviceBuffer<T> {
             .count_transfer(Direction::HostToDevice, bytes.len(), started);
         Ok(())
     }
-
-    /// [`copy_in`](Self::copy_in) through the two page-locked halves of
-    /// `staging`, which belongs to `stream`'s context: the host copies each
-    /// stage of `src` into one half while the previous stage's copy runs from
-    /// the other. Returns `Ok` once every copy has completed. Use it for a
-    /// large pageable source, which the driver would otherwise copy through
-    /// its own slower staging. A staged copy that can be neither followed by
-    /// an event nor waited for abandons `staging`: this upload fails with
-    /// [`CudaError::StagingAbandoned`], and every later one through it fails
-    /// without enqueueing anything.
-    pub fn copy_in_staged(
-        &mut self,
-        stream: Stream<'_>,
-        offset: usize,
-        src: &[T],
-        staging: &mut Staging,
-    ) -> Result<(), CudaError> {
-        const OPERATION: &str = "DeviceBuffer::copy_in_staged";
-        self.check(OPERATION, stream)?;
-        if !Rc::ptr_eq(&staging.context, stream.context) {
-            return Err(CudaError::Contract {
-                operation: OPERATION,
-                violation: Violation::OtherContext,
-            });
-        }
-        let started = Instant::now();
-        let bytes: &[u8] = must_cast_slice(src);
-        stream.raw().copy_in_staged(
-            &mut staging.raw,
-            self.allocation.as_ref(),
-            byte_len::<T>(OPERATION, offset)?,
-            bytes,
-        )?;
-        self.context
-            .count_transfer(Direction::HostToDevice, bytes.len(), started);
-        Ok(())
-    }
 }
 
 impl<T: Pod> DeviceBuffer<T> {
@@ -256,25 +219,6 @@ impl<T> Drop for DeviceBuffer<T> {
         if let Err(error) = self.context.stream(self.owner).free(allocation) {
             tracing::error!(%error, "leaking device memory");
         }
-    }
-}
-
-/// Two page-locked buffers used by [`DeviceBuffer::copy_in_staged`],
-/// write-combined on x86-64. Large stages can use a private pool of up to six
-/// CPU threads to fill a buffer. Dropping the staging waits for outstanding
-/// copies and leaks a half whose copies it cannot wait for.
-pub struct Staging {
-    raw: RawStaging,
-    context: Rc<ContextInner>,
-}
-
-impl Staging {
-    /// Allocates two halves of `stage_bytes` each.
-    pub fn new(context: &Context, stage_bytes: NonZeroUsize) -> Result<Self, CudaError> {
-        Ok(Self {
-            raw: RawStaging::new(&context.inner().raw, stage_bytes)?,
-            context: Rc::clone(context.inner()),
-        })
     }
 }
 

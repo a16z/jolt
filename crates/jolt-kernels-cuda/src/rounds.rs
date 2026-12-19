@@ -5,7 +5,7 @@ use std::vec::IntoIter;
 use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, CudaError, CudaField, DeviceBuffer, Stream, Violation};
 use jolt_field::Zero;
-use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial};
+use jolt_poly::{split_eq_vars, EqPolynomial, GruenSplitEqPolynomial};
 
 use crate::prefix::dimension;
 use crate::Scalar;
@@ -87,6 +87,22 @@ pub(crate) struct Level {
     pub outer: u32,
 }
 
+/// A split-eq scan's last device round: the first whose per-worker pair
+/// count is at most the given count. [`RoundPlan::through`] plans the
+/// scan's levels through it, and a scan that hands its tables to the host
+/// gathers in it.
+#[derive(Clone, Copy)]
+pub(crate) struct LastRound(pub(crate) usize);
+
+impl LastRound {
+    pub(crate) const HOST: Self = Self(HOST_PAIRS);
+    pub(crate) const FINAL: Self = Self(1);
+
+    pub(crate) const fn reached(self, pairs: usize) -> bool {
+        pairs <= self.0
+    }
+}
+
 /// Every low-to-high bind halves one of the two tables. Copy the unchanged
 /// table only once, retaining its offset for the rounds that reuse it.
 pub(crate) struct RoundPlan {
@@ -99,13 +115,13 @@ impl RoundPlan {
         eq: &GruenSplitEqPolynomial<Scalar>,
         workers: usize,
     ) -> Result<Vec<Self>, CudaError> {
-        Self::through(eq, workers, HOST_PAIRS)
+        Self::through(eq, workers, LastRound::HOST)
     }
 
     pub(crate) fn through(
         eq: &GruenSplitEqPolynomial<Scalar>,
         workers: usize,
-        last_pairs: usize,
+        last: LastRound,
     ) -> Result<Vec<Self>, CudaError> {
         let mut shards: Vec<_> = (0..workers)
             .map(|_| Self {
@@ -152,7 +168,7 @@ impl RoundPlan {
                     outer,
                 });
             }
-            if pairs <= last_pairs {
+            if last.reached(pairs) {
                 break;
             }
         }
@@ -174,7 +190,7 @@ impl RoundScratch {
     }
 
     pub(crate) fn fields_for(rounds: usize, workers: usize, terms: usize) -> usize {
-        let outer = 1usize << (rounds / 2);
+        let outer = 1usize << split_eq_vars(rounds).high;
         let pairs = 1usize << (rounds - 1);
         let weights = 2 * (pairs / outer + outer / workers);
         weights + terms * (1 + (pairs / workers).div_ceil(THREADS as usize))
@@ -218,7 +234,7 @@ impl RoundScratch {
     pub(crate) fn next(&mut self, pairs: usize, bind: bool) -> Result<Level, CudaError> {
         let level = self.levels.next().ok_or(CudaError::Contract {
             operation: "split equality round",
-            violation: Violation::MissingAllocation,
+            violation: Violation::OutOfOrder,
         })?;
         for expected in [self.pairs >> usize::from(bind), level.pairs] {
             if expected != pairs {
@@ -291,6 +307,69 @@ pub(crate) fn combine<const N: usize>(shards: Vec<Vec<Scalar>>) -> Result<[Scala
     Ok(result)
 }
 
+/// Terms a cycle round's endpoint reduction yields: q(0) and the leading
+/// coefficient, then q(1) when `need_one` requested it.
+pub(crate) const fn endpoint_terms(need_one: bool) -> usize {
+    if need_one {
+        TERMS
+    } else {
+        TERMS - 1
+    }
+}
+
+/// Reads one reply's [`endpoint_terms`] as q(0) and the leading coefficient,
+/// with q(1) exactly when `need_one` requested it. `None` if the reply holds
+/// any other number of terms.
+pub(crate) fn split_endpoints(
+    values: &[Scalar],
+    need_one: bool,
+) -> Option<([Scalar; 2], Option<Scalar>)> {
+    match (values, need_one) {
+        (&[zero, leading], false) => Some(([zero, leading], None)),
+        (&[zero, leading, one], true) => Some(([zero, leading], Some(one))),
+        _ => None,
+    }
+}
+
+/// Sums the shards' [`split_endpoints`].
+pub(crate) fn combine_endpoints(
+    shards: Vec<Vec<Scalar>>,
+    need_one: bool,
+) -> Result<([Scalar; 2], Option<Scalar>), CudaError> {
+    let mut terms = [Scalar::zero(); 2];
+    let mut one = need_one.then(Scalar::zero);
+    for shard in shards {
+        let (shard_terms, shard_one) =
+            split_endpoints(&shard, need_one).ok_or(CudaError::Contract {
+                operation: "gang reduction",
+                violation: Violation::LengthMismatch {
+                    from: shard.len(),
+                    to: endpoint_terms(need_one),
+                },
+            })?;
+        for (sum, x) in terms.iter_mut().zip(shard_terms) {
+            *sum += x;
+        }
+        for (sum, x) in one.iter_mut().zip(shard_one) {
+            *sum += x;
+        }
+    }
+    Ok((terms, one))
+}
+
+/// The fault of a request that found `state` for its proof in a phase that
+/// does not take the request, or found no state at all.
+pub(crate) fn state_error<T>(operation: &'static str, state: Option<T>) -> CudaError {
+    let violation = match state {
+        Some(_) => Violation::OutOfOrder,
+        None => Violation::MissingAllocation,
+    };
+    CudaError::Contract {
+        operation,
+        violation,
+    }
+}
+
 pub(crate) fn upload(stream: Stream<'_>, values: &[Scalar]) -> Result<Buffer, CudaError> {
     let bits = values
         .iter()
@@ -331,7 +410,7 @@ mod tests {
     use jolt_field::Ring;
     use jolt_poly::{BindingOrder, GruenSplitEqPolynomial};
 
-    use super::{RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS};
+    use super::{LastRound, RoundPlan, RoundScratch, TERMS, THREADS};
     use crate::Scalar;
 
     #[test]
@@ -363,7 +442,7 @@ mod tests {
                             .eq(table.iter().copied().map(AbiType::to_device)));
                     }
                 }
-                if inner.len() * high <= HOST_PAIRS {
+                if LastRound::HOST.reached(inner.len() * high) {
                     break;
                 }
                 eq.round_mut().unwrap().bind(Scalar::from_u128(37));

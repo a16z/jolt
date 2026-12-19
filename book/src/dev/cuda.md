@@ -98,7 +98,9 @@ optimized CPU kernel for the last cycle and address rounds. That kernel
 requests q(1) only when the round's equality factor vanishes at one.
 Register value evaluation consumes the destination bytes on device, or
 reads the integer operands directly if the host handled stage 4. The eager
-stage 5 host kernel requests a download only when it needs the bytes.
+stage 5 host kernel requests a download only when it needs the bytes. The
+streaming stage 5 host kernel reads the rows instead, so the bytes stay on
+the device until the proof ends.
 
 Stage 5 reduces the RAM read-address claims from RAF evaluation, read/write
 and value checking. RAM read/write retains a packed address per physical
@@ -179,7 +181,10 @@ five-column `ClaimReductionScanner`, the two-column `CycleScanner`,
 the Booleanity address phase and the Hamming weight reduction share, the
 `RaScanner` that both read-address virtualizations share, or the
 `ValueScanner` that RAM value checking and register value evaluation
-share. Only the GPU tests
+share. A declined slot runs that optimized CPU kernel, and the profile
+records a type that names no scanner, such as `IncKernel`, or carries a
+placeholder scanner type, `()` or the uninhabited `Infallible`. Only the
+GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
 `outer_tables_deferred_to_width_64_match_reference`,
@@ -213,13 +218,27 @@ end-to-end script does not run, so neither the GPU tests nor the
 end-to-end script cover the bytecode or program-image members.
 
 The first admitted slot that needs trace rows uploads them once per
-proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
-The worker overwrites the bytes it will send before each transfer. The
-device rows still belong to a single proof. The upload also counts each
-worker's rows that access RAM, so RAM read/write sizes its sparse tables
-from those counts rather than the shard length. Admission compares each
-plan with the device's free memory plus the unused bytes its stream-ordered
-pool retains, counted once per physical device.
+proof. Each worker splits every row of its shard into 32 bytes of value
+slots and a 32-byte metadata block, which it interns in a per-shard
+dictionary. The device holds the slots, a 4-byte dictionary ID per live
+row and the dictionary. For a shard of more than 2^18 rows, the worker
+fills one of two pinned halves, each 8 MiB of slots and 1 MiB of IDs,
+while the GPU copies the other, and keeps both halves across proofs. A
+worker without kept halves packs a smaller shard into pinned buffers of
+the shard's size, freed after the upload. The device rows still belong
+to a single proof. The upload also counts each worker's rows that access
+RAM, so RAM read/write sizes its sparse tables from those counts rather
+than the shard length. Admission compares each plan with the device's
+free memory plus the unused bytes its stream-ordered pool retains,
+counted once per physical device.
+
+Derived columns that a later stage reads stay on the device too: the
+packed RAM addresses, built by RAM read/write or else by the stage 5 RAM
+RA reduction, until the one-hot columns adopt them, the register
+destination bytes until stage 5 takes them, and the one-hot columns and
+lookup indices until the proof ends. A column whose consumer declines,
+or runs on the host without taking it, also stays until the proof ends,
+and later slots admit against the memory it holds.
 
 ## Build and run
 
@@ -333,9 +352,10 @@ Use uninstrumented campaign runs for acceptance timings.
    for a uni-skip front and its remainder.
 4. Install the slot over its previous factory. Give the device execution
    object a distinct type so the profile identifies the implementation.
-5. Compare scanner tables with the CPU scanner and rounds and claims with
-   the reference tier. Include duplicate ordinals, partial shards, both
-   fields and the ZK build. Update the expected kernel types in
-   `e2e_matrix.rs`'s `gpu` module. Record which other backends the change affects.
+5. Compare scanner tables with the CPU scanner where the seam has one, and
+   rounds and claims with the reference tier. Include duplicate ordinals,
+   partial shards, both fields and the ZK build. Update the expected kernel
+   types in `e2e_matrix.rs`'s `gpu` module. Record which other backends the
+   change affects.
 6. Credit the authors of source code and ideas in commit trailers, following
    the attribution section of [spec 2585](https://github.com/a16z/jolt/blob/main/specs/2585-cuda-scaffolding.md#attribution).

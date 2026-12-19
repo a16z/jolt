@@ -224,7 +224,7 @@ fn partial_installation_retires_existing_services() {
             if worker.index == 0 {
                 Ok(Counter(0))
             } else {
-                Err(CudaError::StagingAbandoned)
+                Err(CudaError::InvalidReadback { field: "Fr" })
             }
         }
     }
@@ -291,7 +291,7 @@ fn a_failed_wave_returns_after_every_worker_dropped_its_services() {
 
         fn handle(&mut self, _: &Host, fail: bool) -> Result<(), CudaError> {
             if fail {
-                Err(CudaError::StagingAbandoned)
+                Err(CudaError::InvalidReadback { field: "Fr" })
             } else {
                 Ok(())
             }
@@ -326,7 +326,7 @@ fn a_failed_wave_drops_its_replies_before_any_worker_drops_its_services() {
 
         fn handle(&mut self, _: &Host, fail: bool) -> Result<Arc<()>, CudaError> {
             if fail {
-                Err(CudaError::StagingAbandoned)
+                Err(CudaError::InvalidReadback { field: "Fr" })
             } else {
                 Ok(Arc::clone(&self.lent))
             }
@@ -379,7 +379,7 @@ fn a_reply_whose_destructor_panics_does_not_keep_a_failed_gang_usable() {
 
         fn handle(&mut self, _: &Host, fail: bool) -> Result<Bomb, CudaError> {
             if fail {
-                Err(CudaError::StagingAbandoned)
+                Err(CudaError::InvalidReadback { field: "Fr" })
             } else {
                 Ok(Bomb)
             }

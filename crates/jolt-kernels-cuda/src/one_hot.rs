@@ -4,13 +4,13 @@ use jolt_kernels::__device::{Decline, LazyBind};
 
 use crate::abi::{OneHotKernels, SelectorMode};
 use crate::prefix::dimension;
-use crate::rounds::{self, dense_rows, Buffer, THREADS};
-
+use crate::rounds::{self, dense_rows, Buffer, LastRound, THREADS};
 use crate::Scalar;
 
 pub(crate) type Kernels = OneHotKernels<Scalar>;
 pub(crate) const GATHER_PAIRS: usize = 32;
 const GATHER_ROWS: usize = 2 * GATHER_PAIRS;
+pub(crate) const LAST_ROUND: LastRound = LastRound(GATHER_PAIRS);
 
 // With 4-bit selectors on a 2^28 shard these budgets write Booleanity
 // at width 64 and instruction RA at width 32, including the bind target.
@@ -50,19 +50,34 @@ impl Shape {
         self.instruction + self.bytecode + self.ram
     }
 
-    pub fn valid(self) -> bool {
-        (1..=8).contains(&self.bits)
-            && self.instruction <= 128usize.div_ceil(self.bits)
-            && self.bytecode <= 32usize.div_ceil(self.bits)
-            && self.ram <= 32usize.div_ceil(self.bits)
-            && self.columns() != 0
+    pub fn check(self) -> Result<(), CudaError> {
+        let size_error = |from, to| CudaError::Contract {
+            operation: "one-hot shape",
+            violation: Violation::LengthMismatch { from, to },
+        };
+        if !(1..=8).contains(&self.bits) {
+            return Err(size_error(self.bits, self.bits.clamp(1, 8)));
+        }
+        for (columns, max) in [
+            (self.instruction, 128usize.div_ceil(self.bits)),
+            (self.bytecode, 32usize.div_ceil(self.bits)),
+            (self.ram, 32usize.div_ceil(self.bits)),
+        ] {
+            if columns > max {
+                return Err(size_error(columns, max));
+            }
+        }
+        if self.columns() == 0 {
+            return Err(size_error(0, 1));
+        }
+        Ok(())
     }
 
     pub fn plan(self, local: usize, extra: usize, budget: usize) -> Result<Layout, Decline> {
-        if !self.valid() || !local.is_power_of_two() || local > u32::MAX as usize {
+        if self.check().is_err() || !local.is_power_of_two() || local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("one-hot selector dimensions"));
         }
-        if local <= GATHER_ROWS {
+        if LAST_ROUND.reached(local / 2) {
             return Err(Decline::BelowMinimumSize);
         }
         let max_rows = dense_rows(self.columns() + extra, budget);
@@ -216,8 +231,17 @@ impl Tables {
         } else {
             self.len / 4
         };
-        if pairs < GATHER_PAIRS || pairs != expected || bind.is_some() != (self.len != 0) {
+        if pairs != expected {
             return Err(mismatch(pairs, expected));
+        }
+        if pairs < GATHER_PAIRS {
+            return Err(mismatch(pairs, GATHER_PAIRS));
+        }
+        if bind.is_some() != (self.len != 0) {
+            return Err(CudaError::Contract {
+                operation: "one-hot selector tables",
+                violation: Violation::OutOfOrder,
+            });
         }
         self.len = 2 * pairs;
         let r = bind.unwrap_or_default();

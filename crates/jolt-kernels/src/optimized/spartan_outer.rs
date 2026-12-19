@@ -2076,7 +2076,16 @@ impl<F: JoltField> OuterRemainderKernel<F> {
                         zero,
                         infinity,
                         one,
-                    } => return self.message(round, previous_claim, (zero, infinity), || one),
+                    } => {
+                        return gruen.checked_scanned_cubic(
+                            zero,
+                            infinity,
+                            one,
+                            previous_claim,
+                            round,
+                            "outer scanner must return q(1) exactly for a singular hint",
+                        );
+                    }
                     SpartanRound::Dense(values) => {
                         let [az, bz] = PrefixColumn::scanned(values, eq)?;
                         self.tables = OuterTables::Dense { az, bz };

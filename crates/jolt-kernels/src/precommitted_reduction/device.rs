@@ -8,6 +8,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use super::{is_active, CycleReductionKernel};
 use crate::optimized::precommitted_reduction::PrecommittedCycle;
+use crate::optimized::support::RoundOrder;
 use crate::{KernelError, MaybeAllocative, ProofSession, SumcheckKernel, SumcheckKernelError};
 
 /// An active round's unscaled evaluations at 0 and 2, plus the current
@@ -56,7 +57,7 @@ pub trait PrecommittedScanner<F: JoltField>: MaybeAllocative + Send + Sized + 's
 struct DeviceReduction<F: JoltField, R, S> {
     phase: CycleReductionKernel<F, R>,
     scanner: S,
-    next: usize,
+    rounds: RoundOrder,
     pairs: usize,
     samples: [F; 2],
     last: usize,
@@ -87,9 +88,9 @@ impl<F: JoltField, R, S: PrecommittedScanner<F>> DeviceReduction<F, R, S> {
             tables.eq = Polynomial::new(Vec::new());
         }
         Ok(Self {
+            rounds: RoundOrder::new(phase.num_rounds()),
             phase,
             scanner,
-            next: 0,
             pairs,
             samples,
             last,
@@ -128,7 +129,7 @@ impl<F: JoltField, R, S: PrecommittedScanner<F>> ProveRounds<F, SumcheckKernelEr
     for DeviceReduction<F, R, S>
 {
     fn num_rounds(&self) -> usize {
-        self.phase.num_rounds()
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -137,16 +138,15 @@ impl<F: JoltField, R, S: PrecommittedScanner<F>> ProveRounds<F, SumcheckKernelEr
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round != self.next || round >= self.num_rounds() || bind.is_some() != (round != 0) {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "precommitted reduction round order",
-            });
-        }
+        self.rounds.check_round(bind.is_some(), round)?;
         let poly = if round > self.last {
-            self.phase.prove_round(bind, round, previous_claim)?
+            let poly = self.phase.prove_round(bind, round, previous_claim)?;
+            self.rounds.advance();
+            poly
         } else {
             if let Some(challenge) = bind {
                 self.bind(challenge, round - 1)?;
+                self.rounds.advance();
             }
             let tables = &self.phase.tables;
             if is_active(self.phase.reduction.cycle_phase_rounds(), round) {
@@ -155,18 +155,14 @@ impl<F: JoltField, R, S: PrecommittedScanner<F>> ProveRounds<F, SumcheckKernelEr
                 tables.round_message(false, previous_claim)
             }
         };
-        self.next += 1;
+        self.rounds.record_message();
         Ok(poly)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if self.next != self.num_rounds() {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "precommitted reduction incomplete or already bound",
-            });
-        }
+        self.rounds.check_final_bind()?;
         self.phase.finish_rounds(bind)?;
-        self.next += 1;
+        self.rounds.advance();
         Ok(())
     }
 }
@@ -183,15 +179,11 @@ where
         &mut self,
         inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<SumcheckOutputClaims<F, Self::Relation>, SumcheckKernelError<F>> {
-        if self.next <= self.num_rounds() {
-            return Err(SumcheckKernelError::NotFullyBound {
-                remaining: self.num_rounds() - self.next.saturating_sub(1),
-            });
-        }
+        self.rounds.progress().require_complete()?;
         self.phase.output_claims(inputs)
     }
     fn park_residue(self: Box<Self>, session: &mut ProofSession) {
-        if self.next > self.num_rounds() {
+        if self.rounds.progress().require_complete::<F>().is_ok() {
             Box::new(self.phase).park_residue(session);
         }
     }

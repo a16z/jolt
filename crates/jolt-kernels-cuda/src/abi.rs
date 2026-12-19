@@ -1,3 +1,9 @@
+//! In every kernel taking `slots`, `ids`, `tails`, a complete row is the
+//! 32-byte slot block at its cycle and the 32-byte tail at its `ids` entry.
+//! The caller supplies a block and valid ID per live row, with both byte
+//! buffers aligned for 64-bit reads. Only `DeviceRows::upload` builds these
+//! three buffers, and it writes a block and a valid ID for every live row.
+
 use bytemuck::{Pod, Zeroable};
 use jolt_cuda::{device_abi, kernels, CudaField, DevicePtr, DevicePtrMut};
 use jolt_field::solinas::Prime128Offset6A23801F as Fp128;
@@ -5,29 +11,29 @@ use jolt_field::Fr;
 
 kernels! {
     pub struct ClaimReductionKernels<F: CudaField> {
-        /// Cover tiles * 2^log_width partials. rows holds live complete rows,
-        /// eq holds tiles * tile_rows weights, and log_width is below 32.
-        fn registers_q(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, gamma: F, gamma_sq: F, partials: DevicePtrMut<F>);
+        /// Cover tiles * 2^log_width partials. Read live complete rows. eq
+        /// holds tiles * tile_rows weights, and log_width is below 32.
+        fn registers_q(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, gamma: F, gamma_sq: F, partials: DevicePtrMut<F>);
         /// Cover width columns. Reduce tiles * width partials into the first tile.
         fn claim_q_reduce(width: u32, tiles: u32, partials: DevicePtrMut<F>);
-        /// One block of whole warps per high index. rows holds live complete rows,
+        /// One block of whole warps per high index. Read live complete rows.
         /// eq holds width weights, and out holds three elements per block.
-        fn registers_fold(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
-        /// Cover tiles * 2^log_width partials. rows holds live complete rows,
-        /// eq holds tiles * tile_rows weights, log_width is below 32 and
+        fn registers_fold(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// Cover tiles * 2^log_width partials. Read live complete rows. eq
+        /// holds tiles * tile_rows weights, log_width is below 32 and
         /// tile_rows is below 2^31 (up to two scalar products per row).
-        fn instruction_q(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, gamma: F, gamma_sq: F, radix: F, partials: DevicePtrMut<F>);
-        /// One block of whole warps per high index. rows holds live complete rows,
+        fn instruction_q(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, gamma: F, gamma_sq: F, radix: F, partials: DevicePtrMut<F>);
+        /// One block of whole warps per high index. Read live complete rows.
         /// eq holds width weights, width is below 2^31 (up to two scalar
         /// products per row), and out holds five elements per block.
-        fn instruction_fold(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
+        fn instruction_fold(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
         /// Cover tiles * 2^log_width threads producing four partials apiece.
         /// Read live complete rows and four tables of tiles * tile_rows weights.
         /// Width and height are powers of two below 2^31.
-        fn inc_q(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, partials: DevicePtrMut<F>);
+        fn inc_q(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, partials: DevicePtrMut<F>);
         /// One whole-warp block per high index. Read live complete rows and
         /// width < 2^31 weights. Write two values per block.
-        fn inc_fold(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        fn inc_fold(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// Cover tiles * 2^log_width threads. The two address factors of
         /// lengths 2^log_addr and words/2^log_addr precede three suffix
         /// tables of height tiles*tile_rows. Width and height are at most
@@ -35,7 +41,7 @@ kernels! {
         /// Words is a power of two <= 2^31. If cached, read live packed
         /// entries validated by rw_trace and write three partials per thread.
         /// Otherwise build the map and add a fourth partial for invalid addresses.
-        fn ram_ra_q(rows: DevicePtr<u8>, live: u64, lowest: u64, words: u32, log_addr: u32, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, cached: u32, mapped: DevicePtrMut<u32>, partials: DevicePtrMut<F>);
+        fn ram_ra_q(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, lowest: u64, words: u32, log_addr: u32, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, cached: u32, mapped: DevicePtrMut<u32>, partials: DevicePtrMut<F>);
         /// One whole-warp block per high index. Read the live map entries
         /// and the same address factors produced for ram_ra_q, plus width
         /// prefix weights. Write one output per block.
@@ -45,15 +51,15 @@ kernels! {
 
 kernels! {
     pub struct ShiftKernels<F: CudaField> {
-        /// Cover tiles * 2^log_width indices with four partials each. Rows holds
-        /// live complete rows, suffix holds four weights per high index, and
+        /// Cover tiles * 2^log_width indices with four partials each. Read
+        /// live complete rows. suffix holds four weights per high index, and
         /// there are tiles * tile_rows high indices. log_width is below 32.
-        fn shift_q(rows: DevicePtr<u8>, live: u64, suffix: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, gamma: F, gamma_sq: F, gamma_cu: F, gamma_fourth: F, partials: DevicePtrMut<F>);
+        fn shift_q(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, suffix: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, gamma: F, gamma_sq: F, gamma_cu: F, gamma_fourth: F, partials: DevicePtrMut<F>);
         /// Cover width * 4 columns and reduce all tiles into the first tile.
         fn shift_q_reduce(width: u32, tiles: u32, partials: DevicePtrMut<F>);
-        /// One block of whole warps per high index. Rows holds live complete
-        /// rows, eq holds width weights, and out holds five elements per block.
-        fn shift_fold(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// One block of whole warps per high index. Read live complete rows.
+        /// eq holds width weights, and out holds five elements per block.
+        fn shift_fold(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
     }
 }
 
@@ -63,11 +69,11 @@ kernels! {
         /// width is at most 64. Weights has 8 entries per wire at width 1,
         /// otherwise 4 per wire per offset in width/2. Grid, eq and out
         /// match outer_round. If write is set, bound holds 4*pairs entries.
-        fn outer_tables(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
+        fn outer_tables(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
         /// Same rows, pair coverage and partials as outer_tables at width 1.
         /// Cache has pairs >= 1024 fields, starting with 8 coefficients per wire.
         /// Write two Bz values per pair and guard tables and masks in the cache.
-        fn outer_cache(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, cache: DevicePtrMut<F>, bz: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
+        fn outer_cache(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, cache: DevicePtrMut<F>, bz: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
         /// Consume outer_cache at half its pair count. Bind 4*pairs Bz entries
         /// in place into 4*pairs Az/Bz entries. Grid, eq and out match outer_round.
         fn outer_cached_bind(cache: DevicePtr<F>, pairs: u32, r: F, data: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
@@ -76,13 +82,13 @@ kernels! {
         /// powers of two. `width` divides `cycles` and `5*width` fits u32.
         /// `eq` holds five width-sized
         /// factors followed by `cycles/width` outer weights.
-        fn outer_uniskip(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        fn outer_uniskip(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// Use whole warps. `width` divides `cycles`, is positive and `2*width` fits u32.
         /// eq holds two width-sized factors followed by cycles/width outer weights.
         /// BN254 uses cycles/width blocks per group. Fp128 interleaves two
         /// groups on an even grid of 256-thread blocks. Emit one partial
         /// per block per wire in its group.
-        fn outer_openings(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        fn outer_openings(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// Shared by the Spartan outer and product rounds.
         /// Cover pairs with one thread per pair in blocks of whole warps.
         /// log_width is below 32 and 2^log_width divides pairs. eq has 2^log_width
@@ -106,15 +112,15 @@ impl OuterKernels<Fp128> {
 
 kernels! {
     pub struct InputKernels<F: CudaField> {
-        /// Cover pairs with full warps. rows has live complete rows, shift is
+        /// Cover pairs with full warps. Read live complete rows. shift is
         /// the row's instruction flag offset. log_width is below 32 and
         /// eq has 2^log_width inner values and ceil(pairs/2^log_width)
         /// outer values at the supplied offsets. Write two partials per
         /// block, three if need_one. All outputs are distinct from inputs.
-        fn input_native(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, need_one: u32, partials: DevicePtrMut<F>);
+        fn input_native(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, need_one: u32, partials: DevicePtrMut<F>);
         /// As input_native, binding pairs of windows of width >= 2. Supply
         /// width weights for width > 2. If store, write ten columns of 2*pairs entries.
-        fn input_first(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, bind: F, weights: DevicePtr<F>, width: u32, store: u32, need_one: u32, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        fn input_first(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, bind: F, weights: DevicePtr<F>, width: u32, store: u32, need_one: u32, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
         /// As input_first with store, reading ten columns of 2 * source_pairs
         /// entries each. Cover ceil(source_pairs/2) output pairs.
         fn input_bind(data: DevicePtr<F>, source_pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, bind: F, need_one: u32, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
@@ -132,15 +138,15 @@ kernels! {
         /// Use whole warps and a nonzero width dividing cycles.
         /// weights holds two five-element rows, eq holds width + cycles/width
         /// elements, and each block writes two partials.
-        fn product_uniskip(rows: DevicePtr<u8>, live: u64, next_noop: u32, cycles: u32, weights: DevicePtr<F>, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        fn product_uniskip(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, next_noop: u32, cycles: u32, weights: DevicePtr<F>, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// Read live complete rows with a successor bit. Weights holds
         /// 5*width elements with width in 1..=64. Grid, eq and out match
         /// outer_round. If write is set, bound holds 4*pairs entries.
-        fn product_tables(rows: DevicePtr<u8>, live: u64, next_noop: u32, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
+        fn product_tables(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, next_noop: u32, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
         /// One block of whole warps per high index. Read live complete rows,
         /// one successor bit, and width weights with width below 2^31.
         /// Each block owns ten outputs.
-        fn product_fold(rows: DevicePtr<u8>, live: u64, next_noop: u32, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
+        fn product_fold(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, next_noop: u32, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
     }
 }
 
@@ -159,14 +165,14 @@ kernels! {
         /// Cover len words, all writable.
         fn rw_clear(len: u32, dst: DevicePtrMut<u32>);
         /// Cover live rows in whole warps. Count nonzero addresses into one zeroed word.
-        fn rw_count(rows: DevicePtr<u8>, live: u32, count: DevicePtrMut<u32>);
+        fn rw_count(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, count: DevicePtrMut<u32>);
         /// Cover live rows, writing live packed mappings, up to capacity
         /// cells and two fields per cell. Zero two counters first.
         /// All RAM launches require cycles, words and count at most 2^30.
-        fn rw_trace(rows: DevicePtr<u8>, live: u64, lowest: u64, words: u32, capacity: u32, keys: DevicePtrMut<RamCell>, values: DevicePtrMut<F>, counts: DevicePtrMut<u32>, mapped: DevicePtrMut<u32>);
+        fn rw_trace(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, lowest: u64, words: u32, capacity: u32, keys: DevicePtrMut<RamCell>, values: DevicePtrMut<F>, counts: DevicePtrMut<u32>, mapped: DevicePtrMut<u32>);
         /// Cover count groups of width rows. Read width weights, at most
         /// live physical rows and write count folded increments.
-        fn rw_increments(rows: DevicePtr<u8>, live: u32, width: u32, weights: DevicePtr<F>, count: u32, increments: DevicePtrMut<F>);
+        fn rw_increments(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, width: u32, weights: DevicePtr<F>, count: u32, increments: DevicePtrMut<F>);
         /// Cover count unique cells. Links holds 3*count zeroed words.
         fn rw_index(count: u32, keys: DevicePtr<RamCell>, links: DevicePtrMut<u32>);
         /// Cover count cells in whole warps. Each has two fields. At width zero
@@ -174,7 +180,7 @@ kernels! {
         /// the physical rows. As in input_native, split eq indexes pairs.
         /// Links is the rw_index output. Intervals holds 2*ranges entries fitting
         /// u32. Emit two partials per block, three if need_one.
-        fn rw_samples(rows: DevicePtr<u8>, live: u32, width: u32, count: u32, keys: DevicePtr<RamCell>, values: DevicePtr<F>, inc: DevicePtr<F>, links: DevicePtr<u32>, intervals: DevicePtr<u64>, ranges: u32, gamma: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, partials: DevicePtrMut<F>);
+        fn rw_samples(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, width: u32, count: u32, keys: DevicePtr<RamCell>, values: DevicePtr<F>, inc: DevicePtr<F>, links: DevicePtr<u32>, intervals: DevicePtr<u64>, ranges: u32, gamma: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, partials: DevicePtrMut<F>);
         /// Cover count cells and pairs increment pairs. Inputs as in rw_samples.
         /// Write at most count cells, two fields per cell and pairs increments.
         /// counts holds two zeroed words. Outputs are distinct from inputs.
@@ -217,7 +223,7 @@ kernels! {
         /// Cover live complete rows. log_width < 16. For W = 2^log_width,
         /// eq holds W low, W middle and ceil(live/W²) high weights.
         /// sums was cleared by raf_clear.
-        fn raf_scatter(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, eq: DevicePtr<F>, log_width: u32, sums: DevicePtrMut<u64>);
+        fn raf_scatter(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, lowest: u64, words: u32, eq: DevicePtr<F>, log_width: u32, sums: DevicePtrMut<u64>);
         /// Cover words buckets in raf_scatter's sums. out receives one
         /// field element per bucket and the invalid-address flag.
         fn raf_reduce(words: u32, sums: DevicePtr<u64>, out: DevicePtrMut<F>);
@@ -252,20 +258,20 @@ kernels! {
         /// high, then 2^log_low low values. Its domain includes the zero partner
         /// of an odd prefix. Both shifts are below 32. Emit four partials per block
         /// including validation.
-        fn val_native(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, out: DevicePtrMut<F>);
+        fn val_native(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, out: DevicePtrMut<F>);
         /// Cover pairs of ceil(live/width) bound rows with validated addresses.
         /// Width is at least 2. Supply width weights for width > 2.
         /// LT entries have the given stride.
         /// Write two fields per row if store. If gathering, cover gather rows
         /// including padding and emit triples, otherwise three partials per block.
-        fn val_first(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, weights: DevicePtr<F>, width: u32, store: u32, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        fn val_first(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, weights: DevicePtr<F>, width: u32, store: u32, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// As val_native, with a direct address table of words fields.
         /// rd is either null (decode integer operands from rows), or a
         /// validated destination byte per live row, 255 for no write.
-        fn val_reg_native(rows: DevicePtr<u8>, live: u32, rd: DevicePtr<u8>, words: u32, address: DevicePtr<F>, lt: DevicePtr<F>, high: u32, log_low: u32, out: DevicePtrMut<F>);
+        fn val_reg_native(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, rd: DevicePtr<u8>, words: u32, address: DevicePtr<F>, lt: DevicePtr<F>, high: u32, log_low: u32, out: DevicePtrMut<F>);
         /// Same inputs as val_reg_native, with the grid, LT layout and
         /// disjoint outputs of val_first.
-        fn val_reg_first(rows: DevicePtr<u8>, live: u32, rd: DevicePtr<u8>, words: u32, address: DevicePtr<F>, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, weights: DevicePtr<F>, width: u32, store: u32, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        fn val_reg_first(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, rd: DevicePtr<u8>, words: u32, address: DevicePtr<F>, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, weights: DevicePtr<F>, width: u32, store: u32, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// As val_first, reading two fields per live row from a distinct source.
         fn val_bind(src: DevicePtr<F>, live: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// One block of whole warps per result, reducing blocks partials each.
@@ -279,7 +285,7 @@ kernels! {
         /// K=128 words, the first five zeroed. Write a byte per live row
         /// and three partials per block. Split eq covers ceil(live/2)
         /// pairs at the given offsets with log_width < 32.
-        fn reg_masks(rows: DevicePtr<u8>, live: u32, header: DevicePtrMut<u32>, rd: DevicePtrMut<u8>, gamma: F, gamma_sq: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        fn reg_masks(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, header: DevicePtrMut<u32>, rd: DevicePtrMut<u8>, gamma: F, gamma_sq: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// Same rows and 128-thread blocks as reg_masks. Cover one row per
         /// thread. Width is a power of two in 2..=32. Low holds width weights, suffix
         /// sums and the weights scaled by gamma and gamma^2, then subset sums
@@ -287,11 +293,11 @@ kernels! {
         /// 2^n sums for n rows). Split eq factors
         /// cover all pairs with log_width < 32. Write 2 partials per block,
         /// 3 when need_one.
-        fn reg_prefix(rows: DevicePtr<u8>, live: u32, width: u32, low: DevicePtr<F>, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        fn reg_prefix(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, width: u32, low: DevicePtr<F>, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// Same weights (without subset sums) and outputs as reg_prefix.
         /// One 128-thread block per
         /// pair of windows of power-of-two width in 64..=256 (round up).
-        fn reg_windows(rows: DevicePtr<u8>, live: u32, width: u32, low: DevicePtr<F>, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        fn reg_windows(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, width: u32, low: DevicePtr<F>, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// One C-thread block per window of power-of-two width in 32..=512
         /// (round up). Header begins with C distinct register ids below K
         /// covering all touched registers. C is a multiple of 32 in 32..=K.
@@ -302,7 +308,7 @@ kernels! {
         /// unoccupied columns only if there are at most two windows: the
         /// host reads groups back whole, with canonical checks, right after
         /// this launch only then.
-        fn reg_materialize(rows: DevicePtr<u8>, live: u32, header: DevicePtr<u32>, width: u32, low: DevicePtr<F>, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>);
+        fn reg_materialize(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, header: DevicePtr<u32>, width: u32, low: DevicePtr<F>, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>);
         /// Same group layout as reg_materialize, groups > 0. Group i maps
         /// to allocated row i*step, step > 0. Launch ceil(groups/2) C-thread
         /// blocks, each overwriting its pair's left row as reg_materialize
@@ -325,10 +331,10 @@ kernels! {
         /// covers every live tag. Write two limbs, a PC and one flag per row.
         /// Two zeroed metadata words collect the selected tables and maximum
         /// PC respectively. All buffers are disjoint.
-        fn lookup_rows(rows: DevicePtr<u8>, live: u32, tags: DevicePtr<u8>, bits: DevicePtrMut<u64>, flags: DevicePtrMut<u8>, meta: DevicePtrMut<u64>, pc: DevicePtrMut<u32>);
+        fn lookup_rows(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, tags: DevicePtr<u8>, bits: DevicePtrMut<u64>, flags: DevicePtrMut<u8>, meta: DevicePtrMut<u64>, pc: DevicePtrMut<u32>);
         /// Cover live complete trace rows. PC and RAM each hold live entries.
         /// Words is at most 2^31. Invalid is one cleared word. Disjoint buffers.
-        fn hot_rows(rows: DevicePtr<u8>, live: u32, bytecode: u64, lowest: u64, words: u32, has_pc: u32, has_ram: u32, pc: DevicePtrMut<u32>, ram: DevicePtrMut<u32>, invalid: DevicePtrMut<u32>);
+        fn hot_rows(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u32, bytecode: u64, lowest: u64, words: u32, has_pc: u32, has_ram: u32, pc: DevicePtrMut<u32>, ram: DevicePtrMut<u32>, invalid: DevicePtrMut<u32>);
     }
 }
 
@@ -404,10 +410,15 @@ pub enum SelectorMode {
     Pairs,
 }
 
+pub const RA_MAX_RAM_FACTORS: usize = 8;
+pub const RA_CORNER_TABLE: usize = 256;
+pub const RA_CORNERS: usize = 16 * RA_CORNER_TABLE;
+
 kernels! {
     pub struct VirtualKernels<F: CudaField> {
-        /// Cover 16*256 entries, reading 32 tables of 16 fields and writing
-        /// the products of each adjacent pair to a disjoint 16*256 fields.
+        /// Cover RA_CORNERS entries, reading 32 tables of 16 fields and writing
+        /// the products of each adjacent pair, RA_CORNER_TABLE fields each, to
+        /// a disjoint RA_CORNERS fields.
         fn instruction_corners(branches: DevicePtr<F>, corners: DevicePtrMut<F>);
         /// Cover len/2 pairs in whole warps. Lookup holds two limbs per live
         /// row. columns * bits = 128, bits in 1..=8, four columns per group.
@@ -425,8 +436,8 @@ kernels! {
         fn instruction_tile(lookup: DevicePtr<u64>, live: u32, active: u32, branches: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
         /// Same table, split equality and launch contract as instruction_ra,
         /// except no pairs mode. One packed word per live row,
-        /// 1..=8 columns, highest chunk shift below 32 and columns + 1
-        /// partials per block.
+        /// 1..=RA_MAX_RAM_FACTORS columns, highest chunk shift below 32 and
+        /// columns + 1 partials per block.
         fn ram_virtual(words: DevicePtr<u32>, live: u32, columns: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
     }
 }
@@ -488,9 +499,8 @@ kernels! {
         /// weights. Flag 1 writes len fields (3*len if fused). For fused
         /// increments flag 2 writes len entries to dst (lazy mode only);
         /// flag 4 binds 2*len initialized entries in src (non-dense only).
-        /// Flag 8 reads live 16-byte aligned (pre, post) u64 pairs instead of full rows.
         /// All rows, offsets within a term, and span fit u32. No aliases.
-        fn bytecode_factored(pc: DevicePtr<u32>, live: u32, cols: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, degree: u32, rows: DevicePtr<u8>, eq: DevicePtr<F>, log_width: u32, terms: u32, fused: u32, entry: F, weights: DevicePtr<F>, span: u32, flags: u32, extra: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        fn bytecode_factored(pc: DevicePtr<u32>, live: u32, cols: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, degree: u32, slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, eq: DevicePtr<F>, log_width: u32, terms: u32, fused: u32, entry: F, weights: DevicePtr<F>, span: u32, flags: u32, extra: DevicePtrMut<F>, partials: DevicePtrMut<F>);
         /// Cover len/2 pairs in whole warps. Use live PC entries and the branch
         /// and dense tables from one_hot::Tables::step. Read one extra column
         /// (three for fused) of len rows, or 2*len when folding into bound.
@@ -501,8 +511,7 @@ kernels! {
         /// Cover live complete rows with PC < words. Each stage has 2^log_width
         /// and height factors covering live rows. Use log_width < 32 and zeroed
         /// sums of 2*LIMBS*words*stages slots. These sizes must fit u32.
-        /// updates is null or 16-byte aligned with space for live pairs of u64 values.
-        fn bytecode_push(rows: DevicePtr<u8>, pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, first: u32, end: u32, eq: DevicePtr<F>, log_width: u32, height: u32, sums: DevicePtrMut<u64>, updates: DevicePtrMut<u8>);
+        fn bytecode_push(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, first: u32, end: u32, eq: DevicePtr<F>, log_width: u32, height: u32, sums: DevicePtrMut<u64>);
         /// Cover (stages+1)*words cells. Same PC and sums as bytecode_push.
         /// inputs has stages*(words+3) entries. data holds two entries per cell.
         fn bytecode_terms(pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, sums: DevicePtr<u64>, inputs: DevicePtr<F>, first: u32, entry: u32, weight: F, data: DevicePtrMut<F>);

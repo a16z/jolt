@@ -4,6 +4,7 @@ use std::sync::Arc;
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
 use jolt_kernels::__device::{Decline, RamOutputColumns, RamOutputScanner};
 use jolt_kernels::{OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError};
+use jolt_poly::split_eq_vars;
 use jolt_verifier::stages::stage2::ram_output_check::RamOutputCheck;
 use jolt_witness::JoltWitnessPlane;
 
@@ -25,7 +26,7 @@ impl Output {
         if log_k == 0 {
             return 0;
         }
-        (1usize << log_k) + 3 * (1usize << log_k.div_ceil(2))
+        (1usize << log_k) + 3 * (1usize << split_eq_vars(log_k).low)
     }
 }
 
@@ -46,10 +47,11 @@ impl DeviceKernel<Relation> for Output {
         }
         // Include public words and a temporary image if read/write declined.
         let addresses = 1usize << log_k;
+        let height = 1usize << split_eq_vars(log_k).high;
         let fold = cx.stage2_fold_fields();
         cx.plan(TraceUse::AddressOnly, |worker| {
             let fields = if worker == 0 {
-                (2 * addresses + (1usize << (log_k / 2))).max(fold) + Self::retained_fields(log_k)
+                (2 * addresses + height).max(fold) + Self::retained_fields(log_k)
             } else {
                 fold
             };
