@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797641305174,
+  "lastUpdate": 1797655362565,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -293458,6 +293458,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888584,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1dcd20a07a350157f25f7b266a2263694a525de0",
+          "message": "perf(cuda): optimize Spartan, register, instruction and selector sumchecks (#2639)\n\n* Fuse the first register sumcheck round and size packed windows to live columns\n\n* Reuse zero-prefix suffix sums and tile instruction read-RAF scans for L2\n\n* Group selector loads and compress Booleanity histogram updates\n\n* Port compact instruction input rounds and shared CUDA reductions\n\n* Use finite differences and cache the depth-one Spartan outer bind\n\n* Port windowed read-RAF payload sorting and the Fp128 prefix shortcut\n\n* Tile selector pairs and release Akita trace rows after bytecode projection\n\n* Reuse native read-RAF windows and recover redundant sumcheck endpoints\n\nApply the two-product Spartan reduction to both scans and keep the singular equality paths. Fit instruction input to the existing eight GiB budget to account for full public rows.\n\n* Specify alignment of compact read-RAF lookup loads\n\n* fix(cuda): let the CPU Gruen round request skipped sumcheck endpoints\n\nThe Spartan, instruction-input and read-RAF scanners skipped q(1) or q(0)\non a predicate the device derived for itself: once per Spartan scan from the\neq tables (then recovered from the scratch length), per round from the\ninstruction-input split-eq state, and once per read-RAF proof from the\nchallenge point. The CPU kernel separately decided whether its Gruen round\nreads the endpoint, and a skipped endpoint reached it as a zero.\n\nThe CPU kernels now evaluate the current round's linear factor and pass\nneed_one (Spartan outer and product, instruction input) or need_zero\n(read-RAF) to the scanner, as the register, RAM and Booleanity seams\nalready do. The CUDA scanners launch with that flag each round. Spartan\nscratch is sized for all three endpoints again and each round reduces only\nthe requested ones. Read-RAF chooses its compact rounds per round. The\nplaceholder doc comments on the seam types are gone; the trait methods\nstate the request. Proof bytes do not change: the Gruen helpers read the\nendpoint only when the requested flag is set and the running eq scalar is\nnonzero.\n\n* refactor(cuda): classify read-RAF zero-prefix reuse with an exhaustive match\n\nLayout::new marked a lookup table reusable unless one of its suffixes\nappeared in a matches! deny-list, so a new Suffixes variant would have\ndefaulted to reusable. width_invariant now matches every variant with no\nwildcard arm: adding a suffix fails to compile until it is classified. The\nclassification is unchanged.\n\n* refactor(cuda): name the read-RAF waiting lanes after the CPU phase sums\n\nThe zero-prefix override copies RAF lane 3 into lane 5 for phases 7 and\nlater. In ReadRafPhase::sums order those lanes are shift_full, the plain row\nmass, and upper_all_ones; the bindings called lane 3 identity, which is\nlane 4. Rename the bindings to match.\n\n* fix(cuda): pin the read-RAF digit count to the device literals\n\nread_raf.cu hard-codes BUCKETS = 256 + 16, EQ_OFFSET = 16 * 256 and other\ndigit-sized offsets, while the host derives the same layout from DIGITS and\nCHUNK. The compile-time assertion pinned CHUNK but not DIGITS; it now pins\nboth, so changing DIGITS fails the host build instead of misplacing the eq\nweights on the device.\n\n* test(cuda): run Fp128 outer_tables at 512 cycles per worker\n\nWith akita, the first outer prefix round takes the cached path whenever a\nworker holds at least 1024 cycles, so the Fp128 outer_tables instance only\nruns between 512 and 1023 cycles per worker. The outer test's two layouts\nhad 1024 per worker and no Strict e2e case goes lower. Add a 2^10-cycle case\non the two-worker gang, compared against the reference tier like the others.\n\n* docs(cuda): describe the fused first register round\n\nThe register mask pass now also computes the first cycle round, and the\nnext five rounds (window widths 2 through 32) reuse the masks. The book\nstill said the first five rounds reuse them.\n\n---------\n\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T19:19:35-08:00",
+          "tree_id": "35bd72fee425c6ad9436fab445ea4f92d5893bbf",
+          "url": "https://github.com/a16z/jolt/commit/1dcd20a07a350157f25f7b266a2263694a525de0"
+        },
+        "date": 1797655349622,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.2014,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888872,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4921,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463740,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463944,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463812,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8116,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464072,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 886444,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7789,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464524,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.7367,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463892,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.2023,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 128044,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9329,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888160,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6233,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463808,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4607,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464412,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.7735,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463924,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.8523,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463644,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 35.741,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 746240,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.9469,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 611704,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 72.3667,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 628812,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8281,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464120,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1057,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463776,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.355,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888784,
             "unit": "KB",
             "extra": ""
           }
