@@ -21,11 +21,12 @@ allocative = ["dep:allocative", "jolt-kernels/allocative"]
 
 [dependencies]
 allocative = { workspace = true, optional = true }
-bytemuck = { workspace = true, features = ["must_cast"] }
+bytemuck = { workspace = true, features = ["derive", "must_cast"] }
 jolt-claims.workspace = true
 jolt-cuda.workspace = true
 jolt-field = { workspace = true, features = ["bn254", "solinas"] }
 jolt-kernels.workspace = true
+jolt-lookup-tables.workspace = true
 jolt-openings.workspace = true
 jolt-poly.workspace = true
 jolt-riscv = { workspace = true, features = ["bytemuck"] }
@@ -37,5 +38,7 @@ tracing.workspace = true
 jolt-cuda-build.workspace = true
 
 [dev-dependencies]
+common = { workspace = true, features = ["std"] }
 jolt-claims = { workspace = true, features = ["test-utils"] }
 jolt-program.workspace = true
+jolt-sumcheck.workspace = true

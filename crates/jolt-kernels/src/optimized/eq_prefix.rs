@@ -188,7 +188,6 @@ impl<F: JoltField> EqPrefix<F> {
     }
 
     /// The table `values` with nothing implicit.
-    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
     pub(crate) fn from_evals(values: Vec<F>) -> Self {
         assert!(values.len().is_power_of_two());
         Self {

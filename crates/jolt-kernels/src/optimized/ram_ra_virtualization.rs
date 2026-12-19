@@ -22,8 +22,11 @@
 use crate::optimized::support::eq_round_error;
 use jolt_claims::protocols::jolt::geometry::dimensions::committed_address_chunks;
 use jolt_claims::protocols::jolt::relations::ram::RamRaVirtualizationOutputClaims;
-use jolt_claims::protocols::jolt::{JoltDerivedId, RamRaVirtualizationPublic};
+use jolt_claims::protocols::jolt::{
+    JoltDerivedId, JoltPolynomialId, JoltVirtualPolynomial, RamRaVirtualizationPublic,
+};
 use jolt_field::{Accumulator, JoltField};
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use jolt_poly::{BindingOrder, GruenSplitEqPolynomial, UnivariatePoly};
@@ -35,10 +38,11 @@ use jolt_verifier::stages::stage6b::ram_ra_virtualization::RamRaVirtualization;
 use jolt_witness::JoltWitnessPlane;
 
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, PairedBranchTables};
+use super::ra_scanner::{RaRound, RaScanner};
 use super::ram_trace::{RamAddresses, SharedRamAddresses, NO_ACCESS};
 use super::support::{
     accumulate_product_grid, fold_out_in_prefix, pin_derived_term, product_grid_scratch_len,
-    GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
+    GruenRoundMessage, RoundOrder, MAX_GRID_FACTORS,
 };
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
@@ -92,6 +96,59 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
         addresses: impl FnOnce(usize, usize) -> Result<Arc<RamAddresses>, KernelError<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRaVirtualization<F>>>, KernelError<F>> {
         let relation = inputs.relation;
+        Self::with_selectors(relation, |tables, _| {
+            let num_committed = tables.len();
+            let addresses = addresses(
+                relation.dimensions().log_t(),
+                relation.ram_reduced_address().len(),
+            )?;
+            Ok(Selectors::Lazy(LazyFoldedRa::new(
+                tables,
+                RamAddressChunks {
+                    addresses,
+                    num_committed,
+                    committed_chunk_bits: relation.committed_chunk_bits(),
+                },
+            )))
+        })
+    }
+}
+
+impl<F: JoltField, S: RaScanner<F>> RamRaVirtualizationKernel<F, S> {
+    /// The caller must already have range-checked the scanner's addresses
+    /// against the `2^log_rows` words of `RamValFinal`, as jolt-kernels-cuda
+    /// does in `ResidentTrace::ensure_hot`. This constructor checks only that
+    /// the relation's address width equals that `log_rows`.
+    #[doc(hidden)]
+    pub fn with_scanner(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        relation: &RamRaVirtualization<F>,
+        scanner: S,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRaVirtualization<F>>>, KernelError<F>> {
+        let shape = witness.shape(JoltPolynomialId::Virtual(
+            JoltVirtualPolynomial::RamValFinal,
+        ))?;
+        if relation.ram_reduced_address().len() != shape.log_rows {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM virtualization address width disagrees with the witness",
+            });
+        }
+        let _ = session.take::<SharedRamAddresses>();
+        Self::with_selectors(relation, |tables, eq| {
+            let columns = tables.len();
+            scanner.start(tables, 1, eq)?;
+            Ok(Selectors::Device { scanner, columns })
+        })
+    }
+
+    fn with_selectors(
+        relation: &RamRaVirtualization<F>,
+        selectors: impl FnOnce(
+            Vec<Vec<F>>,
+            &GruenSplitEqPolynomial<F>,
+        ) -> Result<Selectors<F, S>, KernelError<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRaVirtualization<F>>>, KernelError<F>> {
         let dimensions = relation.dimensions();
         let log_t = dimensions.log_t();
         let ram_reduced_address = relation.ram_reduced_address();
@@ -122,25 +179,16 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             });
         }
 
-        let addresses = addresses(log_t, ram_reduced_address.len())?;
-
         // One eq table per committed chunk point (each `2^w` entries); the
         // point-mass fold stays lazy — one table lookup per accessed cycle —
         // instead of materializing `N × T` dense selectors up front.
         let chunk_tables: Vec<Vec<F>> = chunks.iter().map(|chunk| eq_table(chunk)).collect();
-        let folded_ra = LazyFoldedRa::new(
-            chunk_tables,
-            RamAddressChunks {
-                addresses,
-                num_committed,
-                committed_chunk_bits,
-            },
-        );
-
-        Ok(Box::new(RamRaVirtualizationKernel {
-            progress: RoundProgress::new(log_t),
+        let gruen = GruenSplitEqPolynomial::new(ram_reduced_cycle, BindingOrder::LowToHigh);
+        let folded_ra = selectors(chunk_tables, &gruen)?;
+        Ok(Box::new(Self {
+            rounds: RoundOrder::new(log_t),
             folded_ra,
-            gruen: GruenSplitEqPolynomial::new(ram_reduced_cycle, BindingOrder::LowToHigh),
+            gruen,
         }))
     }
 }
@@ -287,17 +335,25 @@ impl ChunkIndexSource for RamAddressChunks {
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct RamRaVirtualizationKernel<F: JoltField> {
-    progress: RoundProgress,
+enum Selectors<F: JoltField, S> {
+    Lazy(LazyFoldedRa<F, RamAddressChunks>),
+    Device { scanner: S, columns: usize },
+}
+
+#[doc(hidden)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub struct RamRaVirtualizationKernel<F: JoltField, S = Infallible> {
+    rounds: RoundOrder,
     /// Address-folded committed RA selectors, one per committed chunk:
     /// `folded[i][j] = eq(r_chunk_i, chunk_i(address_j))`, 0 on no-access
-    /// cycles, served lazily off the shared columns for the first four
-    /// binds instead of `N × T` dense.
-    folded_ra: LazyFoldedRa<F, RamAddressChunks>,
+    /// cycles, served lazily instead of `N × T` dense: off the shared address
+    /// column for the first four binds ([`Selectors::Lazy`]), or bound by the
+    /// scanner until it returns them as dense columns ([`Selectors::Device`]).
+    folded_ra: Selectors<F, S>,
     gruen: GruenSplitEqPolynomial<F>,
 }
 
-impl<F: JoltField> RamRaVirtualizationKernel<F> {
+impl<F: JoltField, S: RaScanner<F>> RamRaVirtualizationKernel<F, S> {
     /// `s(t) = ℓ(t) · q(t)` with `q(t) = Σ_y E(y) · Π_i ra_i(t, y)`,
     /// evaluated on the grid `[1, …, N−1, ∞]` through
     /// [`accumulate_product_grid`]: `e_in` rides in the first factor, so the
@@ -307,14 +363,14 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
     /// at zero.
     fn message(
         &self,
+        folded_ra: &LazyFoldedRa<F, RamAddressChunks>,
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        let num_committed = self.folded_ra.num_polys();
+        let num_committed = folded_ra.num_polys();
         if num_committed < 2 {
-            return self.message_few_factors(round, previous_claim);
+            return self.message_few_factors(folded_ra, round, previous_claim);
         }
-        let folded_ra = &self.folded_ra;
         let prefix_pairs = folded_ra.prefix_len().div_ceil(2);
         // A common zero endpoint makes the product a scalar times t^N or
         // (1-t)^N. Accumulate the scalar before expanding this fixed grid.
@@ -533,15 +589,16 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
     /// samples, so sample the summand explicitly at `t = 0, …, N + 1`.
     fn message_few_factors(
         &self,
+        folded_ra: &LazyFoldedRa<F, RamAddressChunks>,
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        let num_committed = self.folded_ra.num_polys();
+        let num_committed = folded_ra.num_polys();
         let points = num_committed + 2;
         let prefix_pairs = if num_committed == 0 {
             self.gruen.e_out_current_len() * self.gruen.e_in_current_len()
         } else {
-            self.folded_ra.prefix_len().div_ceil(2)
+            folded_ra.prefix_len().div_ceil(2)
         };
 
         let mut q_evals = fold_out_in_prefix(
@@ -555,7 +612,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                     }
                     return;
                 }
-                let (lo, hi) = self.folded_ra.lo_hi(0, row);
+                let (lo, hi) = folded_ra.lo_hi(0, row);
                 let step = hi - lo;
                 let mut eval = lo;
                 for value in acc.iter_mut() {
@@ -583,21 +640,34 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             .checked_round_poly(&mut q_evals, previous_claim, round)
     }
 
+    fn tables(&self) -> Result<&LazyFoldedRa<F, RamAddressChunks>, SumcheckKernelError<F>> {
+        match &self.folded_ra {
+            Selectors::Lazy(tables) => Ok(tables),
+            Selectors::Device { .. } => Err(SumcheckKernelError::InvariantViolation {
+                reason: "RAM virtualization scanner did not hand over its columns",
+            }),
+        }
+    }
+
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
-        let round = self.progress.bound();
+        let round = self.rounds.progress().bound();
         self.gruen
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
-        self.folded_ra.bind(challenge);
-        self.progress.advance();
+        if let Selectors::Lazy(tables) = &mut self.folded_ra {
+            tables.bind(challenge);
+        }
+        self.rounds.advance();
         Ok(())
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for RamRaVirtualizationKernel<F> {
+impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for RamRaVirtualizationKernel<F, S>
+{
     fn num_rounds(&self) -> usize {
-        self.progress.total()
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -606,27 +676,49 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for RamRaVirtualizatio
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.rounds.check_round(bind.is_some(), round)?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        Ok(self.message(round, previous_claim)?)
+        let message = match &self.folded_ra {
+            Selectors::Device { scanner, columns } => match RaRound::scan(
+                scanner,
+                &self.gruen,
+                bind,
+                round,
+                previous_claim,
+                *columns,
+                *columns,
+            )? {
+                RaRound::Message(poly) => poly,
+                RaRound::Dense(values) => {
+                    self.folded_ra = Selectors::Lazy(LazyFoldedRa::Dense(values));
+                    self.message(self.tables()?, round, previous_claim)?
+                }
+            },
+            Selectors::Lazy(tables) => self.message(tables, round, previous_claim)?,
+        };
+        self.rounds.record_message();
+        Ok(message)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        self.rounds.check_final_bind()?;
+        let _ = self.tables()?;
         Ok(self.bind(bind)?)
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for RamRaVirtualizationKernel<F> {
+impl<F: JoltField, S: RaScanner<F>> SumcheckKernel<F> for RamRaVirtualizationKernel<F, S> {
     type Relation = RamRaVirtualization<F>;
 
     fn output_claims(
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RamRaVirtualizationOutputClaims<F>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         Ok(RamRaVirtualizationOutputClaims {
-            ram_ra: self.folded_ra.final_values(),
+            ram_ra: self.tables()?.final_values(),
         })
     }
 
@@ -640,7 +732,7 @@ impl<F: JoltField> SumcheckKernel<F> for RamRaVirtualizationKernel<F> {
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         pin_derived_term(
             relation,
             JoltDerivedId::from(RamRaVirtualizationPublic::EqCycle),

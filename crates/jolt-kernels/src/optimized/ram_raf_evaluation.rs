@@ -9,6 +9,8 @@
 //!
 //! Inactive cycle rounds use a scalar multiplicity, without replicating tables.
 
+use std::marker::PhantomData;
+
 use jolt_claims::protocols::jolt::relations::ram::RamRafEvaluationOutputClaims;
 use jolt_claims::protocols::jolt::{JoltDerivedId, RamRafEvaluationPublic};
 use jolt_field::JoltField;
@@ -41,7 +43,7 @@ impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for OptimizedBackend {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamRafEvaluation<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRafEvaluation<F>>>, KernelError<F>> {
-        prepare_folded(inputs, |log_t, tau_low, addresses| {
+        prepare_folded::<F, ()>(inputs, |log_t, tau_low, addresses| {
             let address_column = SharedRamAddresses::shared(session, witness, log_t)?;
             super::ram_trace::validate_addresses(&address_column, addresses)?;
             Ok(super::ram_trace::fold_cycles(
@@ -90,7 +92,7 @@ impl OptimizedBackend {
             let address_column = pending.get()?;
             super::ram_trace::validate_addresses(&address_column, addresses)?;
             let ra_folded = super::ram_trace::fold_cycles(&address_column, &tau_low, addresses);
-            let kernel = Box::new(RafEvaluationKernel::new(
+            let kernel = Box::new(RafEvaluationKernel::<F, ()>::new(
                 ram_log_k,
                 lowest_address,
                 ra_folded,
@@ -100,8 +102,27 @@ impl OptimizedBackend {
     }
 }
 
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct RafEvaluationKernel<F: JoltField> {
+/// Fold each cycle's equality weight into the bucket of its remapped RAM
+/// word. The address rounds consume the result and retain no scanner state.
+#[doc(hidden)]
+pub trait RamRafScanner<F: JoltField>: Sized + 'static {
+    fn fold(self, tau_low: &[F], words: usize) -> Result<Vec<F>, KernelError<F>>;
+
+    fn prepare(
+        self,
+        inputs: ProverInputs<'_, F, RamRafEvaluation<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRafEvaluation<F>>>, KernelError<F>> {
+        prepare_folded::<F, Self>(inputs, |_, tau_low, words| self.fold(tau_low, words))
+    }
+}
+
+#[cfg_attr(
+    feature = "allocative",
+    derive(allocative::Allocative),
+    allocative(bound = "F: JoltField, S")
+)]
+struct RafEvaluationKernel<F: JoltField, S> {
+    scanner: PhantomData<fn() -> S>,
     progress: RoundProgress,
     unmap_base: F,
     unmap_step: F,
@@ -109,7 +130,7 @@ struct RafEvaluationKernel<F: JoltField> {
     scratch: Vec<F>,
 }
 
-impl<F: JoltField> RafEvaluationKernel<F> {
+impl<F: JoltField, S> RafEvaluationKernel<F, S> {
     fn new(
         ram_log_k: usize,
         lowest_address: u64,
@@ -124,6 +145,7 @@ impl<F: JoltField> RafEvaluationKernel<F> {
             });
         }
         Ok(Self {
+            scanner: PhantomData,
             progress: RoundProgress::new(ram_log_k),
             unmap_base: F::from_u64(lowest_address),
             unmap_step: F::from_u64(8),
@@ -220,7 +242,7 @@ impl<F: JoltField> RafEvaluationKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for RafEvaluationKernel<F> {
+impl<F: JoltField, S> ProveRounds<F, SumcheckKernelError<F>> for RafEvaluationKernel<F, S> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -337,7 +359,7 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for RafEvaluationKerne
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for RafEvaluationKernel<F> {
+impl<F: JoltField, S: 'static> SumcheckKernel<F> for RafEvaluationKernel<F, S> {
     type Relation = RamRafEvaluation<F>;
 
     fn output_claims(
@@ -380,7 +402,7 @@ impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for StreamingRamRafEval
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamRafEvaluation<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRafEvaluation<F>>>, KernelError<F>> {
-        prepare_folded(inputs, |log_t, tau_low, addresses| {
+        prepare_folded::<F, ()>(inputs, |log_t, tau_low, addresses| {
             let log = RamEventLog::shared(session, witness, log_t, addresses)?;
             let eq_cycle = TensorEqTable::new(tau_low);
             Ok(super::ram_trace::fold_parts(
@@ -401,7 +423,7 @@ impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for StreamingRamRafEval
 
 /// The RAF kernel over `fold(log_T, τ_low, K)`'s cycle-folded `ra`, after the
 /// relation's geometry checks.
-fn prepare_folded<F: JoltField>(
+fn prepare_folded<F: JoltField, S: 'static>(
     inputs: ProverInputs<'_, F, RamRafEvaluation<F>>,
     fold: impl FnOnce(usize, &[F], usize) -> Result<Vec<F>, KernelError<F>>,
 ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRafEvaluation<F>>>, KernelError<F>> {
@@ -417,7 +439,7 @@ fn prepare_folded<F: JoltField>(
 
     let addresses = 1usize << ram_log_k;
     let ra_folded = fold(dimensions.log_t(), tau_low, addresses)?;
-    let kernel = Box::new(RafEvaluationKernel::new(
+    let kernel = Box::new(RafEvaluationKernel::<F, S>::new(
         ram_log_k,
         relation.lowest_address(),
         ra_folded,
@@ -618,7 +640,7 @@ mod tests {
             .enumerate()
             .map(|(k, &v)| Fr::from_u64(lowest + 8 * k as u64) * v)
             .sum();
-        let mut kernel = RafEvaluationKernel::new(ram_log_k, lowest, ra.clone()).unwrap();
+        let mut kernel = RafEvaluationKernel::<Fr, ()>::new(ram_log_k, lowest, ra.clone()).unwrap();
         let mut unmap = Polynomial::new(
             (0..addresses as u64)
                 .map(|k| Fr::from_u64(lowest + 8 * k))

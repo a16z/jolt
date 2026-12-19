@@ -15,7 +15,7 @@ __device__ void operations(const F *a, const F *b, const uint64_t *scalar, F *ou
     products.merge(squares);
     jolt::SmallScalarAccumulator<F> small{};
     small.add_product(x, s);
-    out += 11 * i;
+    out += 12 * i;
     out[0] = x + y;
     out[1] = x - y;
     out[2] = -x;
@@ -28,6 +28,14 @@ __device__ void operations(const F *a, const F *b, const uint64_t *scalar, F *ou
     out[8] = products.reduce();
     out[9] = jolt::warp_sum(x);
     out[10] = jolt::block_sum(x);
+
+    __shared__ uint64_t sums[2];
+    if (threadIdx.x < 2) sums[threadIdx.x] = 0;
+    __syncthreads();
+    const uint32_t term[] = {uint32_t(s)};
+    jolt::warp_add(sums + i % 2, term, 1);
+    __syncthreads();
+    out[11] = F::from_u64(sums[i % 2]);
 }
 
 template <class F>

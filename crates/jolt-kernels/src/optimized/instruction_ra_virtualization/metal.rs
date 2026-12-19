@@ -38,7 +38,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         let chunk_bits = relation.committed_chunk_bits();
         let mut flat = Vec::new();
         let mut supported = false;
-        let kernel = Self::with_selectors(relation, gamma, |tables| {
+        let kernel = Self::with_selectors(relation, gamma, |tables, _, _| {
             supported = relation.dimensions().num_committed_per_virtual() == 4
                 && matches!(chunk_bits, 4 | 8)
                 && tables.len() == 128 / chunk_bits
@@ -62,7 +62,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
     }
 
     pub(crate) fn metal_weights(&self) -> Result<(&[F], &[F]), SumcheckError<F>> {
-        if self.progress.bound() >= self.progress.total() {
+        if self.rounds.progress().bound() >= self.rounds.progress().total() {
             return Err(missing_eval_source(
                 "Metal instruction RA weights after the final bind",
             ));
@@ -71,8 +71,8 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
     }
 
     pub(crate) fn metal_bind_offloaded(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
-        let round = self.progress.bound();
-        if round >= self.progress.total() {
+        let round = self.rounds.progress().bound();
+        if round >= self.rounds.progress().total() {
             return Err(missing_eval_source(
                 "Metal instruction RA bind past the last round",
             ));
@@ -81,7 +81,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
-        self.progress.advance();
+        self.rounds.advance();
         Ok(())
     }
 
@@ -96,13 +96,16 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         })
     }
 
+    /// Counts as the round's message in the kernel's round order, so the
+    /// host rounds after the handoff continue from it.
     pub(crate) fn metal_message(
-        &self,
+        &mut self,
         q_evals: [F; 4],
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        let round = self.progress.bound();
-        self.gruen
+        let round = self.rounds.progress().bound();
+        let message = self
+            .gruen
             .round()
             .ok_or_else(|| eq_round_error(round))?
             .checked_toom_non_vanishing(
@@ -110,7 +113,9 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
                 previous_claim,
                 round,
                 "Metal instruction RA round with a vanishing eq factor",
-            )
+            )?;
+        self.rounds.record_message();
+        Ok(message)
     }
 
     pub(crate) fn metal_restore_dense(
@@ -118,7 +123,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         flat_tables: &[F],
         elements: usize,
     ) -> Result<(), SumcheckError<F>> {
-        let remaining = self.progress.total() - self.progress.bound();
+        let remaining = self.rounds.progress().total() - self.rounds.progress().bound();
         if u32::try_from(remaining)
             .ok()
             .and_then(|shift| 1usize.checked_shl(shift))

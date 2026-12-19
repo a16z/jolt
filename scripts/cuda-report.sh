@@ -71,6 +71,9 @@ echo '```'
 
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
+# Each test process owns CUDA contexts on the same GPU. CPU-count
+# concurrency can exhaust device memory on many-core hosts.
+export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-4}"
 nextest=(cargo nextest run -p jolt-cuda -p jolt-kernels-cuda --features "gpu-tests,cuda" --cargo-quiet --no-fail-fast)
 gpu='test(/(^|::)gpu::/)'
 echo
@@ -114,11 +117,28 @@ sanitizer="${CUDA_PATH:+$CUDA_PATH/bin/}compute-sanitizer"
 "$sanitizer" --version
 status=0
 sanitize() {
-  local tool="$1" filter="$2"
+  local tool="$1" filter="$2" attempt rc start
   shift 2
-  if "$sanitizer" --tool "$tool" --target-processes all --error-exitcode 86 "$@" \
-    "${nextest[@]}" -E "$filter" --test-threads 1 >"$log" 2>&1; then
-    grep -E 'Summary |SUMMARY: ' "$log" || cat "$log"
+  for attempt in 1 2; do
+    rc=0
+    start=$SECONDS
+    # Compute Sanitizer can crash inside its own library and kill a test
+    # process without reporting an error, so each test gets one retry. A
+    # reported error still makes the sanitizer exit 86.
+    "$sanitizer" --tool "$tool" --target-processes all --error-exitcode 86 "$@" \
+      "${nextest[@]}" -E "$filter" --test-threads 1 --retries 1 >"$log" 2>&1 || rc=$?
+    # The compute-sanitizer process itself sometimes dies of SIGSEGV (exit
+    # 139) about a second after launch, before it reports anything or any
+    # test finishes. Only that crash reruns the pass, once.
+    if ((attempt == 2 || rc != 139 || SECONDS - start > 10)) ||
+      (($(grep -c '^=========' "$log") > 1)) || grep -qE '\[ *[0-9.]+s\]' "$log"; then
+      break
+    fi
+    cat "$log"
+    echo "compute-sanitizer crashed at startup; rerunning $tool once"
+  done
+  if ((rc == 0)); then
+    grep -E 'Summary |SUMMARY: |FLAKY |TRY [0-9]+ ' "$log" || cat "$log"
   else
     cat "$log"
     status=1

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "akita")]
 use jolt_akita::AkitaField;
-use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
+use jolt_claims::protocols::jolt::geometry::dimensions::{TraceDimensions, REGISTER_ADDRESS_BITS};
 use jolt_claims::protocols::jolt::geometry::registers::{
     rd_inc_val_evaluation, rd_wa_val_evaluation,
 };

@@ -563,6 +563,8 @@ mod matrix {
         use std::fmt::Debug;
         use std::sync::{Arc, Mutex};
 
+        #[cfg(all(feature = "akita", feature = "field-inline"))]
+        use jolt_akita::AkitaChunkProfile;
         #[cfg(feature = "akita")]
         pub(super) use jolt_akita::AkitaField as Scalar;
         #[cfg(feature = "akita")]
@@ -579,6 +581,7 @@ mod matrix {
 
         use super::{mode, GuestCase};
 
+        pub(super) const INITIAL: &str = "RamInitialOpeningEvaluation::evaluate";
         pub(super) type Backend = JoltBackend<Scalar, Scheme>;
         pub(super) type ServedBy = BTreeMap<(&'static str, &'static str), String>;
 
@@ -588,7 +591,7 @@ mod matrix {
         impl Layer<Registry> for Capture {
             fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, Registry>) {
                 let span = ctx.metadata(id).expect("live prepare span");
-                if !span.name().ends_with("::prepare") {
+                if !span.name().ends_with("::prepare") && span.name() != INITIAL {
                     return;
                 }
                 values.record(&mut |field: &Field, value: &dyn Debug| {
@@ -622,7 +625,9 @@ mod matrix {
                 #[cfg(feature = "field-inline")]
                 {
                     #[cfg(feature = "akita")]
-                    let proof = mode::prove_with_backend(case, backend).proof;
+                    let proof =
+                        mode::prove_with_backend(case, backend, Some(AkitaChunkProfile::new(1, 0)))
+                            .proof;
                     #[cfg(not(feature = "akita"))]
                     let proof = mode::prove_with_backend(case, backend);
                     postcard::to_stdvec(&proof).expect("encode field-inline proof")
@@ -642,7 +647,9 @@ mod matrix {
         #[cfg(not(feature = "field-inline"))]
         use jolt_prover::ProverConfig;
 
-        use super::served::{prove, Backend, Scalar};
+        use super::served::{prove, Backend, Scalar, INITIAL};
+        #[cfg(not(feature = "field-inline"))]
+        use super::GuestCase;
 
         fn check(gangs: &[&[u32]]) {
             // The exact-domain run has no padding row and is mostly a no-op
@@ -651,8 +658,16 @@ mod matrix {
             // the padding after them is never uploaded.
             #[cfg(not(feature = "field-inline"))]
             let cases = {
-                let padded = super::memory_ops();
-                let rows = crate::support::program(&padded).execute(&padded.inputs, &[], &[]);
+                let padded = GuestCase {
+                    trusted_advice: vec![7],
+                    untrusted_advice: vec![5],
+                    ..super::memory_ops()
+                };
+                let rows = crate::support::program(&padded).execute(
+                    &padded.inputs,
+                    &padded.untrusted_advice,
+                    &padded.trusted_advice,
+                );
                 let domain =
                     ProverConfig::padded_trace_length::<Scalar>(rows).expect("padded trace domain");
                 assert!(
@@ -666,65 +681,183 @@ mod matrix {
             for case in cases {
                 let guest = case.func.unwrap_or(case.name);
                 let (cpu, mut expected) = prove(&case, Backend::optimized());
-                let registers = "RegistersClaimReduction::prepare";
-                let instruction = "InstructionClaimReduction::prepare";
-                let input = "InstructionInput::prepare";
-                let kernel = expected
-                    .get_mut(&(registers, "kernel"))
-                    .expect("CPU registers");
-                let scanner = type_name::<CpuRegistersScanner>();
-                assert!(kernel.contains(scanner), "{kernel}");
-                *kernel = kernel.replace(
-                    scanner,
-                    "jolt_kernels_cuda::registers::CudaRegistersScanner",
-                );
-                let kernel = expected
-                    .get_mut(&(instruction, "kernel"))
-                    .expect("CPU instruction");
-                assert!(
-                    kernel.contains("OptimizedInstructionClaimReductionKernel"),
-                    "{kernel}"
-                );
-                *kernel = format!(
-                    "jolt_kernels::optimized::claim_reduction::ClaimReductionKernel<{}, jolt_kernels_cuda::instruction::CudaInstructionScanner, 5>",
-                    type_name::<Scalar>(),
-                );
-                let kernel = expected
-                    .get_mut(&("SpartanShift::prepare", "kernel"))
-                    .expect("CPU shift");
-                let scanner = type_name::<CpuShiftScanner>();
-                assert!(kernel.contains(scanner), "{kernel}");
-                *kernel = kernel.replace(scanner, "jolt_kernels_cuda::shift::CudaShiftScanner");
-
-                #[cfg(not(feature = "field-inline"))]
-                {
-                    let outer = "jolt_kernels_cuda::outer::CudaOuter";
-                    let front = expected
-                        .get_mut(&("SpartanOuterUniskip::prepare", "kernel"))
-                        .expect("CPU outer front");
-                    assert!(front.contains("OptimizedOuterUniskip"), "{front}");
-                    outer.clone_into(front);
+                let has_advice =
+                    !case.untrusted_advice.is_empty() || !case.trusted_advice.is_empty();
+                if has_advice {
                     let kernel = expected
-                        .get_mut(&("OuterRemainder::prepare", "kernel"))
-                        .expect("CPU outer");
-                    assert!(kernel.contains("OuterRemainderKernel"), "{kernel}");
+                        .get_mut(&(INITIAL, "kernel"))
+                        .expect("CPU RAM initial opening");
+                    assert!(kernel.contains("OptimizedPrecommittedCycle"), "{kernel}");
+                    "jolt_kernels_cuda::initial::CudaInitial".clone_into(kernel);
+                }
+                let scalar = type_name::<Scalar>();
+                for (span, previous, device) in [
+                    (
+                        "InstructionClaimReduction::prepare",
+                        "OptimizedInstructionClaimReductionKernel",
+                        format!("jolt_kernels::optimized::claim_reduction::ClaimReductionKernel<{scalar}, jolt_kernels_cuda::instruction::CudaInstructionScanner, 5>"),
+                    ),
+                    (
+                        "RamReadWriteChecking::prepare",
+                        "RamReadWriteKernel",
+                        format!("jolt_kernels::optimized::ram_read_write::device::DeviceRamReadWrite<{scalar}, jolt_kernels_cuda::ram_rw::CudaRamReadWrite>"),
+                    ),
+                    (
+                        "RamRafEvaluation::prepare",
+                        "RafEvaluationKernel",
+                        format!("jolt_kernels::optimized::ram_raf_evaluation::RafEvaluationKernel<{scalar}, jolt_kernels_cuda::raf::CudaRafScanner>"),
+                    ),
+                    (
+                        "RamOutputCheck::prepare",
+                        "OutputCheckKernel",
+                        format!("jolt_kernels::optimized::ram_output_check::OutputCheckKernel<{scalar}, jolt_kernels_cuda::output::CudaOutputScanner>"),
+                    ),
+                    (
+                        "InstructionInput::prepare",
+                        "OptimizedInstructionInputKernel",
+                        format!("jolt_kernels::optimized::instruction_input::streaming::StreamingInstructionInputKernel<{scalar}, jolt_kernels_cuda::input::CudaInputScanner>"),
+                    ),
+                    (
+                        "RegistersReadWriteChecking::prepare",
+                        "ReadWriteKernel",
+                        format!("jolt_kernels::optimized::registers_read_write::ReadWriteKernel<{scalar}, jolt_kernels_cuda::reg_rw::CudaRegisterScanner>"),
+                    ),
+                    (
+                        "InstructionReadRaf::prepare",
+                        "OptimizedInstructionReadRafKernel",
+                        format!("jolt_kernels::optimized::instruction_read_raf::device::ScannedReadRaf<{scalar}, jolt_kernels_cuda::read_raf::CudaReadRaf>"),
+                    ),
+                    (
+                        "RamRaClaimReduction::prepare",
+                        "HostRamRa",
+                        format!("jolt_kernels::optimized::cycle_reduction::CycleReduction<{scalar}, jolt_kernels_cuda::ram_ra::CudaRaScanner, 3, 1>"),
+                    ),
+                    (
+                        "BooleanityAddressPhase::prepare",
+                        "OptimizedBooleanityAddressKernel",
+                        format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityAddressKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaHistogram>"),
+                    ),
+                    (
+                        "Booleanity::prepare",
+                        "OptimizedBooleanityCycleKernel",
+                        format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityCycleKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaBooleanityCycle>"),
+                    ),
+                    (
+                        "BytecodeReadRafAddressPhase::prepare",
+                        "bytecode_read_raf::AddressKernel",
+                        format!("jolt_kernels::optimized::bytecode_read_raf::address::DeviceBytecodeAddress<{scalar}, jolt_kernels_cuda::bytecode::CudaBytecodeAddress>"),
+                    ),
+                    (
+                        "BytecodeReadRafCycle::prepare",
+                        "bytecode_read_raf::CycleKernel",
+                        format!("jolt_kernels::optimized::bytecode_read_raf::cycle::DeviceBytecodeCycle<{scalar}, jolt_kernels_cuda::bytecode_cycle::CudaBytecodeCycle>"),
+                    ),
+                    (
+                        "InstructionRaVirtualization::prepare",
+                        "OptimizedInstructionRaVirtualizationKernel",
+                        format!("jolt_kernels::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel<{scalar}, jolt_kernels_cuda::ra::CudaRa<jolt_kernels_cuda::ra::CudaInstructionRa>>"),
+                    ),
+                    (
+                        "RamRaVirtualization::prepare",
+                        "RamRaVirtualizationKernel",
+                        format!("jolt_kernels::optimized::ram_ra_virtualization::RamRaVirtualizationKernel<{scalar}, jolt_kernels_cuda::ra::CudaRa<jolt_kernels_cuda::ra::CudaRamRaVirtualization>>"),
+                    ),
+                    #[cfg(not(feature = "akita"))]
+                    (
+                        "IncClaimReduction::prepare",
+                        "IncKernel",
+                        format!("jolt_kernels::optimized::cycle_reduction::CycleReduction<{scalar}, jolt_kernels_cuda::inc::CudaIncScanner, 4, 2>"),
+                    ),
+                    (
+                        "HammingWeightClaimReduction::prepare",
+                        "HammingWeightKernel",
+                        format!("jolt_kernels::optimized::hamming_weight_claim_reduction::HammingWeightKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaHistogram>"),
+                    ),
+                    #[cfg(not(feature = "field-inline"))]
+                    (
+                        "SpartanOuterUniskip::prepare",
+                        "OptimizedOuterUniskip",
+                        "jolt_kernels_cuda::outer::CudaOuter".to_owned(),
+                    ),
+                    #[cfg(not(feature = "field-inline"))]
+                    (
+                        "OuterRemainder::prepare",
+                        "OuterRemainderKernel",
+                        format!("jolt_kernels::optimized::spartan_outer::device::ScannedOuter<{scalar}, jolt_kernels_cuda::outer::CudaOuter>"),
+                    ),
+                    #[cfg(not(feature = "field-inline"))]
+                    (
+                        "SpartanProductUniskip::prepare",
+                        "OptimizedProductUniskip",
+                        "jolt_kernels_cuda::product::CudaProduct".to_owned(),
+                    ),
+                    #[cfg(not(feature = "field-inline"))]
+                    (
+                        "ProductRemainder::prepare",
+                        "ProductRemainderKernel",
+                        format!("jolt_kernels::optimized::spartan_product::device::ScannedProduct<{scalar}, jolt_kernels_cuda::product::CudaProduct>"),
+                    ),
+                ] {
+                    let kernel = expected.get_mut(&(span, "kernel")).expect("CPU kernel");
+                    assert!(kernel.contains(previous), "{span} served by {kernel}");
+                    *kernel = device;
+                }
+                let advice = has_advice && !cfg!(feature = "akita");
+                let committed = cfg!(all(feature = "akita", feature = "field-inline"));
+                let cpu_kernel = format!(
+                    "jolt_kernels::precommitted_reduction::CycleReductionKernel<{scalar}, "
+                );
+                for (cycle, scheduled) in [
+                    ("TrustedAdviceCyclePhase::prepare", advice),
+                    ("UntrustedAdviceCyclePhase::prepare", advice),
+                    ("BytecodeReductionCyclePhase::prepare", committed),
+                    ("ProgramImageReductionCyclePhase::prepare", committed),
+                ] {
+                    let kernel = expected.get_mut(&(cycle, "kernel"));
+                    assert_eq!(kernel.is_some(), scheduled, "{cycle}");
+                    if let Some(kernel) = kernel {
+                        let relation = kernel
+                            .strip_prefix(&cpu_kernel)
+                            .and_then(|relation| relation.strip_suffix('>'))
+                            .expect("CPU precommitted cycle kernel");
+                        *kernel = format!("jolt_kernels::precommitted_reduction::device::DeviceReduction<{scalar}, {relation}, jolt_kernels_cuda::precommitted::CudaPrecommitted>");
+                    }
+                }
+                for (span, tail) in [
+                    ("RamValCheck::prepare", "RamValCheckKernel"),
+                    ("RegistersValEvaluation::prepare", "ValEvaluationKernel"),
+                ] {
+                    let kernel = expected
+                        .get_mut(&(span, "kernel"))
+                        .expect("CPU value kernel");
+                    assert!(kernel.contains(tail), "{kernel}");
                     *kernel = format!(
-                        "jolt_kernels::optimized::spartan_outer::device::ScannedOuter<{}, {outer}>",
-                        type_name::<Scalar>()
+                        "jolt_kernels::optimized::value_scan::ScannedValue<{scalar}, jolt_kernels_cuda::value::CudaValueScanner, {kernel}>"
                     );
                 }
-                let kernel = expected
-                    .get_mut(&(input, "kernel"))
-                    .expect("CPU instruction input");
-                assert!(
-                    kernel.contains("OptimizedInstructionInputKernel"),
-                    "{kernel}"
-                );
-                *kernel = format!(
-                    "jolt_kernels::optimized::instruction_input::streaming::StreamingInstructionInputKernel<{}, jolt_kernels_cuda::input::CudaInputScanner>",
-                    type_name::<Scalar>(),
-                );
+                for (span, scanner, device) in [
+                    (
+                        "RegistersClaimReduction::prepare",
+                        type_name::<CpuRegistersScanner>(),
+                        "jolt_kernels_cuda::registers::CudaRegistersScanner",
+                    ),
+                    (
+                        "SpartanShift::prepare",
+                        type_name::<CpuShiftScanner>(),
+                        "jolt_kernels_cuda::shift::CudaShiftScanner",
+                    ),
+                ] {
+                    let kernel = expected.get_mut(&(span, "kernel")).expect("CPU scanner");
+                    assert!(kernel.contains(scanner), "{kernel}");
+                    *kernel = kernel.replace(scanner, device);
+                }
 
+                let device_spans: Vec<_> = expected
+                    .iter()
+                    .filter_map(|(&(span, field), value)| {
+                        (field == "kernel" && value.contains("jolt_kernels_cuda::")).then_some(span)
+                    })
+                    .collect();
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
                         devices: devices.to_vec(),
@@ -733,16 +866,7 @@ mod matrix {
                     })
                     .expect("open CUDA gang");
                     let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
-                    for span in [
-                        registers,
-                        instruction,
-                        "SpartanShift::prepare",
-                        input,
-                        #[cfg(not(feature = "field-inline"))]
-                        "SpartanOuterUniskip::prepare",
-                        #[cfg(not(feature = "field-inline"))]
-                        "OuterRemainder::prepare",
-                    ] {
+                    for &span in &device_spans {
                         let _ = expected.insert((span, "gang_size"), devices.len().to_string());
                     }
                     assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");
@@ -1173,7 +1297,7 @@ mod matrix {
     mod mode {
         use super::{Field, StreamingFamilies};
         #[cfg(feature = "akita")]
-        use jolt_akita::AkitaScheme;
+        use jolt_akita::{AkitaChunkProfile, AkitaScheme};
         #[cfg(not(feature = "akita"))]
         use jolt_dory::DoryScheme;
         use jolt_prover::JoltBackend;
@@ -1233,8 +1357,9 @@ mod matrix {
         pub(super) fn prove_with_backend(
             case: &GuestCase,
             backend: JoltBackend<Field, AkitaScheme>,
+            committed_profile: Option<AkitaChunkProfile>,
         ) -> ProveOutput {
-            let (output, ()) = akita::prove(case, None, backend, |_, _, _| ());
+            let (output, ()) = akita::prove(case, committed_profile, backend, |_, _, _| ());
             output
                 .verify(&output.public_io, &output.proof)
                 .expect("field-inline Akita proof must verify");
@@ -1249,8 +1374,11 @@ mod matrix {
             case: &GuestCase,
             families: StreamingFamilies,
         ) -> usize {
-            let output =
-                prove_with_backend(case, JoltBackend::optimized().with_streaming(families));
+            let output = prove_with_backend(
+                case,
+                JoltBackend::optimized().with_streaming(families),
+                None,
+            );
             if families != StreamingFamilies::default() {
                 let (eager, ()) = akita::prove(case, None, JoltBackend::optimized(), |_, _, _| ());
                 assert_eq!(

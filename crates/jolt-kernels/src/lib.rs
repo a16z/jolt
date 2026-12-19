@@ -81,21 +81,61 @@ pub use reference::ReferenceBackend;
 #[doc(hidden)]
 pub mod __device {
     pub use crate::device::{Admission, AdmitKernel, Decline, DeviceSlot, Policy};
+    pub use crate::optimized::booleanity::{
+        BooleanityCycleScan, BooleanityCycleScanner, OptimizedBooleanityAddress,
+        OptimizedBooleanityCycle,
+    };
+    pub use crate::optimized::bytecode_read_raf::address::{
+        BytecodeAddressInput, BytecodeAddressScanner,
+    };
+    pub use crate::optimized::bytecode_read_raf::cycle::{BytecodeCycleScanner, BytecodeCycleStep};
+    pub use crate::optimized::bytecode_read_raf::BytecodeCycleInput;
     pub use crate::optimized::claim_reduction::{
         suffix_vars as claim_reduction_suffix_vars, ClaimReductionScanner,
     };
+    pub use crate::optimized::cycle_reduction::{cycle_prefix_vars, CycleScanner};
+    pub use crate::optimized::hamming_weight_claim_reduction::OptimizedHammingWeightClaimReduction;
+    pub use crate::optimized::inc_claim_reduction::OptimizedIncClaimReduction;
     pub use crate::optimized::instruction_claim_reduction::OptimizedInstructionClaimReduction;
     pub use crate::optimized::instruction_input::streaming::{
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
         StreamingInstructionInput,
     };
+    pub use crate::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel;
+    pub use crate::optimized::instruction_read_raf::claim_byte as read_raf_claim_byte;
+    pub use crate::optimized::instruction_read_raf::device::{
+        ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
+    };
+    pub use crate::optimized::lazy_ra::LazyBind;
+    pub use crate::optimized::one_hot_histograms::OneHotScanner;
+    pub use crate::optimized::precommitted_reduction::{InitialValue, PrecommittedCycle};
+    pub use crate::optimized::prefix_product::SpartanRound;
+    pub use crate::optimized::ra_scanner::{RaScanner, RaStep};
+    pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
+    pub use crate::optimized::ram_ra_claim_reduction::StreamingRamRaClaimReduction;
+    pub use crate::optimized::ram_ra_virtualization::RamRaVirtualizationKernel;
+    pub use crate::optimized::ram_raf_evaluation::RamRafScanner;
+    pub use crate::optimized::ram_read_write::device::{
+        DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner,
+    };
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
+    pub use crate::optimized::registers_read_write::{
+        BoundRegister, OptimizedRegistersReadWrite, RegisterDestinations, RegisterGroup,
+        RegisterScan, RegisterScanner,
+    };
     #[cfg(not(feature = "field-inline"))]
-    pub use crate::optimized::spartan_outer::device::{OuterScan, OuterScanner};
+    pub use crate::optimized::spartan_outer::device::OuterScanner;
     pub use crate::optimized::spartan_outer::{OptimizedOuterRemainder, OptimizedOuterUniskip};
+    #[cfg(not(feature = "field-inline"))]
+    pub use crate::optimized::spartan_product::device::ProductScanner;
+    pub use crate::optimized::spartan_product::{
+        OptimizedProductRemainder, OptimizedProductUniskip,
+    };
     pub use crate::optimized::spartan_shift::{
         CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
     };
+    pub use crate::optimized::value_scan::{ValueScanner, ValueStep};
+    pub use crate::precommitted_reduction::device::{PrecommittedScanner, PrecommittedStep};
 }

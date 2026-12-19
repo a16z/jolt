@@ -9,21 +9,43 @@
 #[doc(hidden)]
 pub mod abi;
 
+mod booleanity;
+mod bytecode;
+mod bytecode_cycle;
 mod claim_reduction;
+mod hot;
+mod inc;
+mod initial;
 mod input;
 mod instruction;
+mod lookup;
+mod one_hot;
 #[cfg(not(feature = "field-inline"))]
 mod outer;
+mod output;
+mod precommitted;
 mod prefix;
+#[cfg(not(feature = "field-inline"))]
+mod product;
+mod ra;
+mod raf;
+mod ram;
+mod ram_ra;
+mod ram_rw;
+mod read_raf;
+mod reg_rw;
 mod registers;
 mod resident;
 mod rounds;
 mod shift;
 mod slot;
+#[cfg(not(feature = "field-inline"))]
+mod spartan;
 #[cfg(test)]
 mod tests;
 #[cfg(not(feature = "field-inline"))]
 mod uniskip;
+mod value;
 
 use std::sync::Arc;
 
@@ -40,15 +62,30 @@ use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
+use booleanity::{BooleanityAddress, BooleanityCycle, CudaHamming};
+use bytecode::BytecodeAddress;
+use bytecode_cycle::BytecodeCycle;
 use claim_reduction::IMAGE;
+use inc::Inc;
 use input::Input;
 use instruction::Instruction;
 #[cfg(not(feature = "field-inline"))]
 use outer::CudaOuter;
+use output::Output;
+use precommitted::PrecommittedCycleSlot;
+#[cfg(not(feature = "field-inline"))]
+use product::CudaProduct;
+use ra::{CudaInstructionRa, CudaRamRaVirtualization};
+use raf::Raf;
+use ram_ra::RamRa;
+use ram_rw::RamRw;
+use read_raf::ReadRaf;
+use reg_rw::RegRw;
 use registers::Registers;
 use resident::Runtime;
 use shift::{Shift, IMAGE as SHIFT_IMAGE};
 use slot::{DeviceKernel, Planned};
+use value::{RamVal, RegVal};
 
 #[derive(Debug, Clone)]
 pub struct CudaConfig {
@@ -123,6 +160,34 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.bytecode_read_raf_cycle = self.slot(BytecodeCycle, backend.bytecode_read_raf_cycle);
+        backend.bytecode_read_raf_address =
+            self.slot(BytecodeAddress, backend.bytecode_read_raf_address);
+        backend.trusted_advice_cycle =
+            self.slot(PrecommittedCycleSlot, backend.trusted_advice_cycle);
+        backend.untrusted_advice_cycle =
+            self.slot(PrecommittedCycleSlot, backend.untrusted_advice_cycle);
+        backend.bytecode_reduction_cycle =
+            self.slot(PrecommittedCycleSlot, backend.bytecode_reduction_cycle);
+        backend.program_image_reduction_cycle =
+            self.slot(PrecommittedCycleSlot, backend.program_image_reduction_cycle);
+        backend.inc_claim_reduction = self.slot(Inc, backend.inc_claim_reduction);
+        backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
+        backend.hamming_weight_claim_reduction =
+            self.slot(CudaHamming, backend.hamming_weight_claim_reduction);
+        backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
+        backend.ram_ra_virtualization =
+            self.slot(CudaRamRaVirtualization, backend.ram_ra_virtualization);
+        backend.instruction_ra_virtualization =
+            self.slot(CudaInstructionRa, backend.instruction_ra_virtualization);
+        backend.booleanity_cycle = self.slot(BooleanityCycle, backend.booleanity_cycle);
+        backend.instruction_read_raf = self.slot(ReadRaf, backend.instruction_read_raf);
+        backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
+        backend.registers_val_evaluation = self.slot(RegVal, backend.registers_val_evaluation);
+        backend.registers_read_write = self.slot(RegRw, backend.registers_read_write);
+        backend.ram_read_write = self.slot(RamRw, backend.ram_read_write);
+        backend.ram_output_check = self.slot(Output, backend.ram_output_check);
+        backend.ram_initial_openings = self.initial(backend.ram_initial_openings);
         backend.instruction_input = self.slot(Input, backend.instruction_input);
         backend.instruction_claim_reduction =
             self.slot(Instruction, backend.instruction_claim_reduction);
@@ -135,7 +200,15 @@ impl CudaBackend {
                 backend.spartan_outer_uniskip,
                 backend.spartan_outer_remainder,
             );
+            (
+                backend.spartan_product_uniskip,
+                backend.spartan_product_remainder,
+            ) = self.paired::<CudaProduct>(
+                backend.spartan_product_uniskip,
+                backend.spartan_product_remainder,
+            );
         }
+        backend.ram_raf_evaluation = self.slot(Raf, backend.ram_raf_evaluation);
         backend.spartan_shift = self.slot(Shift, backend.spartan_shift);
         backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);
         backend

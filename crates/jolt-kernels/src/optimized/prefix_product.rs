@@ -5,6 +5,20 @@ use super::support::fold_out_in_prefix_with_threshold;
 
 const PAR_PAIRS_THRESHOLD: usize = 256;
 
+#[cfg(not(feature = "field-inline"))]
+use crate::SumcheckKernelError;
+
+pub enum SpartanRound<F> {
+    Endpoints {
+        zero: F,
+        infinity: F,
+        one: F,
+    },
+    /// Return the remaining [left, right] pairs in domain order and give
+    /// responsibility for this and all subsequent rounds to the host.
+    Dense(Vec<[F; 2]>),
+}
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct PrefixColumn<F: JoltField> {
     pub(crate) values: Vec<F>,
@@ -13,6 +27,23 @@ pub(crate) struct PrefixColumn<F: JoltField> {
 }
 
 impl<F: JoltField> PrefixColumn<F> {
+    #[cfg(not(feature = "field-inline"))]
+    pub(super) fn scanned(
+        values: Vec<[F; 2]>,
+        eq: &GruenSplitEqPolynomial<F>,
+    ) -> Result<[Self; 2], SumcheckKernelError<F>> {
+        if values.len() != 2 * eq.e_in_current_len() * eq.e_out_current_len() {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "incorrect Spartan factor table length",
+            });
+        }
+        let (left, right) = values.into_iter().map(|[a, b]| (a, b)).unzip();
+        Ok([left, right].map(|values| Self {
+            values,
+            tail: [F::zero(); 2],
+        }))
+    }
+
     #[inline]
     pub(crate) fn value(&self, index: usize) -> F {
         self.values

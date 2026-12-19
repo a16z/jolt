@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
-use jolt_field::{One, Zero};
+use jolt_field::Zero;
 use jolt_kernels::__device::{
     Decline, InstructionInputScan, InstructionInputScanner, InstructionInputTables,
     StreamingInstructionInput,
@@ -12,20 +12,43 @@ use jolt_poly::GruenSplitEqPolynomial;
 use jolt_riscv::trace_row::layout::INSTRUCTION_SHIFT;
 use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage3::outputs::InstructionInput;
+use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::InputKernels;
 use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, download, upload, Buffer, Factors, HOST_PAIRS};
+use crate::rounds::{
+    combine, dense_rows, download, reduction_chunks, BindPrefix, Buffer, RoundPlan, RoundScratch,
+    HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+};
 use crate::shift::Shift;
 use crate::slot::{round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input.fatbin"));
-const THREADS: u32 = 128;
 const COLUMNS: usize = 10;
-const TERMS: usize = 3;
+
+fn dense_limit() -> usize {
+    dense_rows(COLUMNS, 8 << 30)
+}
+
+struct Capacity {
+    data: usize,
+    spare: usize,
+}
+
+impl Capacity {
+    fn new(local: usize, live: usize) -> Self {
+        let width = local / (local / 2).min(dense_limit());
+        // Empty shards still return a zero pair. All ten projections vanish on padding.
+        let pairs = live.div_ceil(2 * width).max(1);
+        Self {
+            data: COLUMNS * 2 * pairs,
+            spare: (COLUMNS * 2 * pairs.div_ceil(2)).max(width),
+        }
+    }
+}
 
 pub(crate) struct Input;
 type Relation = InstructionInput<Scalar>;
@@ -53,9 +76,7 @@ impl DeviceKernel<Relation> for Input {
                 "instruction input grid does not fit",
             ));
         }
-        let factors = cycles / (2 * outer) + outer / cx.workers;
-        let tables = COLUMNS * (local / 2 + local / 4);
-        let reduction = TERMS * (1 + (local / 2).div_ceil(THREADS as usize));
+        let reduction = RoundScratch::fields(log_t, cx.workers);
         // Stage 3 serializes scans, but both input buffers survive between
         // rounds. At each fold the preceding round had one pair per high index.
         let shift = Shift::fold_plan(log_t).fields(&cx, HOST_PAIRS);
@@ -63,8 +84,13 @@ impl DeviceKernel<Relation> for Input {
             .fold_plan(log_t)
             .fields(&cx, HOST_PAIRS);
         let folds = shift.max(registers);
-        let fields = tables + folds.max(factors + reduction);
-        cx.trace(fields * size_of::<<Scalar as AbiType>::Device>())
+        let physical = cx.rows.physical_cycles();
+        cx.trace_with(|worker| {
+            let live = physical.saturating_sub(worker * local).min(local);
+            let capacity = Capacity::new(local, live);
+            (capacity.data + capacity.spare + reduction + folds)
+                * size_of::<<Scalar as AbiType>::Device>()
+        })
     }
 
     fn prepare(
@@ -72,6 +98,7 @@ impl DeviceKernel<Relation> for Input {
         runtime: &Arc<Runtime>,
         plan: Plan,
         session: &mut ProofSession,
+        _witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, Relation>,
     ) -> Kernel<Relation> {
         let trace = ResidentTrace::acquire(runtime, session, plan)?;
@@ -85,17 +112,16 @@ impl DeviceKernel<Relation> for Input {
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct CudaInputScanner(Arc<ResidentTrace>);
 
-#[derive(Clone, Copy)]
 enum Pass {
-    Native,
-    First(Scalar),
+    Native(RoundPlan),
     Bind(Scalar),
 }
 
 pub(crate) struct InputRequest {
     pass: Pass,
     gamma: Scalar,
-    eq: Factors,
+    pairs: usize,
+    need_one: bool,
     gather: bool,
 }
 
@@ -105,6 +131,7 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
         challenges: &[Scalar],
         gamma: Scalar,
         gruen: &GruenSplitEqPolynomial<Scalar>,
+        need_one: bool,
     ) -> Result<InstructionInputScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.0.workers();
         let inner = gruen.e_in_current();
@@ -114,32 +141,41 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
                 reason: "instruction input crossed a worker boundary before gathering",
             });
         }
-        let pass = match challenges {
-            [] => Pass::Native,
-            [r] => Pass::First(*r),
-            [.., r] => Pass::Bind(*r),
-        };
         let pairs = inner.len() * outer.len() / workers;
         let gather = pairs <= HOST_PAIRS;
-        let scale = [Scalar::one()];
-        let scans = Factors::shards(inner, outer, &scale, workers).map(|eq| InputRequest {
+        let request = |pass| InputRequest {
             pass,
             gamma,
-            eq,
+            pairs,
+            need_one,
             gather,
-        });
-        let mut shards = self.0.input(scans).map_err(round_error)?;
+        };
+        let mut shards = if let Some(&r) = challenges.last() {
+            self.0.input((0..workers).map(|_| request(Pass::Bind(r))))
+        } else {
+            let plans = RoundPlan::shards(gruen, workers).map_err(round_error)?;
+            self.0
+                .input(plans.into_iter().map(|plan| request(Pass::Native(plan))))
+        }
+        .map_err(round_error)?;
         let dense = if gather {
             let mut columns = std::array::from_fn(|_| Vec::with_capacity(2 * pairs * workers));
             for shard in &mut shards {
-                if shard.len() != TERMS + COLUMNS * 2 * pairs {
+                let rows = shard.len().saturating_sub(TERMS) / COLUMNS;
+                if rows == 0
+                    || !rows.is_multiple_of(2)
+                    || rows > 2 * pairs
+                    || shard.len() != TERMS + COLUMNS * rows
+                {
                     return Err(SumcheckKernelError::InvariantViolation {
                         reason: "wrong instruction input table length",
                     });
                 }
                 let (_, tables) = shard.split_at(TERMS);
-                for (column, values) in columns.iter_mut().zip(tables.chunks_exact(2 * pairs)) {
+                for (column, values) in columns.iter_mut().zip(tables.chunks_exact(rows)) {
+                    let end = column.len() + 2 * pairs;
                     column.extend_from_slice(values);
+                    column.resize(end, Scalar::zero());
                 }
                 shard.truncate(TERMS);
             }
@@ -161,9 +197,11 @@ pub(crate) struct InputWorker {
 }
 
 struct Tables {
+    scratch: RoundScratch,
+    prefix: Option<BindPrefix>,
+    active: u32,
     data: Buffer,
     spare: Buffer,
-    pairs: usize,
 }
 
 impl InputWorker {
@@ -192,22 +230,56 @@ impl InputWorker {
         let InputRequest {
             pass,
             gamma,
-            eq,
+            pairs,
+            need_one,
             gather,
         } = request;
         let stream = context.stream(Lane::Compute);
-        let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
-        let width = dimension(eq.width)?;
-        let pairs = eq.terms;
-        let n = dimension(pairs)?;
+        let live = rows.len() / size_of::<JoltTraceRow>();
+        let bind = match pass {
+            Pass::Native(plan) => {
+                let active = live.div_ceil(2).max(1);
+                if active > pairs {
+                    return Err(CudaError::Contract {
+                        operation: "instruction input physical pairs",
+                        violation: Violation::LengthMismatch {
+                            from: active,
+                            to: pairs,
+                        },
+                    });
+                }
+                let scratch = RoundScratch::with_entries(stream, plan, pairs, active)?;
+                let capacity = Capacity::new(2 * pairs, live);
+                let _ = self.tables.insert(
+                    id,
+                    Tables {
+                        scratch,
+                        prefix: Some(BindPrefix::default()),
+                        active: dimension(active)?,
+                        data: Buffer::alloc(stream, capacity.data)?,
+                        spare: Buffer::alloc(stream, capacity.spare)?,
+                    },
+                );
+                None
+            }
+            Pass::Bind(r) => Some(r),
+        };
+        let tables = self.tables.get_mut(&id).ok_or(CudaError::Contract {
+            operation: "instruction input round",
+            violation: Violation::MissingAllocation,
+        })?;
+        let scratch = &mut tables.scratch;
+        let eq = scratch.next(pairs, bind.is_some())?;
+        let live = live as u64;
+        let source_pairs = tables.active;
+        if bind.is_some() {
+            tables.active = source_pairs.div_ceil(2);
+        }
+        let n = tables.active;
         let blocks = n.div_ceil(THREADS);
         let grid = Grid::new(blocks, THREADS);
-        let weights = upload(stream, &eq.values)?;
-        let mut partials = Buffer::alloc(stream, blocks as usize * TERMS)?;
-        // Factors::shards gives width inner and pairs/width outer weights.
-        // Every full-warp block writes one partial per quadratic term.
-        match pass {
-            Pass::Native => {
+        match (bind, &mut tables.prefix) {
+            (None, _) => {
                 // SAFETY: live bounds all row reads, including a padded odd row.
                 unsafe {
                     self.kernels.input_native.launch(
@@ -217,18 +289,21 @@ impl InputWorker {
                         live,
                         INSTRUCTION_SHIFT,
                         n,
-                        &weights,
-                        width,
+                        &scratch.weights,
+                        eq.log_width,
+                        eq.inner,
+                        eq.outer,
                         gamma,
-                        &mut partials,
+                        u32::from(need_one),
+                        &mut scratch.partials,
                     )?;
                 }
             }
-            Pass::First(bind) => {
-                let mut data = Buffer::alloc(stream, COLUMNS * 2 * pairs)?;
-                let spare = Buffer::alloc(stream, COLUMNS * pairs)?;
-                // SAFETY: live bounds row reads. Each thread writes a unique
-                // pair in each of the ten columns.
+            (Some(bind), Some(prefix)) => {
+                let width = prefix.advance(stream, &mut tables.spare, bind)?;
+                let store = 2 * pairs <= dense_limit();
+                // SAFETY: live bounds the original rows. Only a window wider
+                // than two reads the weights just copied into spare.
                 unsafe {
                     self.kernels.input_first.launch(
                         stream,
@@ -237,68 +312,93 @@ impl InputWorker {
                         live,
                         INSTRUCTION_SHIFT,
                         n,
-                        &weights,
-                        width,
+                        &scratch.weights,
+                        eq.log_width,
+                        eq.inner,
+                        eq.outer,
                         gamma,
                         bind,
-                        &mut data,
-                        &mut partials,
+                        &tables.spare,
+                        width,
+                        u32::from(store),
+                        u32::from(need_one),
+                        &mut tables.data,
+                        &mut scratch.partials,
                     )?;
                 }
-                let _ = self.tables.insert(id, Tables { data, spare, pairs });
-            }
-            Pass::Bind(bind) => {
-                let tables = self.tables.get_mut(&id).ok_or(CudaError::Contract {
-                    operation: "instruction input bind",
-                    violation: Violation::MissingAllocation,
-                })?;
-                if tables.pairs != 2 * pairs {
-                    return Err(CudaError::Contract {
-                        operation: "instruction input bind",
-                        violation: Violation::LengthMismatch {
-                            from: tables.pairs,
-                            to: 2 * pairs,
-                        },
-                    });
+                if store {
+                    tables.prefix = None;
                 }
-                // SAFETY: The prior round wrote 4*pairs rows. The spare
-                // buffer fits half that many, and never aliases the source.
+            }
+            (Some(bind), None) => {
+                // SAFETY: Each source column has 2 * source_pairs rows.
+                // Capacity rounds the next pair count up for an odd source.
                 unsafe {
                     self.kernels.input_bind.launch(
                         stream,
                         grid,
                         &tables.data,
-                        n,
-                        &weights,
-                        width,
+                        source_pairs,
+                        &scratch.weights,
+                        eq.log_width,
+                        eq.inner,
+                        eq.outer,
                         gamma,
                         bind,
+                        u32::from(need_one),
                         &mut tables.spare,
-                        &mut partials,
+                        &mut scratch.partials,
                     )?;
                 }
                 std::mem::swap(&mut tables.data, &mut tables.spare);
-                tables.pairs = pairs;
             }
         }
-        let mut out = Buffer::alloc(stream, TERMS)?;
-        // SAFETY: one full-warp block per term, each reading blocks partials.
-        unsafe {
-            self.kernels.input_reduce.launch(
-                stream,
-                Grid::new(TERMS as u32, THREADS),
-                &partials,
-                blocks,
-                &mut out,
-            )?;
-        }
-        let mut values = download(stream, &out, TERMS)?;
+        let terms = if need_one { TERMS as u32 } else { 2 };
+        let reduce = |src: &Buffer, count, chunks, dst: &mut Buffer| {
+            let needed = (terms * chunks) as usize;
+            if dst.len() < needed {
+                return Err(CudaError::Contract {
+                    operation: "instruction input reduction",
+                    violation: Violation::LengthMismatch {
+                        from: dst.len(),
+                        to: needed,
+                    },
+                });
+            }
+            // SAFETY: Each initialized row of count partials is covered by
+            // chunks whole-warp blocks writing one sum apiece.
+            unsafe {
+                self.kernels.input_reduce.launch(
+                    stream,
+                    Grid::new(terms * chunks, REDUCE_THREADS),
+                    src,
+                    count,
+                    chunks,
+                    dst,
+                )
+            }
+        };
+        let chunks = reduction_chunks(blocks);
+        let mut values = if blocks == 1 {
+            download(stream, &scratch.partials, terms as usize)?
+        } else {
+            if chunks > 1 {
+                // Only data survives the bind. Any weights in spare were
+                // consumed earlier on this stream.
+                reduce(&scratch.partials, blocks, chunks, &mut tables.spare)?;
+                reduce(&tables.spare, chunks, 1, &mut scratch.out)?;
+            } else {
+                reduce(&scratch.partials, blocks, 1, &mut scratch.out)?;
+            }
+            download(stream, &scratch.out, terms as usize)?
+        };
+        values.resize(TERMS, Scalar::zero());
         if gather {
             let tables = self.tables.remove(&id).ok_or(CudaError::Contract {
                 operation: "instruction input gather",
                 violation: Violation::MissingAllocation,
             })?;
-            values.extend(download(stream, &tables.data, COLUMNS * 2 * pairs)?);
+            values.extend(download(stream, &tables.data, COLUMNS * 2 * n as usize)?);
         }
         Ok(values)
     }

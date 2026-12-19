@@ -140,6 +140,7 @@ struct alignas(8) TraceRow {
     __device__ bool is_noop() const { return pc() == 0; }
     __device__ bool is_virtual() const { return read<uint32_t>(meta) & 0x80u; }
     __device__ bool is_first_in_sequence() const { return read<uint32_t>(meta) & 0x1000u; }
+    __device__ bool writes_lookup_output() const { return read<uint32_t>(meta) & 0x40u; }
     __device__ bool is_branch() const {
         return tag() == Tag::BEQ || tag() == Tag::BGE || tag() == Tag::BGEU || tag() == Tag::BLT || tag() == Tag::BLTU || tag() == Tag::BNE;
     }
@@ -148,6 +149,9 @@ struct alignas(8) TraceRow {
     static constexpr unsigned RIGHT_RS2 = 0x8u;
     static constexpr unsigned RIGHT_IMM = 0x2u;
     static constexpr unsigned RIGHT_RD = 0x20u;
+    __device__ unsigned rs1_index() const { return read<uint8_t>(control) & 0x10u ? read<uint8_t>(rs1_id) : UINT32_MAX; }
+    __device__ unsigned rs2_index() const { return read<uint8_t>(control) & 0x20u ? read<uint8_t>(rs2_id) : UINT32_MAX; }
+    __device__ unsigned rd_index() const { return read<uint8_t>(control) & 0x40u ? read<uint8_t>(rd_id) : UINT32_MAX; }
     __device__ uint64_t rs1_value() const { return read<uint64_t>(0); }
     __device__ uint64_t rs2_value() const { return load() ? 0 : read<uint64_t>(8); }
     __device__ uint64_t rd_pre_value() const { return store() ? 0 : read<uint64_t>(16); }

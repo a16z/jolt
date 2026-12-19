@@ -214,12 +214,14 @@ use layout::{IMM_NEGATIVE, LOAD, NOOP_PC, STORE};
 pub mod layout {
     use super::{
         pack_meta, CircuitFlags, InstructionFlagSet, InstructionFlags, JoltTraceRow,
-        TraceValueSlots, IS_NOOP_BIT, META_INSTRUCTION_FLAGS_SHIFT,
+        TraceValueSlots, INTEGER_RD, INTEGER_RS1, INTEGER_RS2, IS_NOOP_BIT,
+        META_INSTRUCTION_FLAGS_SHIFT,
     };
     use core::mem::offset_of;
 
     pub const SIZE: usize = size_of::<JoltTraceRow>();
     pub const IMM_NEGATIVE: u8 = 1 << 7;
+    pub const INTEGER_MASKS: [u8; 3] = [INTEGER_RS1, INTEGER_RS2, INTEGER_RD];
     pub const INSTRUCTION_SHIFT: u32 = META_INSTRUCTION_FLAGS_SHIFT;
 
     /// Bit after removing the profile-dependent offset. IsNoop is not stored.
@@ -231,6 +233,7 @@ pub mod layout {
     pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
     pub const VIRTUAL: u32 = 1 << CircuitFlags::VirtualInstruction as u32;
     pub const FIRST: u32 = 1 << CircuitFlags::IsFirstInSequence as u32;
+    pub const WRITE_LOOKUP_OUTPUT: u32 = 1 << CircuitFlags::WriteLookupOutputToRD as u32;
     pub const NOOP_PC: u32 = 0;
 
     /// The row as the `u64` words a little-endian device reads in place. A

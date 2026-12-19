@@ -113,11 +113,12 @@ impl AdmitKernel<AkitaField, HammingWeightClaimReduction<AkitaField>> for Hammin
         };
         match self.pushforwards(rows, &host, relation) {
             Ok(g_evals) => {
-                let kernel = OptimizedHammingWeightClaimReduction::kernel_from_pushforwards(
+                OptimizedHammingWeightClaimReduction::validate(relation)?;
+                let kernel = OptimizedHammingWeightClaimReduction::kernel_from_pushforwards::<_, ()>(
                     relation,
                     inputs.challenges,
                     g_evals,
-                )?;
+                );
                 Ok(Ok(Box::new(MetalHammingWeightKernel(kernel))))
             }
             Err(error)

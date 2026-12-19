@@ -8,8 +8,16 @@ extern "C" __global__ void claim_q_reduce__bn254_fr(uint32_t, uint32_t, jolt::Bn
 extern "C" __global__ void registers_fold__bn254_fr(uint8_t const*, uint64_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void instruction_q__bn254_fr(uint8_t const*, uint64_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr, jolt::Bn254Fr, jolt::Bn254Fr*);
 extern "C" __global__ void instruction_fold__bn254_fr(uint8_t const*, uint64_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*);
+extern "C" __global__ void inc_q__bn254_fr(uint8_t const*, uint64_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void inc_fold__bn254_fr(uint8_t const*, uint64_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void ram_ra_q__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t*, jolt::Bn254Fr*);
+extern "C" __global__ void ram_ra_fold__bn254_fr(uint32_t const*, uint64_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void registers_q__fp128(uint8_t const*, uint64_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128, jolt::Fp128*);
 extern "C" __global__ void claim_q_reduce__fp128(uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void registers_fold__fp128(uint8_t const*, uint64_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
 extern "C" __global__ void instruction_q__fp128(uint8_t const*, uint64_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128, jolt::Fp128, jolt::Fp128*);
 extern "C" __global__ void instruction_fold__fp128(uint8_t const*, uint64_t, jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*);
+extern "C" __global__ void inc_q__fp128(uint8_t const*, uint64_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void inc_fold__fp128(uint8_t const*, uint64_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
+extern "C" __global__ void ram_ra_q__fp128(uint8_t const*, uint64_t, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t*, jolt::Fp128*);
+extern "C" __global__ void ram_ra_fold__fp128(uint32_t const*, uint64_t, jolt::Fp128 const*, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);

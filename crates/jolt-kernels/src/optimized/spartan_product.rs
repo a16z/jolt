@@ -16,6 +16,7 @@ use jolt_claims::protocols::composed::ComposedOpeningId;
 #[cfg(feature = "field-inline")]
 use jolt_claims::protocols::field_inline::geometry::product::selected_product_remainder_output_openings;
 use jolt_verifier::stages::relations::OpeningIdOf;
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 
 #[cfg(feature = "field-inline")]
@@ -75,6 +76,13 @@ use crate::uniskip::{ProductUniskipUpstream, UniskipKernel};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
+
+#[cfg(not(feature = "field-inline"))]
+pub(crate) mod device;
+#[cfg(not(feature = "field-inline"))]
+use super::prefix_product::SpartanRound;
+#[cfg(not(feature = "field-inline"))]
+use device::ProductScanner;
 
 mod streaming;
 pub use streaming::StreamingProductRemainder;
@@ -552,7 +560,6 @@ impl OptimizedProductUniskip {
 impl<F: JoltField> UniskipKernel<F, ProductRemainder<F>, ProductUniskipUpstream<F>>
     for OptimizedProductUniskip
 {
-    #[tracing::instrument(skip_all, name = "SpartanProductUniskip::prepare")]
     fn prepare(
         &self,
         session: &mut ProofSession,
@@ -574,7 +581,6 @@ impl<F: JoltField> UniskipKernel<F, ProductRemainder<F>, ProductUniskipUpstream<
         )
     }
 
-    #[tracing::instrument(skip_all, name = "SpartanProductUniskip::first_round_poly")]
     fn first_round_poly(
         &self,
         session: &mut ProofSession,
@@ -1089,23 +1095,9 @@ impl<F: JoltField> ProductRemainderKernel<F> {
         Ok(())
     }
 
-    fn cycle_weights(&self) -> PrefixCycleWeights<F> {
-        let reversed: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
-        PrefixCycleWeights::new(&reversed, self.prefix_cycles)
-    }
-
-    /// The eight opening values, from the backend's shared openings when
-    /// recorded, otherwise from a host walk over the typed rows.
-    fn opening_values(&self, weights: &PrefixCycleWeights<F>) -> Result<Vec<F>, WitnessError> {
-        let point: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
-        let Some(values) = self
-            .shared_openings
-            .as_ref()
-            .and_then(|shared| shared.at(&point))
-        else {
-            return self.claimed_inputs(weights);
-        };
-        Ok(vec![
+    fn cached_openings(&self, point: &[F]) -> Option<Vec<F>> {
+        let values = self.shared_openings.as_ref()?.at(point)?;
+        Some(vec![
             values.left_instruction_input,
             values.right_instruction_input,
             values.is_noop,
@@ -1191,16 +1183,13 @@ impl<F: JoltField> ProductRemainderKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKernel<F> {
-    fn num_rounds(&self) -> usize {
-        self.challenges.total()
-    }
-
-    fn prove_round(
+impl<F: JoltField> ProductRemainderKernel<F> {
+    fn advance(
         &mut self,
         bind: Option<F>,
         round: usize,
         previous_claim: F,
+        #[cfg(not(feature = "field-inline"))] scanner: Option<&dyn ProductScanner<F>>,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
@@ -1208,6 +1197,32 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKe
         if let ProductTables::Streamed { dense_round } = self.tables {
             if self.challenges.bound() == dense_round {
                 self.pending_endpoints = Some(self.fill_tables().map_err(rows_unavailable)?);
+            }
+            #[cfg(not(feature = "field-inline"))]
+            if let Some(scanner) = scanner {
+                let eq = &self.split_eq;
+                let gruen = eq.round().ok_or_else(|| eq_round_error(round))?;
+                let need_one = gruen.linear_evals().1.is_zero();
+                let pairs = eq.e_in_current_len() * eq.e_out_current_len();
+                match scanner.round(bind, pairs, need_one)? {
+                    SpartanRound::Endpoints {
+                        zero,
+                        infinity,
+                        one,
+                    } => {
+                        return Ok(gruen.checked_cubic(
+                            zero,
+                            infinity,
+                            previous_claim,
+                            round,
+                            || one,
+                        )?);
+                    }
+                    SpartanRound::Dense(values) => {
+                        let [left, right] = PrefixColumn::scanned(values, eq)?;
+                        self.tables = ProductTables::Dense { left, right };
+                    }
+                }
             }
         }
         match &self.tables {
@@ -1231,6 +1246,27 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKe
             }
         }
     }
+}
+
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKernel<F> {
+    fn num_rounds(&self) -> usize {
+        self.challenges.total()
+    }
+
+    fn prove_round(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.advance(
+            bind,
+            round,
+            previous_claim,
+            #[cfg(not(feature = "field-inline"))]
+            None,
+        )
+    }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         Ok(self.bind(bind)?)
@@ -1252,7 +1288,16 @@ impl<F: JoltField> SumcheckKernel<F> for ProductRemainderKernel<F> {
         inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<SumcheckOutputClaims<F, Self::Relation>, SumcheckKernelError<F>> {
         self.challenges.require_complete()?;
-        let weights = self.cycle_weights();
+        let point: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
+        let weights = LazyCell::new(|| PrefixCycleWeights::new(&point, self.prefix_cycles));
+        let values = match self.cached_openings(&point) {
+            Some(openings) => openings,
+            None => self.claimed_inputs(&weights).map_err(|_| {
+                SumcheckKernelError::InvariantViolation {
+                    reason: "product opening walk re-extraction failed after the rounds",
+                }
+            })?,
+        };
         let ids = [
             left_instruction_input_product(),
             right_instruction_input_product(),
@@ -1263,15 +1308,8 @@ impl<F: JoltField> SumcheckKernel<F> for ProductRemainderKernel<F> {
             next_is_noop_product(),
             virtual_instruction_product(),
         ];
-        let claims: BTreeMap<OpeningIdOf<F, Self::Relation>, F> = ids
-            .into_iter()
-            .map(Into::into)
-            .zip(self.opening_values(&weights).map_err(|_| {
-                SumcheckKernelError::InvariantViolation {
-                    reason: "product opening walk re-extraction failed after the rounds",
-                }
-            })?)
-            .collect();
+        let claims: BTreeMap<OpeningIdOf<F, Self::Relation>, F> =
+            ids.into_iter().map(Into::into).zip(values).collect();
         #[cfg(feature = "field-inline")]
         let claims: BTreeMap<_, _> = claims
             .into_iter()

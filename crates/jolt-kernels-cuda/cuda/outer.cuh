@@ -4,20 +4,24 @@
 #include <jolt/field/fp128.cuh>
 #include "jolt/operands.cuh"
 
-extern "C" __global__ void outer_tables__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, jolt::Bn254Fr*);
+extern "C" __global__ void outer_tables__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_cache__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_cached_bind__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void outer_uniskip__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void outer_openings__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_round__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_tables__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, jolt::Fp128*);
+extern "C" __global__ void outer_round__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_tables__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_cache__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128*, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_cached_bind__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void outer_uniskip__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
 extern "C" __global__ void outer_openings__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
-extern "C" __global__ void outer_round__fp128(jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
-extern "C" __global__ void outer_reduce__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_round__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_reduce__fp128(jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*);
 
 namespace outer {
 constexpr int domain = 10, wires = 37;
-constexpr int bn254_fr_groups = 6, fp128_groups = 1;
+constexpr int bn254_fr_groups = 6, fp128_groups = 2;
 __device__ constexpr jolt::TraceRow padding = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0}};
 constexpr int virt = 7, first = 12;
 __device__ constexpr int extension[domain-1][domain] = {
@@ -125,4 +129,6 @@ struct Row {
     }
 };
 __device__ constexpr unsigned forms[wires] = {15, 10, 8, 8, 4, 2, 8, 8, 10, 8, 2, 10, 2, 2, 2, 8, 10, 2, 1, 1, 10, 5, 5, 5, 5, 5, 5, 4, 1, 1, 10, 4, 8, 0, 1, 0, 0};
+constexpr int wide = 4;
+__device__ constexpr unsigned mixed[] = {2, 3, 7, 15, 4, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}, words[] = {1, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 20};
 }

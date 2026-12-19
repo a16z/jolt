@@ -1,16 +1,18 @@
 use jolt_cuda::{AbiType, CudaError, Violation};
 use jolt_kernels::__device::Decline;
 
+use crate::claim_reduction::Reduction;
 use crate::slot::{Plan, PlanContext};
 use crate::Scalar;
 
-const MIN_CYCLES: usize = 512;
+pub(crate) const MIN_CYCLES: usize = 512;
 const MAX_Q_TILES: usize = 64;
 pub(crate) const THREADS: u32 = 256;
 
-// `DeviceGang::validate_size` admits only power-of-two gangs and
-// `PlanContext::prefix` declines a height below the gang size, so each worker
-// owns a power-of-two number of high indices and the tiles divide it exactly.
+// `DeviceGang::validate_size` admits only power-of-two gangs, and
+// `PlanContext::prefix` and `RamRa::plan` decline a worker shard without a
+// whole high index, so each worker owns a power-of-two number of high indices
+// and the tiles divide it exactly.
 pub(crate) fn q_partials(width: usize, high: usize) -> usize {
     width * high.min(MAX_Q_TILES)
 }
@@ -38,7 +40,24 @@ impl PrefixFold {
     }
 }
 
-impl PlanContext {
+impl PlanContext<'_> {
+    // The joint fold bounds the instruction-only path when product declined.
+    pub(crate) fn stage2_fold_fields(&self) -> usize {
+        if self.rows.cycles() / self.workers < MIN_CYCLES {
+            return 0;
+        }
+        let instruction = Reduction::Instruction.fold_plan(self.rows.cycles().ilog2() as usize);
+        let fold = if cfg!(feature = "field-inline") {
+            instruction
+        } else {
+            PrefixFold {
+                columns: 10,
+                ..instruction
+            }
+        };
+        fold.fields(self, 0)
+    }
+
     pub(crate) fn prefix(
         self,
         log_t: usize,

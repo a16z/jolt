@@ -74,6 +74,62 @@ impl RoundProgress {
     }
 }
 
+/// [`RoundProgress`] plus the driver's round order: round 0 comes without a
+/// bind and each later round binds the round before it. Round 0 counts once
+/// its message is recorded, so an unbound round 0 whose message fails leaves
+/// the order unchanged; a later round counts once its bind advances the order.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct RoundOrder {
+    progress: RoundProgress,
+    started: bool,
+}
+
+impl RoundOrder {
+    pub(crate) fn new(total: usize) -> Self {
+        Self {
+            progress: RoundProgress::new(total),
+            started: false,
+        }
+    }
+
+    pub(crate) fn progress(&self) -> &RoundProgress {
+        &self.progress
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.progress.advance();
+    }
+
+    pub(crate) fn check_round<F: JoltField>(
+        &self,
+        bind: bool,
+        round: usize,
+    ) -> Result<(), SumcheckKernelError<F>> {
+        if bind != self.started
+            || round != self.progress.bound + usize::from(self.started)
+            || round >= self.progress.total
+        {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "sumcheck round out of order",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_message(&mut self) {
+        self.started = true;
+    }
+
+    pub(crate) fn check_final_bind<F: JoltField>(&self) -> Result<(), SumcheckKernelError<F>> {
+        if !self.started || self.progress.bound + 1 != self.progress.total {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "final bind out of order",
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Below this many rows, a sequential split-eq fold avoids Rayon pool wakeups
 /// and per-block scratch allocations across small tail rounds.
 const SMALL_FOLD_PREFIX_THRESHOLD: usize = 1024;
@@ -1114,7 +1170,7 @@ pub(crate) enum SplitLt<F> {
 impl<F: JoltField> SplitLt<F> {
     /// Variables of `lt_lo` over a `vars`-variable point; `lt_hi` and
     /// `eq_hi` take the rest.
-    const fn lo_vars(vars: usize) -> usize {
+    pub(super) const fn lo_vars(vars: usize) -> usize {
         vars / 2
     }
 

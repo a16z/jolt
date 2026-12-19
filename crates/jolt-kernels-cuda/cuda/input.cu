@@ -1,6 +1,7 @@
 #include "input.cuh"
 #include "jolt/trace_row.cuh"
 #include "jolt/rounds.cuh"
+#include "jolt/columns.cuh"
 #include <jolt/field/accum.cuh>
 
 namespace {
@@ -31,15 +32,32 @@ struct Operand {
     F flag, value;
 };
 
-template <class F>
-__device__ Operand<F> bind_native(const TraceRow *rows, uint64_t live, unsigned shift,
-                                  uint64_t pair, unsigned column, F lo, F hi) {
-    Native a = native(rows, live, shift, 2 * pair, column);
-    Native b = native(rows, live, shift, 2 * pair + 1, column);
-    jolt::SmallScalarAccumulator<F> value{};
-    value.add_product(a.negative ? -lo : lo, a.value);
-    value.add_product(b.negative ? -hi : hi, b.value);
-    return {(a.selected ? lo : F{}) + (b.selected ? hi : F{}), value.reduce()};
+template <unsigned Count, class F>
+__device__ void bind_native(const TraceRow *rows, uint64_t live, unsigned shift,
+                            uint64_t pair, unsigned start, F lo, F hi, const F *weights,
+                            unsigned width, Operand<F> (&out)[Count]) {
+    const uint64_t base = pair * width;
+    jolt::SmallScalarAccumulator<F> values[Count]{};
+    jolt::SmallScalarAccumulator<F> flags[Count]{};
+#pragma unroll
+    for (unsigned j = 0; j < Count; ++j) out[j].flag = {};
+    for (unsigned k = 0; k < width; ++k) {
+        const F weight = width == 2 ? (k ? hi : lo) : weights[k];
+#pragma unroll
+        for (unsigned j = 0; j < Count; ++j) {
+            const Native a = native(rows, live, shift, base + k, start + j);
+            values[j].add_product(a.negative ? -weight : weight, a.value);
+            if (a.selected) {
+                if constexpr (F::LIMBS == 2) flags[j].add_product(weight, 1);
+                else out[j].flag = out[j].flag + weight;
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned j = 0; j < Count; ++j) {
+        if constexpr (F::LIMBS == 2) out[j].flag = flags[j].reduce();
+        out[j].value = values[j].reduce();
+    }
 }
 
 template <class F>
@@ -48,19 +66,20 @@ __device__ F bind_pair(const F *column, F r) {
 }
 
 template <class F>
-__device__ void sample(F zero, F leading, F one, const F *eq,
-                       unsigned width, unsigned pairs, uint64_t i, F *partials) {
+__device__ void sample(F zero, F leading, F one, jolt::RoundEq<F> eq,
+                       unsigned pairs, uint64_t i, bool need_one, F *partials) {
     F weight{};
-    if (i < pairs) weight = eq[i % width] * eq[width + i / width];
-    jolt::partial(weight * zero, 0, partials);
-    jolt::partial(weight * leading, 1, partials);
-    jolt::partial(weight * one, 2, partials);
+    if (i < pairs) weight = eq(i);
+    if (need_one)
+        jolt::Columns<F, 3>{{weight * zero, weight * leading, weight * one}}.write_partials(partials);
+    else
+        jolt::Columns<F, 2>{{weight * zero, weight * leading}}.write_partials(partials);
 }
 
 template <class F>
 __device__ void first_samples(const uint8_t *bytes, uint64_t live, unsigned shift,
-                              unsigned pairs, const F *eq, unsigned width,
-                              F gamma, F *partials) {
+                              unsigned pairs, jolt::RoundEq<F> eq,
+                              F gamma, bool need_one, F *partials) {
     const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
     F zero{}, leading{}, one{};
@@ -70,7 +89,7 @@ __device__ void first_samples(const uint8_t *bytes, uint64_t live, unsigned shif
             if (j == 2) {
                 zero = gamma * zero;
                 leading = gamma * leading;
-                one = gamma * one;
+                if (need_one) one = gamma * one;
             }
             const Native a = native(rows, live, shift, 2 * i, j);
             const Native b = native(rows, live, shift, 2 * i + 1, j);
@@ -78,76 +97,123 @@ __device__ void first_samples(const uint8_t *bytes, uint64_t live, unsigned shif
             if (a.negative) x = -x;
             if (b.negative) y = -y;
             if (a.selected) zero = zero + x;
-            if (b.selected) one = one + y;
+            if (need_one && b.selected) one = one + y;
             if (a.selected != b.selected)
                 leading = leading + (a.selected ? x - y : y - x);
         }
     }
-    sample(zero, leading, one, eq, width, pairs, i, partials);
+    sample(zero, leading, one, eq, pairs, i, need_one, partials);
 }
 
 template <bool First, class F>
 __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift,
-                             const F *data, unsigned pairs, const F *eq, unsigned width,
-                             F gamma, F bind, F *out, F *partials) {
+                             const F *data, unsigned width, unsigned count, jolt::RoundEq<F> eq,
+                             F gamma, F bind, bool need_one, F *out, F *partials) {
     const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned pairs = First ? count : (count + 1ull) / 2;
     const uint64_t stride = 2ull * pairs;
+    const uint64_t source_stride = 2ull * count;
     F zero{}, leading{}, one{};
     if (i < pairs) {
         const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
         const F lo = F::from_u64(1) - bind;
+        // BN254 exceeds the register budget with five operands live.
+        // Reducing its products eagerly also avoids three wide accumulators.
+        jolt::Accumulator<F> q0{}, qinf{}, q1{};
+        constexpr unsigned Count = F::LIMBS == 2 ? 5 : 1;
 #pragma unroll 1
-        for (unsigned j = 0; j < 5; ++j) {
-            if (j == 2) {
-                zero = gamma * zero;
-                leading = gamma * leading;
-                one = gamma * one;
-            }
-            Operand<F> a, b;
+        for (unsigned start = 0; start < 5; start += Count) {
+            [[maybe_unused]] Operand<F> left[Count], right[Count];
             if constexpr (First) {
-                a = bind_native(rows, live, shift, 2 * i, j, lo, bind);
-                b = bind_native(rows, live, shift, 2 * i + 1, j, lo, bind);
-            } else {
-                const F *flags = data + 4 * j * stride + 4 * i;
-                const F *values = flags + 2 * stride;
-                a = {bind_pair(flags, bind), bind_pair(values, bind)};
-                b = {bind_pair(flags + 2, bind), bind_pair(values + 2, bind)};
+                bind_native<Count>(rows, live, shift, 2 * i, start, lo, bind, data, width, left);
+                bind_native<Count>(rows, live, shift, 2 * i + 1, start, lo, bind, data, width, right);
             }
-            F *column = out + 2 * j * stride + 2 * i;
-            column[0] = a.flag;
-            column[1] = b.flag;
-            column[stride] = a.value;
-            column[stride + 1] = b.value;
-            zero = zero + a.flag * a.value;
-            leading = leading + (b.flag - a.flag) * (b.value - a.value);
-            one = one + b.flag * b.value;
+#pragma unroll
+            for (unsigned k = 0; k < Count; ++k) {
+                const unsigned j = start + k;
+                if (j == 2) {
+                    if constexpr (F::LIMBS == 2) {
+                        zero = q0.reduce();
+                        leading = qinf.reduce();
+                        if (need_one) one = q1.reduce();
+                        q0 = {};
+                        qinf = {};
+                        q1 = {};
+                    }
+                    zero = gamma * zero;
+                    leading = gamma * leading;
+                    if (need_one) one = gamma * one;
+                }
+                Operand<F> a, b;
+                if constexpr (First) {
+                    a = left[k];
+                    b = right[k];
+                } else {
+                    const F *flags = data + 2 * j * source_stride + 4 * i;
+                    const F *values = flags + source_stride;
+                    a = {bind_pair(flags, bind), bind_pair(values, bind)};
+                    b = {};
+                    if (2 * i + 1 < count)
+                        b = {bind_pair(flags + 2, bind), bind_pair(values + 2, bind)};
+                }
+                if (out) {
+                    F *column = out + 2 * j * stride + 2 * i;
+                    column[0] = a.flag;
+                    column[1] = b.flag;
+                    column[stride] = a.value;
+                    column[stride + 1] = b.value;
+                }
+                const F df = b.flag - a.flag, dv = b.value - a.value;
+                if constexpr (F::LIMBS == 2) {
+                    q0.add_product(a.flag, a.value);
+                    qinf.add_product(df, dv);
+                    if (need_one) q1.add_product(b.flag, b.value);
+                } else {
+                    zero = zero + a.flag * a.value;
+                    leading = leading + df * dv;
+                    if (need_one) one = one + b.flag * b.value;
+                }
+            }
+        }
+        if constexpr (F::LIMBS == 2) {
+            zero = zero + q0.reduce();
+            leading = leading + qinf.reduce();
+            if (need_one) one = one + q1.reduce();
         }
     }
-    sample(zero, leading, one, eq, width, pairs, i, partials);
+    sample(zero, leading, one, eq, pairs, i, need_one, partials);
 }
 }
 
-#define INPUT(F, suffix)                                                               \
-    extern "C" __global__ void input_native__##suffix(                                  \
-        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,            \
-        const F *eq, uint32_t width, F gamma, F *partials) {                           \
-        first_samples(rows, live, shift, pairs, eq, width, gamma, partials);            \
-    }                                                                                  \
-    extern "C" __global__ void input_first__##suffix(                                   \
-        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,            \
-        const F *eq, uint32_t width, F gamma, F bind, F *out, F *partials) {            \
-        bind_samples<true, F>(rows, live, shift, nullptr, pairs, eq, width,             \
-                              gamma, bind, out, partials);                             \
-    }                                                                                  \
-    extern "C" __global__ void input_bind__##suffix(                                    \
-        const F *data, uint32_t pairs, const F *eq, uint32_t width,                    \
-        F gamma, F bind, F *out, F *partials) {                                        \
-        bind_samples<false>(nullptr, 0, 0, data, pairs, eq, width,                      \
-                            gamma, bind, out, partials);                               \
-    }                                                                                  \
-    extern "C" __global__ void input_reduce__##suffix(                                  \
-        const F *partials, uint32_t blocks, F *out) {                                   \
-        jolt::reduce(partials, blocks, out);                                           \
+#define INPUT(F, suffix)                                                                 \
+    extern "C" __global__ void input_native__##suffix(                                   \
+        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,              \
+        const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                 \
+        F gamma, uint32_t need_one, F *partials) {                                       \
+        first_samples(rows, live, shift, pairs,                                          \
+                      jolt::RoundEq<F>{eq + inner, eq + outer, log_width},               \
+                      gamma, need_one, partials);                                        \
+    }                                                                                    \
+    extern "C" __global__ void input_first__##suffix(                                    \
+        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,              \
+        const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                 \
+        F gamma, F bind, const F *weights, unsigned width, unsigned store,               \
+        uint32_t need_one, F *out, F *partials) {                                        \
+        bind_samples<true, F>(rows, live, shift, weights, width, pairs,                  \
+                              jolt::RoundEq<F>{eq + inner, eq + outer, log_width},       \
+                              gamma, bind, need_one, store ? out : nullptr, partials);   \
+    }                                                                                    \
+    extern "C" __global__ void input_bind__##suffix(                                     \
+        const F *data, uint32_t source_pairs, const F *eq, uint32_t log_width,           \
+        uint32_t inner, uint32_t outer, F gamma, F bind, uint32_t need_one,              \
+        F *out, F *partials) {                                                           \
+        bind_samples<false>(nullptr, 0, 0, data, 2, source_pairs,                        \
+                            jolt::RoundEq<F>{eq + inner, eq + outer, log_width},         \
+                            gamma, bind, need_one, out, partials);                       \
+    }                                                                                    \
+    extern "C" __global__ void input_reduce__##suffix(                                   \
+        const F *partials, uint32_t blocks, uint32_t chunks, F *out) {                   \
+        jolt::reduce_chunks(partials, blocks, chunks, out);                              \
     }
 
 INPUT(jolt::Bn254Fr, bn254_fr)

@@ -133,7 +133,9 @@ use input_groups::{input_forms, InputGroups};
 #[cfg(not(feature = "field-inline"))]
 pub(crate) mod device;
 #[cfg(not(feature = "field-inline"))]
-use device::{OuterScan, OuterScanner};
+use super::prefix_product::SpartanRound;
+#[cfg(not(feature = "field-inline"))]
+use device::OuterScanner;
 mod streaming;
 pub use streaming::StreamingOuterRemainder;
 
@@ -2066,13 +2068,19 @@ impl<F: JoltField> OuterRemainderKernel<F> {
             #[cfg(not(feature = "field-inline"))]
             if let Some(scanner) = scanner {
                 let eq = &self.split_eq;
-                match scanner.round(bind, eq.e_in_current(), eq.e_out_current())? {
-                    OuterScan::Endpoints {
+                let gruen = eq.round().ok_or_else(|| eq_round_error(round))?;
+                let need_one = gruen.linear_evals().1.is_zero();
+                let pairs = eq.e_in_current_len() * eq.e_out_current_len();
+                match scanner.round(bind, pairs, need_one)? {
+                    SpartanRound::Endpoints {
                         zero,
                         infinity,
                         one,
                     } => return self.message(round, previous_claim, (zero, infinity), || one),
-                    OuterScan::Dense(values) => self.install_scanned(values)?,
+                    SpartanRound::Dense(values) => {
+                        let [az, bz] = PrefixColumn::scanned(values, eq)?;
+                        self.tables = OuterTables::Dense { az, bz };
+                    }
                 }
             }
         }

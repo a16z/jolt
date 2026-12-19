@@ -31,6 +31,8 @@
 
 use std::sync::OnceLock;
 
+pub(crate) mod device;
+
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -757,22 +759,13 @@ impl<F: JoltField> SumcheckKernel<F> for RamReadWriteKernel<F> {
                 remaining: self.num_rounds(),
             });
         };
-        let id = JoltDerivedId::from(RamReadWritePublic::EqCycle);
-        pin_derived_term_if_derived(
+        validate_pins(
             relation,
-            id,
             input_points,
             output_points,
             challenges,
             merged_eq[0],
-        )?;
-        pin_derived_term_if_derived(
-            relation,
-            JoltDerivedId::from(RamReadWritePublic::WriteProtectedEqCycle),
-            input_points,
-            output_points,
-            challenges,
-            merged_eq[0] * self.mask.value(0),
+            self.mask.value(0),
         )
     }
 
@@ -785,6 +778,26 @@ impl<F: JoltField> SumcheckKernel<F> for RamReadWriteKernel<F> {
         }
         crate::mem::drop_in_background_thread(self);
     }
+}
+
+fn validate_pins<F: JoltField>(
+    relation: &RamReadWriteChecking<F>,
+    input_points: &SumcheckInputPoints<F, RamReadWriteChecking<F>>,
+    output_points: &SumcheckOutputPoints<F, RamReadWriteChecking<F>>,
+    challenges: &ConcreteSumcheckChallenges<F, RamReadWriteChecking<F>>,
+    eq: F,
+    mask: F,
+) -> Result<(), SumcheckKernelError<F>> {
+    let id = JoltDerivedId::from(RamReadWritePublic::EqCycle);
+    pin_derived_term_if_derived(relation, id, input_points, output_points, challenges, eq)?;
+    pin_derived_term_if_derived(
+        relation,
+        JoltDerivedId::from(RamReadWritePublic::WriteProtectedEqCycle),
+        input_points,
+        output_points,
+        challenges,
+        eq * mask,
+    )
 }
 
 fn sparse_bind_failed<F: JoltField>(_: FillMismatch) -> SumcheckError<F> {
@@ -928,14 +941,7 @@ impl<F: JoltField> RamReadWriteKernel<F> {
                 (val_final, RamValFinalCarry(carry))
             }
             _ => {
-                let val_final = witness.oracle_table(JoltPolynomialId::Virtual(
-                    JoltVirtualPolynomial::RamValFinal,
-                ))?;
-                if inc_rows != 1usize << log_t || val_final.len() != expected_k {
-                    return Err(KernelError::InvariantViolation {
-                        reason: "RAM read-write witness tables disagree with the relation geometry",
-                    });
-                }
+                let val_final = Self::final_values(witness, inputs.relation)?;
                 let carry = RamValFinalCarry(val_final.clone());
                 (val_final, carry)
             }
@@ -944,6 +950,24 @@ impl<F: JoltField> RamReadWriteKernel<F> {
             Polynomial::new(columns.reconstruct_val_init(val_final)),
             carry,
         ))
+    }
+
+    fn final_values(
+        witness: &dyn JoltWitnessPlane<F>,
+        relation: &RamReadWriteChecking<F>,
+    ) -> Result<Vec<F>, KernelError<F>> {
+        let (log_t, log_k, ..) = geometry(relation)?;
+        let inc_rows = witness.shape(ram_inc().polynomial_id())?.rows();
+        let expected_k = 1usize << log_k;
+        let val_final = witness.oracle_table(JoltPolynomialId::Virtual(
+            JoltVirtualPolynomial::RamValFinal,
+        ))?;
+        if inc_rows != 1usize << log_t || val_final.len() != expected_k {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM read-write witness tables disagree with the relation geometry",
+            });
+        }
+        Ok(val_final)
     }
 
     fn from_columns(

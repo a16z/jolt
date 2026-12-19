@@ -55,13 +55,22 @@ impl Fallback {
     }
 }
 
-pub(crate) struct PlanContext {
+pub(crate) struct PlanContext<'a> {
     pub workers: usize,
     pub rows: RandomAccessRows,
-    pub resident: bool,
+    pub ram_counts: Option<&'a [usize]>,
+    pub lookup: bool,
+    pub hot: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TraceUse {
+    Rows,
+    AddressOnly,
 }
 
 pub(crate) struct Plan {
+    pub trace: TraceUse,
     pub rows: RandomAccessRows,
     pub shards: Vec<Shard>,
 }
@@ -80,22 +89,42 @@ pub(crate) struct Shard {
     bytes: u64,
 }
 
-impl PlanContext {
+impl PlanContext<'_> {
     pub fn trace(self, scratch_bytes: usize) -> Result<Plan, Decline> {
+        self.trace_with(|_| scratch_bytes)
+    }
+
+    pub(crate) fn trace_with(
+        self,
+        scratch_bytes: impl Fn(usize) -> usize,
+    ) -> Result<Plan, Decline> {
+        self.plan(TraceUse::Rows, scratch_bytes)
+    }
+
+    pub(crate) fn plan(
+        self,
+        trace: TraceUse,
+        scratch_bytes: impl Fn(usize) -> usize,
+    ) -> Result<Plan, Decline> {
         let shard = self.rows.cycles() / self.workers;
         let physical = self.rows.physical_cycles();
         let mut shards = Vec::with_capacity(self.workers);
         for i in 0..self.workers {
             let range = (i * shard).min(physical)..((i + 1) * shard).min(physical);
-            let count = if self.resident { 0 } else { range.len() };
+            let count = if self.ram_counts.is_some() || trace == TraceUse::AddressOnly {
+                0
+            } else {
+                range.len()
+            };
             let bytes = count
                 .checked_mul(size_of::<JoltTraceRow>())
-                .and_then(|n| n.checked_add(scratch_bytes))
+                .and_then(|n| n.checked_add(scratch_bytes(i)))
                 .ok_or(Decline::UnsupportedShape("per-worker allocation overflow"))?
                 as u64;
             shards.push(Shard { range, bytes });
         }
         Ok(Plan {
+            trace,
             rows: self.rows,
             shards,
         })
@@ -118,15 +147,18 @@ impl CudaConfig {
             .random_access()
             .ok_or(Decline::UnsupportedShape("no shared trace rows"))
             .and_then(|rows| {
+                let trace = session.state::<Arc<ResidentTrace>>();
                 plan(PlanContext {
                     workers,
                     rows,
-                    resident: session.state::<Arc<ResidentTrace>>().is_some(),
+                    ram_counts: trace.and_then(|trace| trace.ram_counts()),
+                    lookup: trace.is_some_and(|trace| trace.lookup.get().is_some()),
+                    hot: trace.is_some_and(|trace| trace.hot.get().is_some()),
                 })
             });
         let decision = match plan {
             Ok(plan) => {
-                let free = runtime.free_memory().map_err(device_error)?;
+                let free = runtime.allocation_capacity().map_err(device_error)?;
                 match self.admit(plan.shards.iter().map(|shard| shard.bytes), &free) {
                     Ok(()) => TracePlan::Admitted(plan),
                     Err(decline) => TracePlan::Declined(Fallback {
@@ -156,9 +188,8 @@ impl CudaConfig {
         Ok(decision)
     }
 
-    /// [`Self::plan_trace`] for a front that no `DeviceSlot` wraps: a decline
+    /// [`Self::plan_trace`] for a slot that no `DeviceSlot` wraps: a decline
     /// goes through the config's policy here.
-    #[cfg(not(feature = "field-inline"))]
     pub(crate) fn admit_trace(
         &self,
         runtime: &Runtime,
@@ -196,12 +227,20 @@ pub(crate) type Kernel<R> =
     Result<Box<dyn SumcheckKernel<Scalar, Relation = R>>, KernelError<Scalar>>;
 
 pub(crate) trait DeviceKernel<R: ConcreteSumcheck<Scalar>> {
+    fn preflight(
+        &self,
+        _witness: &dyn JoltWitnessPlane<Scalar>,
+    ) -> Result<Option<Decline>, KernelError<Scalar>> {
+        Ok(None)
+    }
+
     fn plan(&self, cx: PlanContext, inputs: &ProverInputs<'_, Scalar, R>) -> Result<Plan, Decline>;
     fn prepare(
         &self,
         runtime: &Arc<Runtime>,
         plan: Plan,
         session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
     ) -> Kernel<R>;
 }
@@ -222,14 +261,18 @@ impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> AdmitKernel<Scalar, R> for
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
     ) -> Result<Admission<Scalar, R>, KernelError<Scalar>> {
+        let decline = self.device.preflight(witness)?;
         match self
             .config
             .plan_trace(&self.runtime, session, witness, |cx| {
+                if let Some(decline) = decline {
+                    return Err(decline);
+                }
                 self.device.plan(cx, &inputs)
             })? {
             TracePlan::Admitted(plan) => self
                 .device
-                .prepare(&self.runtime, plan, session, inputs)
+                .prepare(&self.runtime, plan, session, witness, inputs)
                 .map(Ok),
             TracePlan::Declined(fallback) => Ok(Err(fallback.decline)),
         }
