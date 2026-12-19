@@ -5,7 +5,7 @@ use jolt_r1cs::{ConstraintMatrices, MatrixColumnContributions};
 use jolt_sumcheck::{BooleanHypercube, SumcheckClaim};
 use jolt_transcript::{require_no_pow, CheckedTranscript, Encoding, FieldTranscript, Transcript};
 
-use crate::{
+use crate::blindfold::{
     BlindFoldProof, BlindFoldProtocol, RelaxedError, RelaxedInstance, VerificationError,
     WitnessCoordinate,
 };
@@ -27,7 +27,7 @@ where
     /// use jolt_transcript::{
     ///     ChallengeCodec, DuplexSpongeInit, Encoding, ShapeTranscript, UniformBytes,
     /// };
-    /// use jolt_zk::{BlindFoldProof, BlindFoldProtocol};
+    /// use jolt_zk::blindfold::{BlindFoldProof, BlindFoldProtocol};
     ///
     /// fn reject<F, VC, H>(
     ///     protocol: &BlindFoldProtocol<F, VC::Output>,
@@ -575,7 +575,7 @@ fn ensure_len(name: &'static str, expected: usize, actual: usize) -> Result<(), 
 #[expect(clippy::indexing_slicing, reason = "tests index fixture data")]
 mod tests {
     use super::*;
-    use crate::{
+    use crate::blindfold::{
         r1cs::{FinalOpeningLayout, Layout},
         BlindFoldDimensions, RowDimensions, WitnessRowLayout,
     };

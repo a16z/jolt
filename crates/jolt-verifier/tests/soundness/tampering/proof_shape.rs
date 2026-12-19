@@ -12,7 +12,7 @@ use {
     jolt_field::Ring,
     jolt_prover::dory::{DoryField, DoryG1},
     jolt_sumcheck::CompressedSumcheckProof,
-    jolt_zk::BlindFoldProof,
+    jolt_zk::blindfold::BlindFoldProof,
 };
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
