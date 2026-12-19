@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797636311459,
+  "lastUpdate": 1797641305174,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -293194,6 +293194,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 890480,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6bff9ae93fdbd25b3e2c20d36e5f15ee4d6e22c2",
+          "message": "perf(cuda): bound sumcheck memory for 2²⁸-cycle traces on one GPU (#2634)\n\n* Credit idle CUDA pool bytes once per physical device at admission\n\n* Bound CUDA sumcheck tables and stream early rounds from the resident trace\n\nUse prefix weights for native scans, sparse RAM support counts, and windowed register and lookup reductions. Size the live tables and account for shared indices when admitting the remaining sumcheck families.\n\n* Inline read-RAF cycle evaluation and combine product sums before reducing\n\nAvoid bad SM120 loads in the nine-factor path. Accumulate product extensions with one wide reduction per block and reuse its common equality factor.\n\n* Collect sparse RAM counts during upload, before later slot admission\n\nReturn the count with the resident buffer metadata so capacity decisions stay side-effect free. Keep the conservative bound when RAM is the first device slot.\n\n* Skip sparse sizing outside the RAM kernel's index range\n\n* Share cache and Booleanity sizing with the shard budget test and import limits directly\n\n* docs(jolt-kernels): restore the cycle-order handoff contract of RegisterScanner\n\nThe scanner doc lost \"in cycle order\" when it gained the q(1) request.\nCycleState::from_groups binds each handed-over group at its position, so\nthe order is a contract no type expresses and the trait doc is its only\nstatement.\n\n* test(cuda): request q(1) from every register scan width\n\nThe register round test's only zero coordinate was bound in round 0, so\nthe q(1) branches that the scanner now runs only on request (the right-row\ncorrection in reg_prefix and the q(1) sums of reg_windows and reg_samples)\nnever ran. Zero the coordinates bound in rounds 2, 5 and 10 as well, which\nreach the prefix and window scans in both configurations and the sample\nscan at 2^12 cycles. The reference tier stays the oracle.\n\n* test(cuda): state what the 2^28 shard budget test leaves free\n\nThe test compared the stage 6b cycle tables and hot cache with an\nunexplained 13 GiB. Count the resident trace explicitly and compare the\nsum with 29 GiB, documenting that it leaves 3 GiB of a 32 GiB device for\nthe context and buffers no plan counts. The bound is unchanged. Move the\ntest into a test module like the crate's other in-file tests.\n\n* ci(cuda): run the jolt-kernels-cuda host tests in the Akita build\n\nThe toolkit job ran the crate's host tests only for BN254, and the T4\nlane's Akita pass keeps only the gpu:: tests. Field-dependent host tests,\nsuch as the 2^28 shard budget test with its 4-bit chunks and 16-byte\nfield, therefore never ran under akita. Add a second host-only run with\ncuda,akita.\n\n* docs(cuda): describe deferred dense tables, register windows and admission\n\nThe CUDA developer guide still described the kernels before bounded\nmemory: register read/write with persistent 32-cycle tile masks, Spartan,\ninstruction input and value scanners that store their tables at the first\nwrite, and admission against driver free memory only. Describe the\nper-family dense budgets and prefix-weighted recomputation, the register\nmask pass, shared-memory tiles, windows and materialization, the q(1)\nrequest, the deferred read-RAF and one-hot tables, the RAM counts taken at\nupload and the pool credit at admission.\n\n* docs(cuda): correct the register first round and fitting-shard store\n\nThe guide said the first five register read/write rounds rebuild tile\nmasks, but round zero runs the width-one kernel, which reads each row\npair directly; only the next four rounds build masks in shared memory.\nIt also said shards that fit store their table \"at the first write\",\nwhich restates storing. Name the round instead: round zero for Spartan,\nthe first bind for instruction input, value and read-RAF.\n\n* test(cuda): cover deferred dense tables through prefix width 64\n\nThe dense table budgets are byte constants sized for 32 GiB devices, so\nthe GPU tests, at 2^10 to 2^15 cycles per worker, always stored their\ntables in the first round. No test ran the prefix-weighted window\nreconstruction or the late table write, and the BN254 instantiation of\nthose branches had never executed.\n\nAdd a test-only row cap, rounds::DENSE_ROW_CAP, that dense_rows applies\nto every family's budget. nextest runs each test in its own process, so\na test that lowers the cap affects only itself; production builds do\nnot contain it.\n\nEach BindPrefix family gets a reference-tier test that lowers the cap\nand grows the trace until a full shard reaches prefix width 64 before\nits table is written, with a partial shard beside it:\n\n- Spartan outer: 4096 rows at 2^18 cycles, one worker. Smaller tables\n  leave spare too small for the width-64 prefix coefficients.\n- Spartan product, instruction input and read-RAF: 512 rows at 2^15\n  cycles per worker, so one dense device bind follows the write.\n- RAM and register value: 256 rows on a 2^14-cycle shard.\n\nBooleanity covers the one-hot tables, which have no prefix windows: a\n512-row cap moves materialization at 2^15 cycles per worker from width\n16 to a fused bind at width 32. The existing tests keep their sizes and\ndefault budgets through shared check helpers. The T4 lane runs every\ngpu:: test in the BN254, ZK and Akita builds, so both field\ninstantiations run these paths.\n\n* docs(cuda): describe the dense row cap without a trace size\n\nThe DENSE_ROW_CAP doc said the tests use traces of a few thousand\ncycles, but the deferred-table tests run shards of 2^14 to 2^18 cycles.\nSay small shards instead of naming a size that the tests do not use.\n\n* docs(cuda): state the pool credit in spec 2585's admission step\n\nAdmission now compares each physical device's planned bytes with the\ndriver's free memory plus the bytes its stream-ordered pool has reserved\nbut not handed out (Context::reusable_memory, summed in\nResidentTrace::allocation_capacity and taken once per device by\nCudaConfig::admit). Spec 2585's DeviceSlot step 2 still read as the\ndriver's free memory alone. It now names the pool credit and that it\ncounts once per physical device, as the CUDA book already does.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T15:25:54-08:00",
+          "tree_id": "4380476310701963678a67134d153439c2eded67",
+          "url": "https://github.com/a16z/jolt/commit/6bff9ae93fdbd25b3e2c20d36e5f15ee4d6e22c2"
+        },
+        "date": 1797641293114,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.9776,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888364,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.6155,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463704,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463616,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464112,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8442,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463776,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 886732,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.8764,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463656,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.7081,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464000,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.1689,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 139328,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 2.0319,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888088,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6602,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463940,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4898,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464120,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 26.5497,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463392,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.6958,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463884,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 37.2334,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 744560,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 18.5704,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 619244,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 76.305,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629252,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.9214,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463908,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.2123,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463732,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.9934,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888584,
             "unit": "KB",
             "extra": ""
           }
