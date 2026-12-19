@@ -53,12 +53,11 @@
 //! - `bn254` (default) — the arkworks-backed BN254 backend.
 //! - `bls12-381` — the arkworks-backed BLS12-381 backend.
 //! - `solinas` — the pseudo-Mersenne backend (scalar, extension, unreduced,
-//!   packed, and the conditional-parallelism helpers in
-//!   `solinas::parallel`).
+//!   packed).
 //! - `binary` — the binary-field backend, off by default.
 //! - `asm` — opts into architecture-specific Fp128 assembly kernels on
 //!   AArch64 and x86-64. Without it, Fp128 uses portable Rust.
-//! - `parallel` — activates rayon behind the `cfg_*!` helper macros.
+//! - `parallel` — enables Rayon support for the `cfg_*!` macros in [`parallel`].
 //! - `allocative` — `Allocative` derives on the concrete field types for
 //!   memory profiling, and [`JoltField`] gains it as a supertrait so
 //!   field-generic containers render through the native impls.
@@ -146,6 +145,7 @@ mod fp128_accumulators;
 mod limbs;
 mod ops;
 mod packed;
+pub mod parallel;
 #[cfg(any(feature = "bn254", feature = "bls12-381"))]
 mod prime_field;
 mod schedules;
