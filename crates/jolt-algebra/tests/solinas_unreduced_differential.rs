@@ -509,6 +509,16 @@ macro_rules! ext2_fp64_suite {
                 "small-product delayed sum"
             );
 
+            // For the 64-bit prime, this sum needs 129 bits per coordinate.
+            let value = mk2([p - 1, p - 2]);
+            let x = f2(p - 1);
+            let y = f2(p - 2);
+            let sum = value.mul_base_unreduced(x) + value.mul_base_unreduced(y);
+            assert_eq!(
+                E2::reduce_product(sum),
+                value.mul_base(x) + value.mul_base(y)
+            );
+
             let (xv, sv) = (sample(&mut rng), rng.gen::<u128>() % p);
             assert_eq!(
                 <E2 as Unreduced>::reduce_product(mk2(xv).mul_base_unreduced(f2(sv))),
