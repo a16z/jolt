@@ -291,10 +291,12 @@ impl GangService for Worker {
                 self.spartan
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
             }
-            Request::Shift(scan) => {
-                self.shift
-                    .scan(context, Self::rows(&self.traces, id)?, scan)?
-            }
+            Request::Shift(scan) => self.shift.scan(
+                context,
+                Self::rows(&self.traces, id)?,
+                &self.reductions,
+                scan,
+            )?,
             Request::Reg(request) => {
                 let reply =
                     self.reg_rw

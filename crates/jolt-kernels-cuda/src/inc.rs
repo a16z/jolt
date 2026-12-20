@@ -9,7 +9,7 @@ use jolt_verifier::stages::stage6b::inc_claim_reduction::IncClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ClaimReductionKernels;
-use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
+use crate::prefix::{dimension, PrefixFold, QLaunch, THREADS};
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, upload, Buffer};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -129,36 +129,28 @@ impl ClaimReductionKernels<Scalar> {
             IncRequest::Q { weights, width } => {
                 let high = weights.len() / 4;
                 let eq = upload(stream, &weights)?;
-                let partials = q_partials(width, high);
-                let tiles = partials / width;
-                let mut out = Buffer::alloc(stream, 4 * partials)?;
-                let columns = dimension(4 * width)?;
+                let q = QLaunch::new(width, high, 4)?;
+                let mut out = Buffer::alloc(stream, q.partials())?;
                 // SAFETY: The four equal-height tables partition into whole tiles.
                 // Live bounds all reads. Each thread owns four entries of one
                 // tile, then one thread per column reduces tiles on this stream.
                 unsafe {
                     self.inc_q.launch(
                         stream,
-                        Grid::new(dimension(partials)?.div_ceil(THREADS), THREADS),
+                        q.grid,
                         rows.values(),
                         rows.ids(),
                         rows.tails(),
                         live,
                         &eq,
-                        width.ilog2(),
-                        dimension(tiles)?,
-                        dimension(high / tiles)?,
-                        &mut out,
-                    )?;
-                    self.claim_q_reduce.launch(
-                        stream,
-                        Grid::new(columns.div_ceil(THREADS), THREADS),
-                        columns,
-                        dimension(tiles)?,
+                        q.log_width,
+                        q.tiles,
+                        q.tile_rows,
                         &mut out,
                     )?;
                 }
-                download(stream, &out, columns as usize)
+                q.reduce(self, stream, &mut out)?;
+                download(stream, &out, q.outputs())
             }
             IncRequest::Fold { weights, high } => {
                 let eq = upload(stream, &weights)?;

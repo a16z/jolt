@@ -5,10 +5,8 @@
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{BindingOrder, EqPolynomial, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_sumcheck::ProveRounds;
-#[cfg(feature = "parallel")]
-use rayon::prelude::*;
 
-use super::support::{eq_round_error, RoundChallenges};
+use super::support::{bind_chunk, eq_round_error, scan_chunks, RoundChallenges};
 use crate::{KernelError, MaybeAllocative, SumcheckKernelError};
 
 /// Variables of `tau_hi`, the suffix half of the `log_t`-variable point;
@@ -114,21 +112,6 @@ fn bind_row<F: JoltField, const N: usize>(lo: [F; N], hi: [F; N], r: F) -> [F; N
     std::array::from_fn(|i| r.mul_add(hi[i] - lo[i], lo[i]))
 }
 
-fn bind_and_sum<F: JoltField, const N: usize>(rows: &mut [[F; N]], weights: &[F], r: F) -> [F; N] {
-    let mut sums = [F::Accumulator::default(); N];
-    for (i, &weight) in weights.iter().enumerate() {
-        let [a, b, c, d] = rows.as_chunks::<4>().0[i];
-        let lo = bind_row(a, b, r);
-        let hi = bind_row(c, d, r);
-        rows[2 * i] = lo;
-        rows[2 * i + 1] = hi;
-        for j in 0..N {
-            sums[j].fmadd(weight, hi[j] - lo[j]);
-        }
-    }
-    sums.map(Accumulator::reduce)
-}
-
 fn weighted_differences<F: JoltField, const N: usize>(
     rows: &mut [[F; N]],
     weights: &[F],
@@ -143,28 +126,29 @@ fn weighted_differences<F: JoltField, const N: usize>(
         }
         return sums.map(Accumulator::reduce);
     };
-    #[cfg(feature = "parallel")]
-    if weights.len() >= 512 {
-        // The kernel passes `GruenSplitEqPolynomial` tables, whose lengths
-        // are powers of two, so the chunks below divide `weights`.
-        const PAIRS: usize = 128;
-        let live = &mut rows[..4 * weights.len()];
-        let sums = live
-            .par_chunks_exact_mut(4 * PAIRS)
-            .zip_eq(weights.par_chunks_exact(PAIRS))
-            .map(|(chunk, weights)| bind_and_sum(chunk, weights, r))
-            .reduce(
-                || [F::zero(); N],
-                |a, b| std::array::from_fn(|i| a[i] + b[i]),
+    scan_chunks(
+        &mut rows[..4 * weights.len()],
+        512,
+        weights.len() >= 512,
+        true,
+        |start, chunk| {
+            let mut sums = [F::Accumulator::default(); N];
+            let weights = &weights[start / 4..];
+            bind_chunk(
+                chunk,
+                |a, b| bind_row(a, b, r),
+                |i, lo, hi| {
+                    let weight = weights[i];
+                    for j in 0..N {
+                        sums[j].fmadd(weight, hi[j] - lo[j]);
+                    }
+                },
             );
-        // Each chunk wrote its bound rows into its first half. Compact in
-        // ascending order so a destination never overwrites an unread chunk.
-        for start in (4 * PAIRS..live.len()).step_by(4 * PAIRS) {
-            live.copy_within(start..start + 2 * PAIRS, start / 2);
-        }
-        return sums;
-    }
-    bind_and_sum(rows, weights, r)
+            sums.map(Accumulator::reduce)
+        },
+        || [F::zero(); N],
+        |a, b| std::array::from_fn(|i| a[i] + b[i]),
+    )
 }
 
 impl<F: JoltField, S: ClaimReductionScanner<F, N>, const N: usize> ClaimReductionKernel<F, S, N> {
@@ -254,6 +238,36 @@ impl<F: JoltField, S: ClaimReductionScanner<F, N>, const N: usize>
 mod tests {
     use super::weighted_differences;
     use jolt_field::{Fr, Ring};
+
+    #[test]
+    fn differences_match_serial_across_weight_threshold() {
+        for count in [256, 512, 1024] {
+            let weights: Vec<_> = (1..=count).map(|x| Fr::from_u64(x * x + 1)).collect();
+            for bind in [None, Some(Fr::from_u64(7))] {
+                let len = count * if bind.is_some() { 4 } else { 2 };
+                let mut rows: Vec<_> = (0..len)
+                    .map(|x| [x, x * x, x * x * x].map(Fr::from_u64))
+                    .collect();
+                let expected = match bind {
+                    None => rows.clone(),
+                    Some(r) => rows
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|[a, b]| std::array::from_fn(|j| a[j] + r * (b[j] - a[j])))
+                        .collect(),
+                };
+                let mut sums = [Fr::from_u64(0); 3];
+                for ([lo, hi], &weight) in expected.as_chunks::<2>().0.iter().zip(&weights) {
+                    for j in 0..3 {
+                        sums[j] += weight * (hi[j] - lo[j]);
+                    }
+                }
+                assert_eq!(weighted_differences(&mut rows, &weights, bind), sums);
+                assert_eq!(&rows[..expected.len()], expected.as_slice());
+            }
+        }
+    }
 
     #[test]
     fn fused_bind_compacts_multiple_chunks_in_order() {

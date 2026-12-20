@@ -55,8 +55,6 @@ kernels! {
         /// live complete rows. suffix holds four weights per high index, and
         /// there are tiles * tile_rows high indices. log_width is below 32.
         fn shift_q(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, suffix: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, gamma: F, gamma_sq: F, gamma_cu: F, gamma_fourth: F, partials: DevicePtrMut<F>);
-        /// Cover width * 4 columns and reduce all tiles into the first tile.
-        fn shift_q_reduce(width: u32, tiles: u32, partials: DevicePtrMut<F>);
         /// One block of whole warps per high index. Read live complete rows.
         /// eq holds width weights, and out holds five elements per block.
         fn shift_fold(slots: DevicePtr<u8>, ids: DevicePtr<u32>, tails: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
