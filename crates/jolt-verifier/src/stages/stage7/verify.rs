@@ -169,12 +169,7 @@ pub fn build_stage7_sumchecks<F: JoltField>(
     stage6_points: &Stage6bOutputPoints<F>,
     clear: Option<(&Stage4ClearOutput<F>, &Stage6bClearOutput<F>)>,
 ) -> Result<Stage7Sumchecks<F>, VerifierError> {
-    build_stage7_from_references(
-        hamming_dimensions,
-        schedule,
-        stage6_points,
-        #[cfg(not(feature = "akita"))]
-        clear.map(|(stage4, _)| stage4),
+    let program = ProgramReferences::project(
         clear.and_then(|(_, stage6)| stage6.bytecode_reduction_weights.as_ref()),
         clear.and_then(|(stage4, _)| {
             stage4
@@ -183,16 +178,54 @@ pub fn build_stage7_sumchecks<F: JoltField>(
                 .as_ref()
                 .map(|(point, _)| point.as_slice())
         }),
+    )?;
+    build_stage7_from_references(
+        hamming_dimensions,
+        schedule,
+        stage6_points,
+        #[cfg(not(feature = "akita"))]
+        |kind| {
+            clear.and_then(|(stage4, _)| {
+                advice_reference_point_from_upstream(&stage4.ram_val_check_init, kind)
+            })
+        },
+        program,
     )
+}
+
+pub(crate) struct ProgramReferences<'a, F: JoltField> {
+    bytecode_weights: &'a BytecodeReductionWeights<F>,
+    image_point: &'a [F],
+}
+
+impl<'a, F: JoltField> ProgramReferences<'a, F> {
+    pub(crate) fn project(
+        bytecode_weights: Option<&'a BytecodeReductionWeights<F>>,
+        image_point: Option<&'a [F]>,
+    ) -> Result<Option<Self>, VerifierError> {
+        match (bytecode_weights, image_point) {
+            (None, None) => Ok(None),
+            (Some(bytecode_weights), Some(image_point)) => Ok(Some(Self {
+                bytecode_weights,
+                image_point,
+            })),
+            (Some(_), None) => Err(VerifierError::MissingOpeningClaim {
+                id: program_image::ram_val_check_contribution_opening().into(),
+            }),
+            (None, Some(_)) => Err(VerifierError::StageClaimPublicInputFailed {
+                stage: JoltRelationId::BytecodeClaimReduction,
+                reason: "missing stage 6b bytecode reduction weights".to_string(),
+            }),
+        }
+    }
 }
 
 pub(crate) fn build_stage7_from_references<F: JoltField>(
     hamming_dimensions: HammingWeightClaimReductionDimensions,
     schedule: &PrecommittedSchedule,
     stage6_points: &Stage6bOutputPoints<F>,
-    #[cfg(not(feature = "akita"))] stage4: Option<&Stage4ClearOutput<F>>,
-    bytecode_weights: Option<&BytecodeReductionWeights<F>>,
-    program_image_point: Option<&[F]>,
+    #[cfg(not(feature = "akita"))] advice_reference: impl Fn(JoltAdviceKind) -> Option<Vec<F>>,
+    program: Option<ProgramReferences<'_, F>>,
 ) -> Result<Stage7Sumchecks<F>, VerifierError> {
     let booleanity_opening = stage6_points.booleanity_opening_point().ok_or(
         VerifierError::StageClaimPublicInputFailed {
@@ -217,15 +250,6 @@ pub(crate) fn build_stage7_from_references<F: JoltField>(
         booleanity_r_address.to_vec(),
         stage7_hamming_virtualization_address_points(hamming_dimensions, stage6_points)?,
     );
-
-    // The staged advice RAM address point from stage 4's RAM value-check (`None`
-    // in ZK), the clear-only reference the advice `FinalScale` term reads.
-    #[cfg(not(feature = "akita"))]
-    let advice_reference = |kind| {
-        stage4.and_then(|stage4| {
-            advice_reference_point_from_upstream(&stage4.ram_val_check_init, kind)
-        })
-    };
 
     Ok(Stage7Sumchecks {
         hamming_weight_claim_reduction: hamming,
@@ -262,7 +286,7 @@ pub(crate) fn build_stage7_from_references<F: JoltField>(
             |layout, cycle_phase_variables| {
                 BytecodeReductionAddressPhase::new(
                     layout,
-                    bytecode_weights.cloned(),
+                    program.as_ref().map(|refs| refs.bytecode_weights.clone()),
                     cycle_phase_variables,
                 )
             },
@@ -274,7 +298,7 @@ pub(crate) fn build_stage7_from_references<F: JoltField>(
             |layout, cycle_phase_variables| {
                 ProgramImageReductionAddressPhase::new(
                     layout,
-                    program_image_point.map(<[F]>::to_vec),
+                    program.as_ref().map(|refs| refs.image_point.to_vec()),
                     cycle_phase_variables,
                 )
             },
@@ -362,4 +386,29 @@ pub fn stage7_input_values_from_upstream<F: JoltField>(
             })
             .transpose()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BytecodeReductionWeights, JoltRelationId, ProgramReferences, VerifierError};
+    use jolt_field::Fr;
+
+    #[test]
+    fn rejects_incomplete_committed_program_references() {
+        let weights = BytecodeReductionWeights::<Fr> {
+            r_bc: vec![],
+            lane_weights: vec![],
+        };
+        assert!(matches!(
+            ProgramReferences::project(Some(&weights), None),
+            Err(VerifierError::MissingOpeningClaim { .. })
+        ));
+        assert!(matches!(
+            ProgramReferences::<Fr>::project(None, Some(&[])),
+            Err(VerifierError::StageClaimPublicInputFailed {
+                stage: JoltRelationId::BytecodeClaimReduction,
+                ..
+            })
+        ));
+    }
 }

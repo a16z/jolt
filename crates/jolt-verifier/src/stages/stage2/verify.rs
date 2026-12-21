@@ -56,6 +56,12 @@ struct ProductUniskipStep<F: JoltField, C> {
     verified: ProductUniskipVerified<F, C>,
 }
 
+pub(crate) struct ProductBindings<'a, F> {
+    pub(crate) tau_low: &'a [F],
+    pub(crate) tau_high: F,
+    pub(crate) challenge: F,
+}
+
 enum ProductUniskipVerified<F: JoltField, C> {
     Clear,
     Zk(uniskip::UniskipZk<F, C>),
@@ -113,9 +119,11 @@ where
     let sumchecks = build_stage2_batch(
         checked,
         raf_dimensions,
-        &uniskip.tau_low,
-        uniskip.tau_high,
-        uniskip.challenge,
+        ProductBindings {
+            tau_low: &uniskip.tau_low,
+            tau_high: uniskip.tau_high,
+            challenge: uniskip.challenge,
+        },
     )?;
 
     // Draw each relation's challenges in declaration order: the RAM read-write gamma, the
@@ -294,10 +302,9 @@ pub(crate) fn stage2_raf_dimensions(
 pub(crate) fn build_stage2_batch<F: JoltField>(
     checked: &CheckedInputs,
     raf_dimensions: RamRafEvaluationDimensions,
-    tau_low: &[F],
-    tau_high: F,
-    uniskip_challenge: F,
+    product: ProductBindings<'_, F>,
 ) -> Result<Stage2BatchSumchecks<F>, VerifierError> {
+    let tau_low = product.tau_low;
     let read_write_dimensions = raf_dimensions.read_write();
     let log_t = read_write_dimensions.log_t();
     let log_k = read_write_dimensions.log_k();
@@ -319,8 +326,8 @@ pub(crate) fn build_stage2_batch<F: JoltField>(
         ),
         product_remainder: ProductRemainder::new(
             product_dimensions,
-            uniskip_challenge,
-            tau_high,
+            product.challenge,
+            product.tau_high,
             tau_low.to_vec(),
         ),
         instruction_claim_reduction: InstructionClaimReduction::new(

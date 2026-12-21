@@ -115,9 +115,9 @@ fn cycle_symbolic_committed(dimensions: BytecodeReadRafDimensions) -> CycleSymbo
 
 /// The stage-6b bytecode read-RAF cycle phase, full-program mode.
 ///
-/// The bytecode table depends only on the address variables. Construction
-/// folds it once against `eq(r_address)`. The verifier combines that fold
-/// with the cycle factors when it evaluates the output expression.
+/// When the caller supplies rows, construction folds the bytecode table once
+/// against `eq(r_address)`. The verifier combines the fold with the cycle factors.
+/// The BlindFold verifier omits the rows and computes public values during lowering.
 #[derive(Clone)]
 pub struct BytecodeReadRaf<F: JoltField> {
     symbolic: CycleSymbolic,

@@ -18,7 +18,7 @@ use jolt_verifier::stages::pow::PowSite;
 
 use super::stage0::prove_stage0;
 use super::stage8::prove_stage8;
-use super::stages::{prove_stages, Stages};
+use super::stages::Stages;
 use super::witness::AdviceObject;
 use crate::boundary::finish_stage;
 use crate::{JoltProverPreprocessing, ProofMode, ProverConfig, ProverError};
@@ -47,7 +47,7 @@ where
     // exclusive), so the mode context carries nothing; the shared stage
     // recipes still thread it to mint their clear recorders.
     let mode = ProofMode::<VC>::new(None)?;
-    let stage0 = prove_stage0::<F, PCS, VC, T>(
+    let mut stage0 = prove_stage0::<F, PCS, VC, T>(
         &mut backend,
         preprocessing,
         config,
@@ -56,18 +56,7 @@ where
     )?;
     let log_t = config.trace_length.ilog2() as usize;
     finish_stage("stage0", log_t, backend.session(), &());
-    let checked = stage0.checked;
-    let mut transcript = stage0.transcript;
-
-    let stages = prove_stages(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        public_io,
-        preprocessing,
-        &mut transcript,
-    )?;
+    let stages = stage0.prove_stages(&mut backend, &mode, config, public_io, preprocessing)?;
     let mut pow_nonces = stages.nonces();
     let Stages {
         stage1,
@@ -80,7 +69,7 @@ where
         stage7,
     } = stages;
     let (joint_opening_proof, stage8_pow_nonce) = prove_stage8::<F, PCS, VC, T>(
-        &checked,
+        &stage0.checked,
         config,
         preprocessing,
         &stage0.commitment,
@@ -97,7 +86,7 @@ where
         &stage4.clear_output,
         &stage6b.clear_output,
         &stage7.clear_output,
-        &mut transcript,
+        &mut stage0.transcript,
     )?;
     finish_stage("stage8", log_t, backend.session(), &());
     backend.finish();
@@ -142,6 +131,6 @@ where
         rw_config: config.rw_config,
         one_hot_config: config.one_hot_config,
         trace_polynomial_order: config.trace_polynomial_order,
-        narg: transcript.narg_string().to_vec(),
+        narg: stage0.transcript.narg_string().to_vec(),
     })
 }
