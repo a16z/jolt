@@ -7,12 +7,6 @@ use std::borrow::BorrowMut;
 use common::jolt_device::JoltDevice;
 use jolt_crypto::VectorCommitment;
 use jolt_field::{CanonicalBytes, JoltField};
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use jolt_kernels::optimized::instruction_ra_virtualization::InstructionRaSeed;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use jolt_kernels::optimized::instruction_read_raf::InstructionReadRafSeed;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use jolt_kernels::optimized::BytecodePushforwardSeed;
 use jolt_openings::{
     CommitmentScheme, GroupBatchOpening, GroupCommitmentMetadata, GroupSetupMetadata,
     TransparentObjectSetup,
@@ -20,20 +14,13 @@ use jolt_openings::{
 use jolt_transcript::{Encoding, FieldTranscript, ProverInit, ProverState};
 use jolt_verifier::config::JoltProtocolConfig;
 use jolt_verifier::proof::{ClearProofClaims, JoltProof, JoltProofClaims, JoltStageProofs};
-use jolt_verifier::stages::pow::{PowSite, StagePowNonces};
+use jolt_verifier::stages::pow::PowSite;
 
 use super::stage0::prove_stage0;
 use super::stage8::prove_stage8;
+use super::stages::Stages;
 use super::witness::AdviceObject;
 use crate::boundary::finish_stage;
-use crate::stages::stage1::prove_stage1;
-use crate::stages::stage2::prove_stage2;
-use crate::stages::stage3::prove_stage3;
-use crate::stages::stage4::prove_stage4;
-use crate::stages::stage5::prove_stage5;
-use crate::stages::stage6a::prove_stage6a;
-use crate::stages::stage6b::prove_stage6b;
-use crate::stages::stage7::prove_stage7;
 use crate::{JoltProverPreprocessing, ProofMode, ProverConfig, ProverError};
 use jolt_kernels::{JoltBackend, KernelContext};
 
@@ -62,7 +49,7 @@ where
     let mode = ProofMode::<VC>::new(None)?;
     #[cfg(all(feature = "metal", target_os = "macos"))]
     backend.begin_metal_head_starts();
-    let stage0 = prove_stage0::<F, PCS, VC, T>(
+    let mut stage0 = prove_stage0::<F, PCS, VC, T>(
         &mut backend,
         preprocessing,
         config,
@@ -71,155 +58,22 @@ where
     )?;
     let log_t = config.trace_length.ilog2() as usize;
     finish_stage("stage0", log_t, backend.session(), &());
-    let checked = stage0.checked;
-    let mut transcript = stage0.transcript;
-
-    let stage1 = prove_stage1::<F, PCS, VC, T>(&mut backend, &mode, log_t, &mut transcript)?;
-    finish_stage("stage1", log_t, backend.session(), &stage1.clear_output);
-    let stage2 = prove_stage2::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        public_io,
-        &stage1.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage2", log_t, backend.session(), &stage2.clear_output);
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    backend.park(InstructionReadRafSeed {
-        reduction_point: stage2
-            .clear_output
-            .output_points
-            .instruction_claim_reduction_point()
-            .to_vec(),
-    });
-    let stage3 = prove_stage3::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        config,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage3", log_t, backend.session(), &stage3.clear_output);
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    let cycle_suffix = |p: &[F]| p.get(p.len().saturating_sub(log_t)..).map(<[F]>::to_vec);
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    {
-        let s2 = &stage2.clear_output.output_points;
-        backend.park(BytecodePushforwardSeed {
-            base: [
-                stage1
-                    .clear_output
-                    .cycle_binding()
-                    .map(|b| b.iter().rev().copied().collect()),
-                Some(s2.product_remainder_point().to_vec()),
-                Some(
-                    stage3
-                        .clear_output
-                        .output_points
-                        .shift_opening_point()
-                        .to_vec(),
-                ),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            weighted: cycle_suffix(s2.ram_read_write.inc()).into_iter().collect(),
-        });
-        backend.begin_metal_stage4_head_starts();
-    }
-    let stage4 = prove_stage4::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage2.clear_output,
-        &stage3.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage4", log_t, backend.session(), &stage4.clear_output);
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    {
-        let stage4_points = &stage4.clear_output.output_points;
-        let register_read_write = cycle_suffix(stage4_points.registers_read_write_point());
-        backend.park(BytecodePushforwardSeed {
-            base: register_read_write.clone().into_iter().collect(),
-            weighted: [
-                cycle_suffix(stage4_points.ram_val_check.ram_inc()),
-                register_read_write,
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        });
-    }
-    let stage5 = prove_stage5::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage2.clear_output,
-        &stage4.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage5", log_t, backend.session(), &stage5.clear_output);
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    backend.park(InstructionRaSeed {
-        address: stage5.clear_output.output_points.instruction_r_address(),
-        cycle: stage5
-            .clear_output
-            .output_points
-            .instruction_r_cycle()
-            .to_vec(),
-    });
-    let stage6a = prove_stage6a::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        &stage3.clear_output,
-        &stage4.clear_output,
-        &stage5.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage6a", log_t, backend.session(), &stage6a.clear_output);
-    let stage6b = prove_stage6b::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        &stage3.clear_output,
-        &stage4.clear_output,
-        &stage5.clear_output,
-        &stage6a.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage6b", log_t, backend.session(), &stage6b.clear_output);
-    let stage7 = prove_stage7::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage4.clear_output,
-        &stage6b.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage7", log_t, backend.session(), &stage7.clear_output);
+    let stages = stage0.prove_stages(&mut backend, &mode, config, public_io, preprocessing)?;
+    let mut pow_nonces = stages.nonces();
+    let Stages {
+        stage1,
+        stage2,
+        stage3,
+        stage4,
+        stage5,
+        stage6a,
+        stage6b,
+        stage7,
+    } = stages;
     let (joint_opening_proof, stage8_pow_nonce) =
         backend.open_and_finish(|session| -> Result<_, ProverError<F>> {
             let proof = prove_stage8::<F, PCS, VC, T>(
-                &checked,
+                &stage0.checked,
                 config,
                 preprocessing,
                 &stage0.commitment,
@@ -236,25 +90,13 @@ where
                 &stage4.clear_output,
                 &stage6b.clear_output,
                 &stage7.clear_output,
-                &mut transcript,
+                &mut stage0.transcript,
             )?;
             finish_stage("stage8", log_t, session, &());
             Ok(proof)
         })?;
 
-    let pow_nonces = StagePowNonces::from_iter([
-        (PowSite::Stage1Tau, stage1.tau_pow_nonce),
-        (PowSite::Stage1, stage1.pow_nonce),
-        (PowSite::Stage2TauHigh, stage2.tau_high_pow_nonce),
-        (PowSite::Stage2, stage2.pow_nonce),
-        (PowSite::Stage3, stage3.pow_nonce),
-        (PowSite::Stage4, stage4.pow_nonce),
-        (PowSite::Stage5, stage5.pow_nonce),
-        (PowSite::Stage6a, stage6a.pow_nonce),
-        (PowSite::Stage6b, stage6b.pow_nonce),
-        (PowSite::Stage7, stage7.pow_nonce),
-        (PowSite::Stage8, stage8_pow_nonce),
-    ]);
+    pow_nonces.set(PowSite::Stage8, stage8_pow_nonce);
 
     Ok(JoltProof {
         protocol: JoltProtocolConfig::for_zk(false),
@@ -294,6 +136,6 @@ where
         rw_config: config.rw_config,
         one_hot_config: config.one_hot_config,
         trace_polynomial_order: config.trace_polynomial_order,
-        narg: transcript.narg_string().to_vec(),
+        narg: stage0.transcript.narg_string().to_vec(),
     })
 }
