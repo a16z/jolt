@@ -1,8 +1,12 @@
-use ml_dsa::signature::{SignatureEncoding, Signer};
+use ml_dsa::signature::{Keypair, SignatureEncoding, Signer};
 use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Signature as Reference, SigningKey};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
-use super::{decode_signature, use_hint, Params, Signature, Q};
+use super::{
+    decode_signature, expand_public_key, expanded_key_len, use_hint, verify_expanded_plain,
+    verify_expanded_software, verify_plain, verify_software, Message, Params, Poly, Signature, Q,
+    ZERO,
+};
 
 /// `bytes` copied to an address that is `offset` past an 8-byte boundary, as
 /// the guest sees arguments borrowed from its input region.
@@ -216,4 +220,148 @@ fn use_hint_matches_fips_algorithms_for_every_residue() {
             }
         }
     }
+}
+
+/// A polynomial with coefficients drawn from `(-q, q)` when `signed`, else
+/// canonical.
+fn random_poly(rng: &mut StdRng, signed: bool) -> Poly {
+    let mut poly = ZERO;
+    for c in &mut poly.0 {
+        *c = if signed {
+            rng.gen_range(-Q + 1..Q)
+        } else {
+            rng.gen_range(0..Q)
+        };
+    }
+    poly
+}
+
+#[test]
+fn plain_shake_matches_rustcrypto() {
+    use super::{PlainShake, SoftShake, Squeeze, Xof};
+    fn check<const RATE: usize>(rng: &mut StdRng) {
+        for len in [0, 1, 7, 8, 9, RATE - 1, RATE, RATE + 1, 3 * RATE + 5] {
+            let data: Vec<u8> = (0..len).map(|_| rng.gen()).collect();
+            let split = if len == 0 { 0 } else { rng.gen_range(0..=len) };
+            let mut plain = PlainShake::<RATE>::default();
+            plain.absorb(&data[..split]);
+            plain.absorb(&data[split..]);
+            let mut soft = SoftShake::<RATE>::default();
+            soft.absorb(&data);
+            let (mut plain, mut soft) = (plain.finish(), soft.finish());
+            let lanes = plain.squeeze_lanes().to_vec();
+            assert_eq!(lanes, soft.squeeze_lanes(), "lanes, rate {RATE}, len {len}");
+            for out_len in [1, 13, RATE, 2 * RATE + 3] {
+                let mut a = vec![0; out_len];
+                let mut b = vec![0; out_len];
+                plain.squeeze(&mut a);
+                soft.squeeze(&mut b);
+                assert_eq!(a, b, "bytes, rate {RATE}, len {len}");
+            }
+        }
+    }
+    let mut rng = StdRng::seed_from_u64(1);
+    check::<168>(&mut rng);
+    check::<136>(&mut rng);
+}
+
+#[test]
+fn plain_arithmetic_matches_software() {
+    use super::{Backend, Plain, Software};
+    let mut rng = StdRng::seed_from_u64(2);
+    for _ in 0..50 {
+        let input = random_poly(&mut rng, true);
+        let (mut plain, mut soft) = (input, input);
+        Plain::ntt(&mut plain);
+        Software::ntt(&mut soft);
+        assert_eq!(plain.0, soft.0, "ntt");
+
+        let input = random_poly(&mut rng, false);
+        let (mut plain, mut soft) = (input, input);
+        Plain::inv_ntt(&mut plain);
+        Software::inv_ntt(&mut soft);
+        assert_eq!(plain.0, soft.0, "inv_ntt");
+
+        let products = rng.gen_range(1..=8);
+        let lhs: Vec<_> = (0..products)
+            .map(|_| random_poly(&mut rng, false))
+            .collect();
+        let rhs: Vec<_> = (0..products)
+            .map(|_| random_poly(&mut rng, false))
+            .collect();
+        let lhs: Vec<&Poly> = lhs.iter().collect();
+        let rhs: Vec<&Poly> = rhs.iter().collect();
+        let (mut plain, mut soft) = (ZERO, ZERO);
+        Plain::dot(&mut plain, &lhs, &rhs);
+        Software::dot(&mut soft, &lhs, &rhs);
+        assert_eq!(plain.0, soft.0, "dot");
+    }
+}
+
+fn assert_expanded_agrees<P: MlDsaParams>(level: u8, params: Params, seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let len = expanded_key_len(level).expect("known level");
+    let mut previous: Option<Vec<u8>> = None;
+    for key in 0..3u8 {
+        let signing_key = SigningKey::<P>::from_seed(&[key; 32].into());
+        let pk = signing_key.verifying_key().encode().to_vec();
+        let mut expanded = vec![0; len];
+        assert!(expand_public_key(level, &pk, &mut expanded));
+        assert!(!expand_public_key(level, &pk[1..], &mut expanded.clone()));
+        assert!(!expand_public_key(level, &pk, &mut expanded[1..].to_vec()));
+        let msg = [key, 7, 9];
+        let message = Message::Pure {
+            ctx: &[],
+            msg: &msg,
+        };
+        let valid = signing_key.sign(&msg).to_bytes().to_vec();
+        let check = |sig: &[u8], offset| {
+            let expected = verify_software(level, &pk, &message, sig);
+            let reference = Reference::<P>::try_from(sig).is_ok_and(|sig| {
+                signing_key
+                    .verifying_key()
+                    .verify_with_context(&msg, &[], &sig)
+            });
+            assert_eq!(expected, reference, "sig {}", hex::encode(sig));
+            assert_eq!(verify_plain(level, &pk, &message, sig), expected);
+            let (buffer, start) = misaligned(&expanded, offset);
+            let shifted = &buffer[start..start + len];
+            assert_eq!(
+                verify_expanded_software(level, shifted, &message, sig),
+                expected
+            );
+            assert_eq!(
+                verify_expanded_plain(level, shifted, &message, sig),
+                expected
+            );
+            expected
+        };
+        assert!(check(&valid, 0));
+        let mut invalid = valid.clone();
+        invalid[0] ^= 1;
+        assert!(!check(&invalid, 1));
+        for _ in 0..iterations(60) {
+            let mut sig = valid.clone();
+            mutate(&mut rng, &params, &mut sig);
+            check(&sig, rng.gen_range(0..8));
+        }
+        assert!(!verify_expanded_plain(
+            level,
+            &expanded[..len - 1],
+            &message,
+            &valid
+        ));
+        if let Some(other) = &previous {
+            assert!(!verify_expanded_plain(level, other, &message, &valid));
+        }
+        previous = Some(expanded);
+    }
+}
+
+#[test]
+fn expanded_key_verifies_like_the_encoded_key() {
+    assert_eq!(expanded_key_len(44), Some(20_544));
+    assert_expanded_agrees::<MlDsa44>(44, Params::ML_DSA_44, 440);
+    assert_expanded_agrees::<MlDsa65>(65, Params::ML_DSA_65, 650);
+    assert_expanded_agrees::<MlDsa87>(87, Params::ML_DSA_87, 870);
 }

@@ -95,6 +95,7 @@ members = [
   "examples/sha2-chain/guest",
   "examples/sha3-chain",
   "examples/sha3-chain/guest",
+  "examples/mdoc-verify/guest",
   "examples/mldsa-verify",
   "examples/mldsa-verify/guest",
   "examples/mldsa-verify/verifier",

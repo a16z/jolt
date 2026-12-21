@@ -1,11 +1,18 @@
 //! ML-DSA (FIPS 204) signature verification for all three parameter sets and
 //! every verification interface of the standard (ML-DSA.Verify with a context,
 //! HashML-DSA.Verify, ML-DSA.Verify_internal and external mu), written for the
-//! Jolt guest over two interchangeable backends: [`verify_software`]
-//! (RustCrypto SHAKE and a portable Montgomery NTT) and [`verify_inlines`]
-//! (SHAKE over the Keccak-f[1600] inline, plus the NTT256 and pointwise-dot
-//! inlines). Sampling, decoding and hints are shared, so the two cycle counts
-//! isolate what the inlines save.
+//! Jolt guest over three interchangeable backends: [`verify_software`]
+//! (RustCrypto SHAKE and a portable Montgomery NTT), [`verify_plain`] (no
+//! inlines, with SHAKE, the NTT and the dot product written for the guest)
+//! and [`verify_inlines`] (SHAKE over the Keccak-f[1600] inline, plus the
+//! NTT256 and pointwise-dot inlines). Sampling, decoding and hints are shared,
+//! so the cycle counts isolate what each backend saves.
+//!
+//! Verification reads the public key only through `tr = H(pk)`, the matrix
+//! `A_hat = ExpandA(rho)` and `NTT(-t1 * 2^d)`. A relying party that trusts the
+//! key can compute these once, natively, with [`expand_public_key`], and pass
+//! them to the guest, which then verifies with [`verify_expanded_plain`] or
+//! [`verify_expanded_inlines`] instead of sampling `A_hat` with SHAKE128.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -132,8 +139,15 @@ impl PreHash {
 /// `mu` (FIPS 204 Algorithms 2/4 and 7 line 6) for `message` under `pk`, or
 /// `None` when a context exceeds 255 bytes or an external `mu` is not 64
 /// bytes, both of which make verification return false.
-fn message_representative<B: Backend>(pk: &[u8], message: &Message<'_>) -> Option<[u8; 64]> {
-    let tr = || h64::<B>(&[pk]);
+fn message_representative<B: Backend>(key: Key<'_>, message: &Message<'_>) -> Option<[u8; 64]> {
+    let tr = || match key {
+        Key::Encoded(pk) => h64::<B>(&[pk]),
+        Key::Expanded(expanded) => {
+            let mut tr = [0; 64];
+            tr.copy_from_slice(&expanded[..64]);
+            tr
+        }
+    };
     match *message {
         Message::Pure { ctx, msg } => {
             let ctx_len = u8::try_from(ctx.len()).ok()?;
@@ -226,6 +240,11 @@ impl Params {
         32 + self.k * 320
     }
 
+    /// Length of [`expand_public_key`]'s output.
+    const fn expanded_len(&self) -> usize {
+        64 + (self.k * self.l + self.k) * POLY_BYTES
+    }
+
     fn sig_len(&self) -> usize {
         self.c_tilde_bytes + self.l * 32 * self.z_bits() as usize + self.omega + self.k
     }
@@ -237,8 +256,8 @@ struct Poly([i32; N]);
 
 const ZERO: Poly = Poly([0; N]);
 
-// `Poly::pairs`, `lanes_as_bytes` and `BitReader` reinterpret little-endian
-// lanes as smaller words.
+// `Poly::pairs` and `lanes_as_bytes` reinterpret little-endian lanes as
+// smaller words.
 const _: () = assert!(cfg!(target_endian = "little"));
 
 impl Poly {
@@ -255,7 +274,23 @@ impl Poly {
         // SAFETY: as in `pairs`, with the exclusive borrow carried over.
         unsafe { &mut *(self as *mut Poly).cast::<[u64; N / 2]>() }
     }
+
+    /// The coefficients as little-endian `i32` words.
+    fn as_bytes(&self) -> &[u8; POLY_BYTES] {
+        // SAFETY: as in `pairs`; `u8` has no alignment requirement.
+        unsafe { &*(self as *const Poly).cast::<[u8; POLY_BYTES]>() }
+    }
+
+    /// Overwrites the coefficients with little-endian `i32` words, copied
+    /// with one `memcpy` whatever the alignment of `bytes`.
+    fn load(&mut self, bytes: &[u8]) {
+        // SAFETY: as in `as_bytes`, with the exclusive borrow carried over;
+        // every bit pattern is a valid `i32`.
+        unsafe { &mut *(self as *mut Poly).cast::<[u8; POLY_BYTES]>() }.copy_from_slice(bytes);
+    }
 }
+
+const POLY_BYTES: usize = 4 * N;
 
 fn pair(lo: i32, hi: i32) -> u64 {
     u64::from(lo as u32) | (u64::from(hi as u32) << 32)
@@ -264,68 +299,36 @@ fn pair(lo: i32, hi: i32) -> u64 {
 fn lanes_as_bytes(lanes: &[u64]) -> &[u8] {
     // SAFETY: `u8` has no alignment or validity requirement, the length is
     // the lanes' byte length, and the borrow is carried over.
-    unsafe { core::slice::from_raw_parts(lanes.as_ptr().cast(), 8 * lanes.len()) }
+    unsafe { core::slice::from_raw_parts(lanes.as_ptr().cast(), core::mem::size_of_val(lanes)) }
 }
 
-/// Little-endian bit fields of at most 32 bits, read a doubleword at a time
-/// over the slice's aligned middle (FIPS 204 BitUnpack/SimpleBitUnpack order).
-/// Reading past the end yields zero bits; callers size fields exactly.
-struct BitReader<'a> {
-    head: &'a [u8],
-    lanes: &'a [u64],
-    tail: &'a [u8],
-    high_half: Option<u32>,
-    acc: u64,
-    filled: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        // SAFETY: every bit pattern is a valid `u64`.
-        let (head, lanes, tail) = unsafe { bytes.align_to::<u64>() };
-        Self {
-            head,
-            lanes,
-            tail,
-            high_half: None,
-            acc: 0,
-            filled: 0,
+/// Four little-endian `BITS`-bit fields per `GROUP = BITS / 2` bytes, in
+/// the bit order of FIPS 204 SimpleBitPack and BitPack. Each group is read
+/// with byte loads and constant shifts, which suits the guest better than a
+/// general bit reader.
+fn unpack4<const BITS: u32, const GROUP: usize>(
+    bytes: &[u8],
+) -> impl Iterator<Item = [u32; 4]> + '_ {
+    const { assert!(4 * BITS as usize == 8 * GROUP && GROUP <= 16 && 3 * BITS < 64) };
+    let mask = (1u64 << BITS) - 1;
+    bytes.as_chunks::<GROUP>().0.iter().map(move |group| {
+        let (low, high) = group.split_at(GROUP.min(8));
+        let mut lo = 0u64;
+        for (i, &byte) in low.iter().enumerate() {
+            lo |= u64::from(byte) << (8 * i);
         }
-    }
-
-    /// Appends at least 8 bits; `filled` stays below 64 because reads take at
-    /// most 32 bits and refill only while `filled < 32`.
-    fn refill(&mut self) {
-        if let Some((&byte, rest)) = self.head.split_first() {
-            self.head = rest;
-            self.acc |= u64::from(byte) << self.filled;
-            self.filled += 8;
-        } else if let Some(half) = self.high_half.take() {
-            self.acc |= u64::from(half) << self.filled;
-            self.filled += 32;
-        } else if let Some((&lane, rest)) = self.lanes.split_first() {
-            self.lanes = rest;
-            self.acc |= u64::from(lane as u32) << self.filled;
-            self.high_half = Some((lane >> 32) as u32);
-            self.filled += 32;
-        } else {
-            if let Some((&byte, rest)) = self.tail.split_first() {
-                self.tail = rest;
-                self.acc |= u64::from(byte) << self.filled;
-            }
-            self.filled += 8;
+        let mut hi = 0u64;
+        for (i, &byte) in high.iter().enumerate() {
+            hi |= u64::from(byte) << (8 * i);
         }
-    }
-
-    fn read(&mut self, bits: u32) -> u32 {
-        while self.filled < bits {
-            self.refill();
-        }
-        let value = (self.acc & ((1 << bits) - 1)) as u32;
-        self.acc >>= bits;
-        self.filled -= bits;
-        value
-    }
+        [
+            lo & mask,
+            (lo >> BITS) & mask,
+            (lo >> (2 * BITS)) & mask,
+            ((lo >> (3 * BITS)) | (hi << (64 - 3 * BITS))) & mask,
+        ]
+        .map(|value| value as u32)
+    })
 }
 
 /// Packs `bits`-wide values into little-endian lanes (FIPS 204 SimpleBitPack
@@ -506,6 +509,308 @@ impl Backend for Software {
     }
 }
 
+/// Plain Rust written for the guest's costs, with no inlines: the SHAKE
+/// sponge of the Keccak inline crate over [`keccak_f1600_plain`], NTT layers
+/// that load and store two coefficients per doubleword, and a dot product
+/// over doublewords. It performs the same arithmetic as [`Software`] in the
+/// same order, so the two backends produce the same words.
+struct Plain;
+
+/// Keccak-f[1600] round constants.
+const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808a,
+    0x8000000080008000,
+    0x000000000000808b,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008a,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000a,
+    0x000000008000808b,
+    0x800000000000008b,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800a,
+    0x800000008000000a,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+];
+
+/// Keccak-f[1600] in plain Rust, with each round written out lane by lane so
+/// that the compiler keeps the lanes in registers and the rotation amounts
+/// are constants. `keccak` 0.2.2, which `sha3` and `shake` use here, runs
+/// each round as loops over lane indices instead.
+fn keccak_f1600_plain(state: &mut [u64; 25]) {
+    let mut a = *state;
+    for rc in KECCAK_RC {
+        let c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
+        let c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
+        let c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
+        let c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
+        let c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
+        let d0 = c4 ^ c1.rotate_left(1);
+        let d1 = c0 ^ c2.rotate_left(1);
+        let d2 = c1 ^ c3.rotate_left(1);
+        let d3 = c2 ^ c4.rotate_left(1);
+        let d4 = c3 ^ c0.rotate_left(1);
+        let b0 = a[0] ^ d0;
+        let b1 = (a[6] ^ d1).rotate_left(44);
+        let b2 = (a[12] ^ d2).rotate_left(43);
+        let b3 = (a[18] ^ d3).rotate_left(21);
+        let b4 = (a[24] ^ d4).rotate_left(14);
+        let b5 = (a[3] ^ d3).rotate_left(28);
+        let b6 = (a[9] ^ d4).rotate_left(20);
+        let b7 = (a[10] ^ d0).rotate_left(3);
+        let b8 = (a[16] ^ d1).rotate_left(45);
+        let b9 = (a[22] ^ d2).rotate_left(61);
+        let b10 = (a[1] ^ d1).rotate_left(1);
+        let b11 = (a[7] ^ d2).rotate_left(6);
+        let b12 = (a[13] ^ d3).rotate_left(25);
+        let b13 = (a[19] ^ d4).rotate_left(8);
+        let b14 = (a[20] ^ d0).rotate_left(18);
+        let b15 = (a[4] ^ d4).rotate_left(27);
+        let b16 = (a[5] ^ d0).rotate_left(36);
+        let b17 = (a[11] ^ d1).rotate_left(10);
+        let b18 = (a[17] ^ d2).rotate_left(15);
+        let b19 = (a[23] ^ d3).rotate_left(56);
+        let b20 = (a[2] ^ d2).rotate_left(62);
+        let b21 = (a[8] ^ d3).rotate_left(55);
+        let b22 = (a[14] ^ d4).rotate_left(39);
+        let b23 = (a[15] ^ d0).rotate_left(41);
+        let b24 = (a[21] ^ d1).rotate_left(2);
+        a[0] = b0 ^ (!b1 & b2);
+        a[1] = b1 ^ (!b2 & b3);
+        a[2] = b2 ^ (!b3 & b4);
+        a[3] = b3 ^ (!b4 & b0);
+        a[4] = b4 ^ (!b0 & b1);
+        a[5] = b5 ^ (!b6 & b7);
+        a[6] = b6 ^ (!b7 & b8);
+        a[7] = b7 ^ (!b8 & b9);
+        a[8] = b8 ^ (!b9 & b5);
+        a[9] = b9 ^ (!b5 & b6);
+        a[10] = b10 ^ (!b11 & b12);
+        a[11] = b11 ^ (!b12 & b13);
+        a[12] = b12 ^ (!b13 & b14);
+        a[13] = b13 ^ (!b14 & b10);
+        a[14] = b14 ^ (!b10 & b11);
+        a[15] = b15 ^ (!b16 & b17);
+        a[16] = b16 ^ (!b17 & b18);
+        a[17] = b17 ^ (!b18 & b19);
+        a[18] = b18 ^ (!b19 & b15);
+        a[19] = b19 ^ (!b15 & b16);
+        a[20] = b20 ^ (!b21 & b22);
+        a[21] = b21 ^ (!b22 & b23);
+        a[22] = b22 ^ (!b23 & b24);
+        a[23] = b23 ^ (!b24 & b20);
+        a[24] = b24 ^ (!b20 & b21);
+        a[0] ^= rc;
+    }
+    *state = a;
+}
+
+/// Absorbing SHAKE state over [`keccak_f1600_plain`], the sponge of
+/// `jolt_inlines_keccak256::Shake`.
+struct PlainShake<const RATE: usize> {
+    state: [u64; 25],
+    offset: usize,
+}
+
+/// Squeezing state returned by [`Xof::finish`] on a [`PlainShake`].
+struct PlainShakeReader<const RATE: usize> {
+    state: [u64; 25],
+    offset: usize,
+}
+
+impl<const RATE: usize> Default for PlainShake<RATE> {
+    fn default() -> Self {
+        const { assert!(RATE > 0 && RATE < 200 && RATE.is_multiple_of(8)) };
+        Self {
+            state: [0; 25],
+            offset: 0,
+        }
+    }
+}
+
+impl<const RATE: usize> Xof for PlainShake<RATE> {
+    type Reader = PlainShakeReader<RATE>;
+
+    fn absorb(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let aligned = self.offset.is_multiple_of(8);
+            if let Some((lane, rest)) = data.split_first_chunk::<8>().filter(|_| aligned) {
+                self.state[self.offset / 8] ^= u64::from_le_bytes(*lane);
+                self.offset += 8;
+                data = rest;
+            } else if let Some((&byte, rest)) = data.split_first() {
+                self.state[self.offset / 8] ^= u64::from(byte) << (8 * (self.offset % 8));
+                self.offset += 1;
+                data = rest;
+            }
+            if self.offset == RATE {
+                keccak_f1600_plain(&mut self.state);
+                self.offset = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Self::Reader {
+        self.state[self.offset / 8] ^= 0x1f << (8 * (self.offset % 8));
+        self.state[(RATE - 1) / 8] ^= 0x80 << (8 * ((RATE - 1) % 8));
+        keccak_f1600_plain(&mut self.state);
+        PlainShakeReader {
+            state: self.state,
+            offset: 0,
+        }
+    }
+}
+
+impl<const RATE: usize> Squeeze for PlainShakeReader<RATE> {
+    fn squeeze(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            if self.offset == RATE {
+                keccak_f1600_plain(&mut self.state);
+                self.offset = 0;
+            }
+            let lane = self.state[self.offset / 8].to_le_bytes();
+            let start = self.offset % 8;
+            let count = (8 - start).min(RATE - self.offset).min(out.len());
+            let (head, rest) = out.split_at_mut(count);
+            head.copy_from_slice(&lane[start..start + count]);
+            self.offset += count;
+            out = rest;
+        }
+    }
+
+    fn squeeze_lanes(&mut self) -> &[u64] {
+        assert!(
+            self.offset == 0 || self.offset == RATE,
+            "squeeze_lanes requires a block boundary"
+        );
+        if self.offset == RATE {
+            keccak_f1600_plain(&mut self.state);
+        }
+        self.offset = RATE;
+        &self.state[..RATE / 8]
+    }
+}
+
+/// The low and high coefficients of a [`Poly::pairs`] word.
+fn halves(pair: u64) -> (i32, i32) {
+    (pair as i32, (pair >> 32) as i32)
+}
+
+fn mont_mul(zeta: i64, a: i32) -> i32 {
+    montgomery_reduce(zeta * i64::from(a))
+}
+
+impl Backend for Plain {
+    type Shake128 = PlainShake<168>;
+    type Shake256 = PlainShake<136>;
+
+    /// [`Software::ntt`] over pairs. Down to distance 2 a butterfly pair
+    /// spans two words; at distance 1 each word holds one butterfly, and the
+    /// final scaling runs in the same pass.
+    fn ntt(a: &mut Poly) {
+        let pairs = a.pairs_mut();
+        let mut k = 0;
+        // `len` counts coefficients, so a block of `2 * len` of them is
+        // `len` words.
+        let mut len = N / 2;
+        while len > 1 {
+            for block in pairs.chunks_exact_mut(len) {
+                k += 1;
+                let zeta = i64::from(TABLE.zetas[k]);
+                let (top, bottom) = block.split_at_mut(len / 2);
+                for (x, y) in top.iter_mut().zip(bottom) {
+                    let (x0, x1) = halves(*x);
+                    let (y0, y1) = halves(*y);
+                    let t0 = mont_mul(zeta, y0);
+                    let t1 = mont_mul(zeta, y1);
+                    *y = pair(x0 - t0, x1 - t1);
+                    *x = pair(x0 + t0, x1 + t1);
+                }
+            }
+            len >>= 1;
+        }
+        let scale = i64::from(TABLE.forward_scale);
+        for word in pairs.iter_mut() {
+            k += 1;
+            let (a0, a1) = halves(*word);
+            let t = mont_mul(i64::from(TABLE.zetas[k]), a1);
+            *word = pair(
+                caddq(mont_mul(scale, a0 + t)),
+                caddq(mont_mul(scale, a0 - t)),
+            );
+        }
+    }
+
+    /// [`Software::inv_ntt`] over pairs, with the final scaling in the pass
+    /// of the last layer.
+    fn inv_ntt(a: &mut Poly) {
+        let pairs = a.pairs_mut();
+        let mut k = N;
+        for word in pairs.iter_mut() {
+            k -= 1;
+            let (a0, a1) = halves(*word);
+            *word = pair(a0 + a1, mont_mul(i64::from(TABLE.zetas[k]), a1 - a0));
+        }
+        let mut len = 2;
+        while len < N / 2 {
+            for block in pairs.chunks_exact_mut(len) {
+                k -= 1;
+                let zeta = i64::from(TABLE.zetas[k]);
+                let (top, bottom) = block.split_at_mut(len / 2);
+                for (x, y) in top.iter_mut().zip(bottom) {
+                    let (x0, x1) = halves(*x);
+                    let (y0, y1) = halves(*y);
+                    *x = pair(x0 + y0, x1 + y1);
+                    *y = pair(mont_mul(zeta, y0 - x0), mont_mul(zeta, y1 - x1));
+                }
+            }
+            len <<= 1;
+        }
+        let zeta = i64::from(TABLE.zetas[k - 1]);
+        let scale = i64::from(TABLE.inverse_scale);
+        let (top, bottom) = pairs.split_at_mut(N / 4);
+        for (x, y) in top.iter_mut().zip(bottom) {
+            let (x0, x1) = halves(*x);
+            let (y0, y1) = halves(*y);
+            *x = pair(
+                caddq(mont_mul(scale, x0 + y0)),
+                caddq(mont_mul(scale, x1 + y1)),
+            );
+            *y = pair(
+                caddq(mont_mul(scale, mont_mul(zeta, y0 - x0))),
+                caddq(mont_mul(scale, mont_mul(zeta, y1 - x1))),
+            );
+        }
+    }
+
+    fn dot(acc: &mut Poly, lhs: &[&Poly], rhs: &[&Poly]) {
+        for (i, out) in acc.pairs_mut().iter_mut().enumerate() {
+            let (mut sum0, mut sum1) = (0i64, 0i64);
+            for (a, b) in lhs.iter().zip(rhs) {
+                let (a0, a1) = halves(a.pairs()[i]);
+                let (b0, b1) = halves(b.pairs()[i]);
+                sum0 += i64::from(a0) * i64::from(b0);
+                sum1 += i64::from(a1) * i64::from(b1);
+            }
+            *out = pair(
+                caddq(montgomery_reduce(sum0)),
+                caddq(montgomery_reduce(sum1)),
+            );
+        }
+    }
+}
+
 struct Inlines;
 
 #[repr(align(8))]
@@ -680,6 +985,58 @@ fn use_hint(a: i32, hint: bool, gamma2: i32) -> i32 {
     }
 }
 
+/// The public key as verification reads it.
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    /// The encoded key `rho || t1` (FIPS 204 pkEncode); verification samples
+    /// `A_hat` and transforms `t1` itself.
+    Encoded(&'a [u8]),
+    /// The output of [`expand_public_key`].
+    Expanded(&'a [u8]),
+}
+
+impl Key<'_> {
+    fn len_ok(&self, params: &Params) -> bool {
+        match *self {
+            Key::Encoded(pk) => pk.len() == params.pk_len(),
+            Key::Expanded(expanded) => expanded.len() == params.expanded_len(),
+        }
+    }
+}
+
+/// `NTT(-t1 * 2^d)` of one 320-byte row of the encoded `t1`. The input
+/// `-(t1 * 2^d)` lies in `(-q, 0]`, inside the NTT's input domain.
+fn t1_row_ntt<B: Backend>(t1_enc: &[u8], out: &mut Poly) {
+    let pairs = out.pairs_mut().as_chunks_mut::<2>().0;
+    for (pairs, values) in pairs.iter_mut().zip(unpack4::<10, 5>(t1_enc)) {
+        let [a, b, c, d] = values.map(|t1| -((t1 as i32) << D));
+        *pairs = [pair(a, b), pair(c, d)];
+    }
+    B::ntt(out);
+}
+
+/// Unpacks one polynomial of `z` (FIPS 204 BitUnpack with `a = gamma1 - 1`,
+/// `b = gamma1`) and reports whether every coefficient satisfies
+/// `|z| < gamma1 - beta`.
+fn unpack_z<const BITS: u32, const GROUP: usize>(
+    bytes: &[u8],
+    poly: &mut Poly,
+    gamma1: i32,
+    bound: u32,
+) -> bool {
+    let mut in_range = true;
+    let pairs = poly.pairs_mut().as_chunks_mut::<2>().0;
+    for (pairs, values) in pairs.iter_mut().zip(unpack4::<BITS, GROUP>(bytes)) {
+        let [a, b, c, d] = values.map(|value| gamma1 - value as i32);
+        in_range &= (a.unsigned_abs() < bound)
+            & (b.unsigned_abs() < bound)
+            & (c.unsigned_abs() < bound)
+            & (d.unsigned_abs() < bound);
+        *pairs = [pair(a, b), pair(c, d)];
+    }
+    in_range
+}
+
 /// A decoded signature whose hint is well formed and whose `z` satisfies the
 /// verifier's bound.
 struct Signature<'a> {
@@ -704,20 +1061,18 @@ fn decode_signature<'a>(params: &Params, sig: &'a [u8]) -> Option<Signature<'a>>
     let hint_ends = hint_rows(hint_bytes, params)?;
     let gamma1 = 1 << params.gamma1_bits;
     let bound = (gamma1 - params.beta) as u32;
-    let bits = params.z_bits();
     let mut z = [ZERO; MAX_L];
     let mut in_range = true;
     for (poly, bytes) in z[..params.l]
         .iter_mut()
         .zip(z_bytes.chunks_exact(z_poly_bytes))
     {
-        let mut reader = BitReader::new(bytes);
-        for out in poly.pairs_mut() {
-            let lo = gamma1 - reader.read(bits) as i32;
-            let hi = gamma1 - reader.read(bits) as i32;
-            in_range &= lo.unsigned_abs() < bound && hi.unsigned_abs() < bound;
-            *out = pair(lo, hi);
-        }
+        // FIPS 204 sets gamma1 to 2^17 (ML-DSA-44) or 2^19 (ML-DSA-65, -87).
+        in_range &= if params.gamma1_bits == 17 {
+            unpack_z::<18, 9>(bytes, poly, gamma1, bound)
+        } else {
+            unpack_z::<20, 10>(bytes, poly, gamma1, bound)
+        };
     }
     in_range.then_some(Signature {
         c_tilde,
@@ -727,17 +1082,17 @@ fn decode_signature<'a>(params: &Params, sig: &'a [u8]) -> Option<Signature<'a>>
     })
 }
 
-/// FIPS 204 verification of `sig` on `message` under `pk` (Algorithm 8 after
-/// the interface's `M'` formatting). `A_hat` is generated one row at a time,
-/// so the working set is `l + 3` polynomials rather than the `k * l` matrix.
-fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
-    if pk.len() != params.pk_len() {
+/// FIPS 204 verification of `sig` on `message` under `key` (Algorithm 8
+/// after the interface's `M'` formatting). `A_hat` is generated or loaded one
+/// row at a time, so the working set is `l + 3` polynomials rather than the
+/// `k * l` matrix.
+fn verify<B: Backend>(params: &Params, key: Key<'_>, message: &Message<'_>, sig: &[u8]) -> bool {
+    if !key.len_ok(params) {
         return false;
     }
-    let l = params.l;
+    let (k, l) = (params.k, params.l);
 
     start_cycle_tracking("decode_and_hash");
-    let (rho, t1_bytes) = pk.split_at(32);
     let Some(Signature {
         c_tilde,
         mut z,
@@ -748,7 +1103,7 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
         end_cycle_tracking("decode_and_hash");
         return false;
     };
-    let Some(mu) = message_representative::<B>(pk, message) else {
+    let Some(mu) = message_representative::<B>(key, message) else {
         end_cycle_tracking("decode_and_hash");
         return false;
     };
@@ -775,23 +1130,34 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
     let mut a_row = [ZERO; MAX_L];
     let mut neg_t1_hat = ZERO;
     let mut w = ZERO;
-    for (r, t1_enc) in t1_bytes.as_chunks::<320>().0.iter().enumerate() {
+    for r in 0..k {
         start_cycle_tracking("expand_a_row");
-        for (s, poly) in a_row[..l].iter_mut().enumerate() {
-            rej_ntt_poly::<B>(rho, s as u8, r as u8, poly);
+        match key {
+            Key::Encoded(pk) => {
+                for (s, poly) in a_row[..l].iter_mut().enumerate() {
+                    rej_ntt_poly::<B>(&pk[..32], s as u8, r as u8, poly);
+                }
+            }
+            Key::Expanded(expanded) => {
+                let row = &expanded[64 + r * l * POLY_BYTES..];
+                for (poly, bytes) in a_row[..l].iter_mut().zip(row.as_chunks::<POLY_BYTES>().0) {
+                    poly.load(bytes);
+                }
+            }
         }
         end_cycle_tracking("expand_a_row");
 
         start_cycle_tracking("row_arithmetic");
-        // -(t1 * 2^d) lies in (-q, 0], inside the NTT's input domain, so
-        // A_hat * z_hat + c_hat * (-t1_hat * 2^d) is one dot product.
-        let mut reader = BitReader::new(t1_enc);
-        for out in neg_t1_hat.pairs_mut() {
-            let lo = -((reader.read(10) as i32) << D);
-            let hi = -((reader.read(10) as i32) << D);
-            *out = pair(lo, hi);
+        // A_hat * z_hat + c_hat * NTT(-t1 * 2^d) is one dot product.
+        match key {
+            Key::Encoded(pk) => {
+                t1_row_ntt::<B>(&pk[32 + 320 * r..32 + 320 * (r + 1)], &mut neg_t1_hat)
+            }
+            Key::Expanded(expanded) => {
+                let at = 64 + (k * l + r) * POLY_BYTES;
+                neg_t1_hat.load(&expanded[at..at + POLY_BYTES]);
+            }
         }
-        B::ntt(&mut neg_t1_hat);
         let mut lhs = [&ZERO; MAX_L + 1];
         let mut rhs = [&ZERO; MAX_L + 1];
         for j in 0..l {
@@ -805,22 +1171,28 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
         end_cycle_tracking("row_arithmetic");
 
         start_cycle_tracking("use_hint_row");
+        // UseHint without a hint is HighBits, and a row's hint indices are
+        // strictly increasing (`hint_rows` rejects any other order), so the
+        // loop takes the hint branch only at the next hinted index.
         let hint_end = hint_ends[r];
-        let mut hinted = [0u64; N / 64];
-        for &i in &hint_indices[hint_start..hint_end] {
-            hinted[usize::from(i) / 64] |= 1 << (i % 64);
-        }
+        let mut hints = hint_indices[hint_start..hint_end].iter();
+        let mut next = hints.next().map_or(N, |&j| usize::from(j));
         hint_start = hint_end;
         for (i, &coefficients) in w.pairs().iter().enumerate() {
-            for (half, a) in [
-                (0, coefficients as u32 as i32),
-                (1, (coefficients >> 32) as i32),
-            ] {
-                let index = 2 * i + half;
-                let hint = (hinted[index / 64] >> (index % 64)) & 1 == 1;
-                let w1 = use_hint(a, hint, params.gamma2);
-                packer.push(w1 as u64, bits);
+            let (lo, hi) = halves(coefficients);
+            let mut w1_lo = high_bits(lo, params.gamma2);
+            let mut w1_hi = high_bits(hi, params.gamma2);
+            if next < 2 * i + 2 {
+                if next == 2 * i {
+                    w1_lo = use_hint(lo, true, params.gamma2);
+                    next = hints.next().map_or(N, |&j| usize::from(j));
+                }
+                if next == 2 * i + 1 {
+                    w1_hi = use_hint(hi, true, params.gamma2);
+                    next = hints.next().map_or(N, |&j| usize::from(j));
+                }
             }
+            packer.push(w1_lo as u64 | ((w1_hi as u64) << bits), 2 * bits);
         }
         end_cycle_tracking("use_hint_row");
     }
@@ -838,13 +1210,102 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
 /// Verifies `sig` on `message` under `pk` for ML-DSA-`level` (44, 65 or 87)
 /// with the portable backend; any other `level` verifies false.
 pub fn verify_software(level: u8, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
-    Params::from_level(level).is_some_and(|params| verify::<Software>(&params, pk, message, sig))
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Software>(&params, Key::Encoded(pk), message, sig))
+}
+
+/// [`verify_software`] with the [`Plain`] backend: no inlines, with SHAKE,
+/// the NTT and the dot product written for the guest.
+pub fn verify_plain(level: u8, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Plain>(&params, Key::Encoded(pk), message, sig))
 }
 
 /// [`verify_software`] with the inline backend. Off RISC-V the inlines run
 /// their portable models; the Keccak inline needs its `host` feature there.
 pub fn verify_inlines(level: u8, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
-    Params::from_level(level).is_some_and(|params| verify::<Inlines>(&params, pk, message, sig))
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Inlines>(&params, Key::Encoded(pk), message, sig))
+}
+
+/// Size of the public issuer key in the ML-DSA-44 presentation guest.
+pub const MLDSA44_EXPANDED_KEY_BYTES: usize = Params::ML_DSA_44.expanded_len();
+
+/// Length of [`expand_public_key`]'s output for ML-DSA-`level`, or `None`
+/// for an unknown level. ML-DSA-44 gives 20,544 bytes.
+pub fn expanded_key_len(level: u8) -> Option<usize> {
+    Params::from_level(level).map(|params| params.expanded_len())
+}
+
+/// Writes the parts of ML-DSA-`level` verification that depend only on the
+/// public key `pk` to `out`: `tr = H(pk, 64)`, then `A_hat = ExpandA(rho)`
+/// row by row, then `NTT(-t1 * 2^d)` row by row, each polynomial as 256
+/// canonical coefficients in little-endian `i32` words. Returns false, and
+/// leaves `out` unspecified, when the level is unknown or a length is wrong.
+///
+/// This runs natively, for a relying party that trusts `pk`. The guest takes
+/// the result as public input and trusts it: an expanded key that did not
+/// come from this function describes no valid key, so the relying party must
+/// compute it from the key itself rather than accept it from the prover.
+pub fn expand_public_key(level: u8, pk: &[u8], out: &mut [u8]) -> bool {
+    let Some(params) = Params::from_level(level) else {
+        return false;
+    };
+    if pk.len() != params.pk_len() || out.len() != params.expanded_len() {
+        return false;
+    }
+    let (tr, polys) = out.split_at_mut(64);
+    tr.copy_from_slice(&h64::<Software>(&[pk]));
+    let (a_hat, t1_hat) = polys.split_at_mut(params.k * params.l * POLY_BYTES);
+    let mut poly = ZERO;
+    for (i, bytes) in a_hat.as_chunks_mut::<POLY_BYTES>().0.iter_mut().enumerate() {
+        let (r, s) = (i / params.l, i % params.l);
+        rej_ntt_poly::<Software>(&pk[..32], s as u8, r as u8, &mut poly);
+        *bytes = *poly.as_bytes();
+    }
+    for (t1_enc, bytes) in pk[32..]
+        .as_chunks::<320>()
+        .0
+        .iter()
+        .zip(t1_hat.as_chunks_mut::<POLY_BYTES>().0)
+    {
+        t1_row_ntt::<Software>(t1_enc, &mut poly);
+        *bytes = *poly.as_bytes();
+    }
+    true
+}
+
+/// [`verify_software`] against an expanded key from [`expand_public_key`].
+pub fn verify_expanded_software(
+    level: u8,
+    expanded: &[u8],
+    message: &Message<'_>,
+    sig: &[u8],
+) -> bool {
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Software>(&params, Key::Expanded(expanded), message, sig))
+}
+
+/// [`verify_plain`] against an expanded key from [`expand_public_key`].
+pub fn verify_expanded_plain(
+    level: u8,
+    expanded: &[u8],
+    message: &Message<'_>,
+    sig: &[u8],
+) -> bool {
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Plain>(&params, Key::Expanded(expanded), message, sig))
+}
+
+/// [`verify_inlines`] against an expanded key from [`expand_public_key`].
+pub fn verify_expanded_inlines(
+    level: u8,
+    expanded: &[u8],
+    message: &Message<'_>,
+    sig: &[u8],
+) -> bool {
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Inlines>(&params, Key::Expanded(expanded), message, sig))
 }
 
 #[cfg(test)]

@@ -4194,6 +4194,8 @@ dependencies = [
  "jolt-field",
  "jolt-host",
  "jolt-inlines-keccak256",
+ "jolt-inlines-ntt",
+ "jolt-inlines-p256",
  "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
  "jolt-kernels",
@@ -4210,6 +4212,9 @@ dependencies = [
  "jolt-verifier",
  "jolt-witness",
  "jolt-zk",
+ "ml-dsa",
+ "mldsa-verifier",
+ "p256",
  "postcard",
  "rand_core 0.6.4",
  "rayon",
@@ -4679,6 +4684,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdoc-verify-guest"
+version = "0.1.0"
+dependencies = [
+ "jolt-inlines-p256",
+ "jolt-inlines-sha2",
+ "jolt-sdk",
+ "mldsa-verifier",
+ "serde",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4817,6 +4834,7 @@ dependencies = [
  "jolt-inlines-ntt",
  "jolt-sdk",
  "ml-dsa",
+ "mldsa-verifier",
  "mldsa-verify-guest",
  "rand 0.8.7",
  "serde",

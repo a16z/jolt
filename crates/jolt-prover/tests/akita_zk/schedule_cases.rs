@@ -108,6 +108,33 @@ fn cuts_for(trace_length: usize, cuts: &[u32]) -> Vec<u32> {
     }
 }
 
+/// Each mDOC guest needs its own advice rows outside the packaged bundle.
+/// See `examples/mdoc-verify/README.md` for the collection and generation steps.
+#[test]
+#[ignore = "offline input for gen_zk_schedules"]
+fn collect_mdoc_zk_schedule_cases() {
+    let path =
+        env::var_os("JOLT_ZK_SCHEDULE_CASES").expect("destination for public schedule inputs");
+    let cuts = schedule_cuts();
+    super::support::with_zk_stack(move || {
+        let schedules = super::clear_schedules();
+        let workload = env::var("JOLT_BENCH_WORKLOAD").unwrap_or_else(|_| "mdoc".into());
+        let run = super::mdoc::workload(&workload);
+        let config = config(&run);
+        let mut cases = Vec::new();
+        for group in [ZkScheduleGroup::OneHotK16, ZkScheduleGroup::OneHotK256] {
+            for cut in cuts_for(config.trace_length, &cuts) {
+                cases.push(collect(&schedules, &run, config, group, cut, false));
+            }
+        }
+        fs::write(
+            path,
+            serde_json::to_vec(&cases).expect("serialize public shapes"),
+        )
+        .expect("record public shapes");
+    });
+}
+
 fn collect(
     schedules: &Arc<AkitaScheduleArtifacts>,
     run: &PreparedGuest,

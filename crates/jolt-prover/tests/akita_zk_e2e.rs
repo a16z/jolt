@@ -1,6 +1,5 @@
 #![cfg(all(
     feature = "akita",
-    feature = "zk",
     feature = "prover-fixtures",
     not(feature = "field-inline")
 ))]
@@ -11,42 +10,57 @@
 
 mod support;
 
+extern crate jolt_inlines_keccak256;
+extern crate jolt_inlines_ntt;
+extern crate jolt_inlines_p256;
 extern crate jolt_inlines_sha2;
 
+#[path = "akita_zk/benchmark.rs"]
+mod benchmark;
+#[path = "akita_zk/mdoc.rs"]
+mod mdoc;
+#[cfg(feature = "zk")]
 #[path = "akita_zk/schedule_cases.rs"]
 mod schedule_cases;
+#[cfg(feature = "zk")]
 #[path = "akita_zk/tail.rs"]
 mod tail;
 
 use std::sync::Arc;
 
-use akita_params::zk::AkitaZkConfig;
 use common::jolt_device::JoltDevice;
-use jolt_akita::{
-    zk::{AkitaZkScheduleArtifacts, AkitaZkVerifierSetup, CompletionMode, DEFAULT_CUT_LEVEL},
-    AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme,
-};
-use jolt_field::One;
+use jolt_akita::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme};
 use jolt_prover::{
     akita::{
         self,
-        preprocessing::{
-            preprocess_full_with_advice, AkitaProverPreprocessing, AkitaVc,
-            AkitaVerifierPreprocessing,
-        },
-        witness::AdviceObject,
-        zk::{self, AkitaZkFinalGroup, AkitaZkJoltProof, AkitaZkOpening, AkitaZkSetup},
+        preprocessing::{preprocess_full_with_advice, AkitaProverPreprocessing, AkitaVc},
     },
     JoltBackend, PreprocessingError, ProverConfig,
 };
 use jolt_transcript::{Keccak, ProverState};
-use jolt_verifier::{
-    stages::zk::akita_zk::{AkitaZkContext, PadSchedule},
-    JoltProof, ProofTranscriptConfig, VerifierError, ZkConfig,
-};
-use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, JoltWitnessPlane, TraceBackend};
-use rand_core::OsRng;
+use jolt_verifier::JoltProof;
+use jolt_witness::{JoltVmWitnessConfig, JoltWitnessPlane};
 use support::{GuestCase, PreparedGuest};
+
+#[cfg(feature = "zk")]
+use {
+    akita_params::zk::AkitaZkConfig,
+    jolt_akita::zk::{
+        AkitaZkScheduleArtifacts, AkitaZkVerifierSetup, CompletionMode, DEFAULT_CUT_LEVEL,
+    },
+    jolt_field::One,
+    jolt_prover::{
+        akita::preprocessing::AkitaVerifierPreprocessing,
+        akita::witness::AdviceObject,
+        akita::zk::{self, AkitaZkFinalGroup, AkitaZkJoltProof, AkitaZkOpening, AkitaZkSetup},
+    },
+    jolt_verifier::{
+        stages::zk::akita_zk::{AkitaZkContext, PadSchedule},
+        ProofTranscriptConfig, VerifierError, ZkConfig,
+    },
+    jolt_witness::{JoltVmWitnessInputs, TraceBackend},
+    rand_core::OsRng,
+};
 
 fn prepare(name: &'static str, inputs: Vec<u8>, output: Vec<u8>) -> PreparedGuest {
     support::prepare(&GuestCase {
@@ -158,12 +172,26 @@ fn prove_clear(
 
 /// The cut level to prove at, from `JOLT_ZK_CUT`; the bundle must hold rows
 /// at that cut level.
+#[cfg(feature = "zk")]
 fn schedule_cut() -> u32 {
     std::env::var("JOLT_ZK_CUT").map_or(DEFAULT_CUT_LEVEL, |cut| {
         cut.parse().expect("integer cut level")
     })
 }
 
+#[cfg(feature = "zk")]
+fn completion_mode() -> CompletionMode {
+    use std::env::VarError;
+
+    match std::env::var("JOLT_ZK_OFFLOAD_TAIL").as_deref() {
+        Ok("1") => Some(CompletionMode::Offload),
+        Ok("0") | Err(VarError::NotPresent) => Some(CompletionMode::Direct),
+        _ => None,
+    }
+    .expect("JOLT_ZK_OFFLOAD_TAIL must be 0 or 1")
+}
+
+#[cfg(feature = "zk")]
 fn schedule_bundle(config: &ProverConfig) -> (AkitaZkFinalGroup, Arc<AkitaZkScheduleArtifacts>) {
     let group = match config.one_hot_config.committed_chunk_bits() {
         4 => AkitaZkFinalGroup::OneHotK16,
@@ -172,21 +200,24 @@ fn schedule_bundle(config: &ProverConfig) -> (AkitaZkFinalGroup, Arc<AkitaZkSche
     };
     let config = AkitaZkConfig::new(schedule_cut(), 7, 256).expect("Akita ZK configuration");
     let artifacts =
-        AkitaZkScheduleArtifacts::shared_from_default_directory(config, CompletionMode::Direct)
+        AkitaZkScheduleArtifacts::shared_from_default_directory(config, completion_mode())
             .expect("Akita ZK artifacts");
     (group, artifacts)
 }
 
+#[cfg(feature = "zk")]
 fn setup(config: &ProverConfig) -> AkitaZkSetup {
     let (group, artifacts) = schedule_bundle(config);
     AkitaZkSetup::from_zk_schedule_artifacts(group, artifacts)
 }
 
+#[cfg(feature = "zk")]
 fn verifier_setup(config: &ProverConfig) -> AkitaZkVerifierSetup {
     let (group, artifacts) = schedule_bundle(config);
     AkitaZkVerifierSetup::from_zk_schedule_artifacts(group, artifacts)
 }
 
+#[cfg(feature = "zk")]
 fn prepare_verifier(
     preprocessing: &AkitaVerifierPreprocessing,
     setup: &AkitaZkVerifierSetup,
@@ -207,6 +238,7 @@ fn prepare_verifier(
     )
 }
 
+#[cfg(feature = "zk")]
 fn preprocess_akita_zk(
     run: &PreparedGuest,
     config: &ProverConfig,
@@ -223,6 +255,7 @@ fn preprocess_akita_zk(
     .expect("Akita ZK prover preprocessing")
 }
 
+#[cfg(feature = "zk")]
 fn prove(
     run: PreparedGuest,
     preprocessing: &AkitaProverPreprocessing,
@@ -249,6 +282,7 @@ fn prove(
     (proof, io)
 }
 
+#[cfg(feature = "zk")]
 #[test]
 fn akita_zk_verifier_rejects_clear_payload() {
     use jolt_transcript::VerifierState;
@@ -286,6 +320,7 @@ fn akita_zk_verifier_rejects_clear_payload() {
     ));
 }
 
+#[cfg(feature = "zk")]
 #[test]
 fn akita_zk_muldiv_rejects_tampering() {
     support::with_zk_stack(|| {
@@ -409,6 +444,7 @@ fn akita_zk_muldiv_rejects_tampering() {
     });
 }
 
+#[cfg(feature = "zk")]
 fn advice(low: u64) -> PreparedGuest {
     let high = 0x1020_3040_5060_7080u64;
     support::prepare(&GuestCase {
@@ -420,6 +456,7 @@ fn advice(low: u64) -> PreparedGuest {
     })
 }
 
+#[cfg(feature = "zk")]
 #[test]
 fn akita_zk_private_advice_marginals() {
     use jolt_field::CanonicalBytes;
@@ -506,6 +543,7 @@ fn akita_zk_private_advice_marginals() {
     });
 }
 
+#[cfg(feature = "zk")]
 fn committed_advice() -> PreparedGuest {
     let encode = |value: u64| postcard::to_stdvec(&value).expect("encode guest data");
     support::prepare(&GuestCase {
@@ -517,6 +555,7 @@ fn committed_advice() -> PreparedGuest {
     })
 }
 
+#[cfg(feature = "zk")]
 #[test]
 fn akita_zk_committed_program_and_trusted_advice() {
     support::with_zk_stack(|| {
