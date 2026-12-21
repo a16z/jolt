@@ -131,14 +131,8 @@ let JOLT_FP64_MUL_X86_64_BMI2_CORRECT = time prove
    `if val(sum_s12:int64) = 0 /\ carry_s14
     then val(sum_s11:int64) else val(sum_s14:int64)` THEN
   CONJ_TAC THENL
-   [SUBGOAL_THEN `sum_s12:int64 = word 0 \/ sum_s12 = word 1` MP_TAC THENL
-     [REWRITE_TAC[GSYM VAL_EQ] THEN CONV_TAC WORD_REDUCE_CONV THEN
-      USE_THEN "reduced_bound" MP_TAC THEN EXPAND_TAC "t" THEN
-      REWRITE_TAC[jolt_fp64_p] THEN CONV_TAC NUM_REDUCE_CONV THEN ARITH_TAC;
-      ALL_TAC] THEN
-    DISCH_THEN(DISJ_CASES_THEN SUBST1_TAC) THEN
-    BOOL_CASES_TAC `carry_s14:bool` THEN CONV_TAC WORD_REDUCE_CONV THEN
-    REWRITE_TAC[];
+   [BOOL_CASES_TAC `val(sum_s12:int64) = 0` THEN
+    BOOL_CASES_TAC `carry_s14:bool` THEN REWRITE_TAC[];
     MP_TAC(SPECL
      [`val(sum_s12:int64)`; `val(sum_s11:int64)`;
       `val(sum_s14:int64)`; `~carry_s14`] JOLT_FP64_FINAL_REDUCTION) THEN
