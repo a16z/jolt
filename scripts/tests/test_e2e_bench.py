@@ -363,7 +363,9 @@ class BuildCacheTests(unittest.TestCase):
             'Cargo.lock': 'version = 3\n[[package]]\nname = "fixture"\nversion = "0.0.0"\n',
             'crates/jolt-prover/Cargo.toml': '[features]\nprofiling = []\n[dependencies]\n',
             'crates/jolt-prover/src/profile.rs': 'fn fixture() {}\n',
-            'crates/jolt-akita/schedules/fixture.aks': 'owned schedule fixture',
+            'crates/jolt-akita/schedules/fixture.aks': 'direct schedule',
+            'crates/jolt-akita/schedules/offload/fixture.aks': 'offloaded schedule',
+            'crates/jolt-akita/schedules/whiteout-cases.json': '[]',
             'scripts/bench/run.py': SCRIPT.read_text(),
             'scripts/bench/calibration.py': Path(bench.calibration.__file__).read_text(),
         }
@@ -390,6 +392,9 @@ class BuildCacheTests(unittest.TestCase):
         original_logged = bench.logged
 
         def capture(argv, cwd=None, env=None):
+            if argv[0] in ('cc', 'ld', 'ldd'):
+                self.assertEqual(argv[1:], ['--version'])
+                return f'{argv[0]} fixture'
             if argv[0] == 'rustc':
                 if '--print' in argv:
                     return 'target_feature="sse2"'
@@ -449,6 +454,16 @@ class BuildCacheTests(unittest.TestCase):
             manifest = bench.build(args)
         self.assertEqual(manifest['status'], 'complete', manifest['reason'])
         return manifest, json.loads((args.out / 'preparation.json').read_text())
+
+    def test_planned_schedules_match_clear_bundle_across_modes(self):
+        from scripts.tests.test_e2e_ci import ci
+
+        manifest, _ = self.build('schedules')
+        with patch.object(ci, 'bench', bench):
+            planned = ci.planned_schedules(self.revision)
+        self.assertEqual(planned, manifest['akita_schedules'])
+        direct = self.workspace / 'crates/jolt-akita/schedules/fixture.aks'
+        self.assertEqual(planned, [{'path': 'akita-schedules/fixture.aks', 'sha256': bench.sha256(direct)}])
 
     def test_checkout_cleanup_preserves_independent_cached_source_and_target(self):
         original, _ = self.build('original')
