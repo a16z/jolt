@@ -141,14 +141,12 @@ impl<const D: usize> OneHotNtt<D> {
         match self.rows {
             16 => self.transform_fixed::<16>(shifts, out),
             32 => self.transform_fixed::<32>(shifts, out),
-            64 => self.transform_fixed::<64>(shifts, out),
-            128 => self.transform_fixed::<128>(shifts, out),
             _ => self.transform_dynamic(shifts, out),
         }
     }
 
     fn transform_fixed<const ROWS: usize>(&self, shifts: &[usize], out: &mut [MontCoeff<i32>; D]) {
-        let window = self.window;
+        let window = D / ROWS;
         let mut lanes = [0u32; D];
         let (lane_chunks, _) = lanes.as_chunks_mut::<ROWS>();
         let (term_chunks, _) = self.row_terms.as_chunks::<ROWS>();

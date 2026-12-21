@@ -21,6 +21,12 @@ const MAX_DIGIT: usize = (1 << DIGIT_BITS) - 1;
 const COLUMN_TILE: usize = 4;
 type NttRing<const D: usize> = CyclotomicCrtNtt<i32, 1, D>;
 
+pub(super) enum NttDispatch {
+    Disabled,
+    AnyEligible,
+    Parallel { full_blocks: usize, parts: usize },
+}
+
 pub(super) struct PreparedNttCommit<'a, const D: usize> {
     params: CrtNttParamSet<i32, 1, D>,
     lut: DigitMontLut<i32, 1>,
@@ -37,9 +43,11 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
         source: &TraceOneHotColumn,
         plan: CommitInnerPlan,
         a_rows: &'a [&'a [CyclotomicRing<AkitaField, D>]],
+        dispatch: NttDispatch,
     ) -> Option<Self> {
         let k = source.one_hot_k;
-        if k >= D
+        if matches!(dispatch, NttDispatch::Disabled)
+            || k >= D
             || !D.is_multiple_of(k)
             || plan.n_a == 0
             || a_rows.len() != plan.n_a
@@ -67,6 +75,14 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
         let max_ntt_positions = max_raw.min(wide_positions) / dot_batch * dot_batch;
         if max_ntt_positions == 0 {
             return None;
+        }
+        if let NttDispatch::Parallel { full_blocks, parts } = dispatch {
+            // Alignment can leave too few tasks to amortize key preparation.
+            // Count only full batches in complete blocks.
+            let aligned_parts = parts.min(plan.num_positions_per_block / max_ntt_positions);
+            if full_blocks * aligned_parts < rayon::current_num_threads() {
+                return None;
+            }
         }
         let max_accumulated_positions = wide_positions / max_ntt_positions * max_ntt_positions;
 

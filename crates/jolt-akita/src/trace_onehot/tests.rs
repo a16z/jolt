@@ -23,7 +23,7 @@ use rayon::ThreadPoolBuilder;
 
 use super::commit::commit_columns;
 use super::digit_windows::{flush_digit_accumulators, DigitWindows};
-use super::ntt_commit::PreparedNttCommit;
+use super::ntt_commit::{NttDispatch, PreparedNttCommit};
 use super::source::TraceOneHotColumnBatchView;
 use super::traversal::trace_block_task_schedule;
 use crate::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams};
@@ -1116,7 +1116,8 @@ fn limb_ntt_commit_preserves_signed_convolution_across_flushes() {
     }));
     let matrix = vec![a; POSITIONS];
     let a_rows = [matrix.as_slice()];
-    let prepared = PreparedNttCommit::new(&columns[0], plan, &a_rows).unwrap();
+    let prepared =
+        PreparedNttCommit::new(&columns[0], plan, &a_rows, NttDispatch::AnyEligible).unwrap();
     let wide = AkitaWideRing::<D>::from_ring(&a);
     let mut dense = AkitaWideRing::<D>::zero();
     for row in 0..D / K {
@@ -1236,7 +1237,7 @@ fn check_ntt_commit<const D: usize>(k: usize, n_a: usize) {
         })
         .collect();
     let a_rows = matrix.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let prepared = PreparedNttCommit::new(source, plan, &a_rows).unwrap();
+    let prepared = PreparedNttCommit::new(source, plan, &a_rows, NttDispatch::AnyEligible).unwrap();
     for rings in [0..POSITIONS, 3..prefix.div_ceil(rows_per_ring)] {
         let actual = prepared.commit_part(source, 0, rings.clone()).unwrap();
         let mut windows = DigitWindows::new();
