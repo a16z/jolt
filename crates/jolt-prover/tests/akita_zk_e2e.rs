@@ -35,7 +35,7 @@ use jolt_prover::{
         self,
         preprocessing::{preprocess_full_with_advice, AkitaProverPreprocessing, AkitaVc},
     },
-    JoltBackend, PreprocessingError, ProverConfig,
+    JoltBackend, ProverConfig,
 };
 use jolt_transcript::{Keccak, ProverState};
 use jolt_verifier::JoltProof;
@@ -53,6 +53,7 @@ use {
         akita::preprocessing::AkitaVerifierPreprocessing,
         akita::witness::AdviceObject,
         akita::zk::{self, AkitaZkFinalGroup, AkitaZkJoltProof, AkitaZkOpening, AkitaZkSetup},
+        PreprocessingError,
     },
     jolt_verifier::{
         stages::zk::akita_zk::{AkitaZkContext, PadSchedule},
