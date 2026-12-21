@@ -237,6 +237,38 @@ where
         + BorrowMut<VerifierState<'a, PCS::Sponge>>
         + Into<VerifierState<'a, PCS::Sponge>>,
 {
+    verify_akita_observed::<F, PCS, VC, T>(
+        preprocessing,
+        public_io,
+        proof,
+        trusted_advice_commitment,
+        context,
+        |_| {},
+    )
+}
+
+/// Reports completed Akita verification phases to a profiler.
+#[cfg(feature = "akita")]
+pub fn verify_akita_observed<'a, F, PCS, VC, T>(
+    preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
+    public_io: &JoltDevice,
+    proof: &'a JoltProof<PCS, VC>,
+    trusted_advice_commitment: Option<&PCS::Output>,
+    context: &mut PCS::VerificationContext<'_>,
+    mut observe: impl FnMut(&'static str),
+) -> Result<(), VerifierError>
+where
+    F: JoltField + Encoding,
+    PCS: VerifierGroupBatchOpening<Field = F>,
+    PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
+    PCS::VerifierSetup: OneHotTraceSetupMetadata,
+    VC: VectorCommitment<Field = F>,
+    VC::Output: Copy + Encoding,
+    T: FieldTranscript<F>
+        + VerifierInit<'a>
+        + BorrowMut<VerifierState<'a, PCS::Sponge>>
+        + Into<VerifierState<'a, PCS::Sponge>>,
+{
     let (checked, mut transcript) = validate_and_seed_transcript(
         preprocessing,
         public_io,
@@ -255,6 +287,7 @@ where
         JoltRelationId::InstructionReadRaf,
     )?;
 
+    observe("preamble");
     let stage1 = stage1::verify(&checked, proof, &mut transcript)?;
     let stage2 = stage2::verify(&checked, proof, &mut transcript, &stage1)?;
     let stage3 = stage3::verify(&checked, proof, &mut transcript, &stage1, &stage2)?;
@@ -307,6 +340,7 @@ where
         &stage4,
         &stage6b,
     )?;
+    observe("stages_1_to_7");
     // Akita writes its argument into the same string; its end-of-proof check
     // is the whole proof's.
     let pending = stage8::verify(
@@ -322,7 +356,9 @@ where
         context,
     )?;
 
-    PCS::check_eof(pending, transcript.into()).map_err(|_| VerifierError::NargNotConsumed)
+    PCS::check_eof(pending, transcript.into()).map_err(|_| VerifierError::NargNotConsumed)?;
+    observe("stage8");
+    Ok(())
 }
 
 /// The session every Jolt transcript is bound to: a fixed 32-byte tag.
@@ -354,6 +390,8 @@ impl Encoding for JoltStatement<'_> {
         word(match protocol.zk {
             ZkConfig::Transparent => 0,
             ZkConfig::BlindFold => 1,
+            #[cfg(all(feature = "akita", feature = "zk"))]
+            ZkConfig::Whiteout => 2,
         });
         word(match protocol.commitment {
             CommitmentConfig::Homomorphic => 0,
@@ -421,6 +459,13 @@ where
     T: Transcript,
 {
     validate_proof_config(&JOLT_VERIFIER_CONFIG, proof.protocol)?;
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    if JOLT_VERIFIER_CONFIG.zk == ZkConfig::Whiteout {
+        return Err(VerifierError::ProtocolAxisUnimplemented {
+            axis: "zero knowledge",
+            pending: "Whiteout proofs must use verify_akita_zk",
+        });
+    }
     validate_proof_consistency(proof, JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold)?;
     let checked = validate_inputs(
         preprocessing,
@@ -538,27 +583,7 @@ where
         });
     }
 
-    validate_trace_length(trace_length, program.max_padded_trace_length())?;
-
-    let min_ram_k = compute_min_ram_k(
-        program.min_bytecode_address(),
-        program.program_image_len_words(),
-        memory_layout,
-    )
-    .map_err(|error| VerifierError::InvalidMemoryLayout {
-        reason: error.to_string(),
-    })?;
-    let max_ram_k =
-        compute_max_ram_k(memory_layout).map_err(|error| VerifierError::InvalidMemoryLayout {
-            reason: error.to_string(),
-        })?;
-    if !ram_k.is_power_of_two() || ram_k < min_ram_k || ram_k > max_ram_k {
-        return Err(VerifierError::InvalidRamK {
-            got: ram_k,
-            min: min_ram_k,
-            max: max_ram_k,
-        });
-    }
+    validate_domain_sizes(program, trace_length, ram_k)?;
 
     validate_program_profile(program)?;
     program.validate_entry_row()?;
@@ -930,17 +955,20 @@ pub fn absorb_transcript_commitments<C, T>(
 /// The proof's structural parameters in the [`JoltStatement`]. The modular
 /// prover builds it from its configuration, before it has a finished
 /// [`JoltProof`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProofTranscriptConfig {
     pub rw_config: JoltReadWriteConfig,
     pub one_hot_config: JoltOneHotConfig,
     pub trace_polynomial_order: TracePolynomialOrder,
 }
 
-fn validate_trace_length(
+/// Check the padded trace and RAM domains before deriving opening dimensions.
+pub fn validate_domain_sizes<PCS: VerifierCommitmentScheme>(
+    program: &ProgramPreprocessing<PCS>,
     trace_length: usize,
-    max_padded_trace_length: usize,
+    ram_k: usize,
 ) -> Result<(), VerifierError> {
+    let max_padded_trace_length = program.max_padded_trace_length();
     if !trace_length.is_power_of_two()
         || trace_length < MIN_PADDED_TRACE_LENGTH
         || trace_length > max_padded_trace_length
@@ -951,6 +979,27 @@ fn validate_trace_length(
             max: max_padded_trace_length,
         });
     }
+    let memory_layout = program.memory_layout();
+    let min_ram_k = compute_min_ram_k(
+        program.min_bytecode_address(),
+        program.program_image_len_words(),
+        memory_layout,
+    )
+    .map_err(|error| VerifierError::InvalidMemoryLayout {
+        reason: error.to_string(),
+    })?;
+    let max_ram_k =
+        compute_max_ram_k(memory_layout).map_err(|error| VerifierError::InvalidMemoryLayout {
+            reason: error.to_string(),
+        })?;
+    if !ram_k.is_power_of_two() || ram_k < min_ram_k || ram_k > max_ram_k {
+        return Err(VerifierError::InvalidRamK {
+            got: ram_k,
+            min: min_ram_k,
+            max: max_ram_k,
+        });
+    }
+
     Ok(())
 }
 
@@ -1028,30 +1077,7 @@ where
         });
     }
 
-    validate_trace_length(
-        trace_length,
-        preprocessing.program.max_padded_trace_length(),
-    )?;
-
-    let min_ram_k = compute_min_ram_k(
-        preprocessing.program.min_bytecode_address(),
-        preprocessing.program.program_image_len_words(),
-        memory_layout,
-    )
-    .map_err(|error| VerifierError::InvalidMemoryLayout {
-        reason: error.to_string(),
-    })?;
-    let max_ram_k =
-        compute_max_ram_k(memory_layout).map_err(|error| VerifierError::InvalidMemoryLayout {
-            reason: error.to_string(),
-        })?;
-    if !ram_k.is_power_of_two() || ram_k < min_ram_k || ram_k > max_ram_k {
-        return Err(VerifierError::InvalidRamK {
-            got: ram_k,
-            min: min_ram_k,
-            max: max_ram_k,
-        });
-    }
+    validate_domain_sizes(&preprocessing.program, trace_length, ram_k)?;
 
     let vc_capacity = if zk {
         Some(validate_zk_vector_commitment_setup::<PCS, VC>(
@@ -1158,7 +1184,7 @@ where
         reason = "field-inline selects composed claim and opening types"
     )
 )]
-mod tests {
+pub(super) mod tests {
     use bincode::error::DecodeError;
     use jolt_claims::protocols::jolt::relations::booleanity::BooleanityOutputClaims;
     use postcard::Error as PostcardError;
@@ -1295,17 +1321,6 @@ mod tests {
         }
         let is_zk = JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold;
         let mut proof = proof_with_zk(is_zk, if is_zk { zk_claims() } else { clear_claims() });
-        #[cfg(feature = "field-inline")]
-        {
-            let matching_io = JoltDevice {
-                memory_layout: preprocessing.program.memory_layout().clone(),
-                ..JoltDevice::default()
-            };
-            assert!(matches!(
-                validate_inputs(&preprocessing, &matching_io, &proof, false),
-                Err(VerifierError::InvalidFieldInlineBytecode { .. })
-            ));
-        }
         proof.protocol.zk = if is_zk {
             ZkConfig::Transparent
         } else {
@@ -1320,10 +1335,21 @@ mod tests {
         ));
         proof.protocol = JOLT_VERIFIER_CONFIG;
         proof.stages.stage1_sumcheck_proof = sumcheck_proof(!is_zk);
-        assert!(matches!(
+        let result =
             validate_and_seed_transcript(&preprocessing, &public_io, &proof, None, |statement| {
                 verifier_transcript::<Keccak>(&JOLT_SESSION, statement, &[])
-            }),
+            });
+        #[cfg(all(feature = "akita", feature = "zk"))]
+        assert!(matches!(
+            result,
+            Err(VerifierError::ProtocolAxisUnimplemented {
+                axis: "zero knowledge",
+                ..
+            })
+        ));
+        #[cfg(not(all(feature = "akita", feature = "zk")))]
+        assert!(matches!(
+            result,
             Err(VerifierError::ExpectedClearProof {
                 field: "stage1_sumcheck_proof"
             } | VerifierError::ExpectedCommittedProof {
@@ -1378,6 +1404,8 @@ mod tests {
             |index: usize| u64::from_le_bytes(honest[8 * index..8 * index + 8].try_into().unwrap());
         assert_eq!(honest.len(), 20 * 8 + 32 + 2 * 16);
         assert_eq!(word(0), u64::from(is_zk), "zk is the first word");
+        #[cfg(all(feature = "akita", feature = "zk"))]
+        assert!(encode(|checked, _| checked.zk = true).starts_with(&2u64.to_le_bytes()));
         assert_eq!(word(19), 0, "no advice is present");
         assert_eq!(&honest[160..192], &checked.preprocessing_digest);
         assert_eq!(
@@ -1768,7 +1796,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     #[test]
     fn validate_inputs_rejects_missing_zk_vector_commitment_setup() {
         let mut preprocessing = test_preprocessing();
@@ -1785,7 +1813,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     #[test]
     fn validate_inputs_rejects_small_zk_vector_commitment_setup() {
         let mut preprocessing = test_preprocessing();
@@ -1803,6 +1831,52 @@ mod tests {
             validate_inputs(&preprocessing, &public_io, &proof, false),
             Err(VerifierError::InvalidVectorCommitmentCapacity { got: 1, .. })
         ));
+    }
+
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    #[test]
+    fn akita_zk_admits_preprocessing_without_blindfold_generators() {
+        use jolt_transcript::{verifier_transcript, Keccak};
+
+        let mut preprocessing = test_preprocessing();
+        let public_io = JoltDevice {
+            memory_layout: preprocessing.program.memory_layout().clone(),
+            ..JoltDevice::default()
+        };
+        let proof = proof_with_zk(true, zk_claims());
+        for setup in [
+            None,
+            Some(PedersenSetup::new(
+                vec![Bn254G1::default()],
+                Bn254G1::default(),
+            )),
+        ] {
+            preprocessing.vc_setup = setup;
+            let checked = validate_inputs(&preprocessing, &public_io, &proof, false);
+            assert!(
+                matches!(
+                    checked,
+                    Ok(CheckedInputs {
+                        vc_capacity: None,
+                        ..
+                    })
+                ),
+                "{checked:?}"
+            );
+            assert!(matches!(
+                validate_and_seed_transcript(
+                    &preprocessing,
+                    &public_io,
+                    &proof,
+                    None,
+                    |statement| { verifier_transcript::<Keccak>(&JOLT_SESSION, statement, &[]) }
+                ),
+                Err(VerifierError::ProtocolAxisUnimplemented {
+                    axis: "zero knowledge",
+                    pending: "Whiteout proofs must use verify_akita_zk"
+                })
+            ));
+        }
     }
 
     fn proof_with_zk(is_zk: bool, claims: TestClaims) -> TestProof {
@@ -2131,7 +2205,7 @@ mod tests {
     }
 
     #[expect(clippy::expect_used, reason = "test fixture")]
-    fn test_preprocessing() -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
+    pub(crate) fn test_program() -> JoltProgramPreprocessing {
         let entry_row = JoltInstructionRow {
             instruction_kind: JoltInstructionKind::ADDI,
             address: usize::try_from(RAM_START_ADDRESS).expect("RAM start fits usize"),
@@ -2142,7 +2216,7 @@ mod tests {
             },
             ..JoltInstructionRow::default()
         };
-        let program = JoltProgramPreprocessing::new(
+        JoltProgramPreprocessing::new(
             vec![entry_row],
             Vec::new(),
             test_memory_layout(),
@@ -2150,7 +2224,12 @@ mod tests {
             MIN_PADDED_TRACE_LENGTH,
             JOLT_VERIFIER_INSTRUCTION_PROFILE,
         )
-        .expect("test program");
+        .expect("test program")
+    }
+
+    #[expect(clippy::expect_used, reason = "test fixture")]
+    fn test_preprocessing() -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
+        let program = test_program();
         #[cfg(feature = "zk")]
         let vc_setup = Some(PedersenSetup::new(
             vec![Bn254G1::default(); MAX_BLINDFOLD_GENERATORS],

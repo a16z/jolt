@@ -3,7 +3,8 @@ use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
-use jolt_transcript::{FieldTranscript, ProverTranscript};
+use jolt_transcript::{Encoding, FieldTranscript, ProverTranscript};
+
 use jolt_verifier::{
     stages::pow::{PowSite, StagePowNonces},
     CheckedInputs,
@@ -64,6 +65,7 @@ where
     F: JoltField,
     PCS: CommitmentScheme<Field = F>,
     VC: VectorCommitment<Field = F>,
+    VC::Output: Encoding,
     T: FieldTranscript<F> + ProverTranscript,
 {
     let log_t = config.trace_length.ilog2() as usize;

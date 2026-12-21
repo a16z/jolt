@@ -38,8 +38,8 @@ Implement `MaskedGroupOpening` for `AkitaZkOpening` with proving in
 
 ### Non-Goals
 
-This change does not enable a VM proof mode, change clear catalogs or
-implement Akita's folding and response protocols in Jolt.
+This spec covers the standalone opening. The [VM spec](whiteout-vm.md)
+describes how Jolt uses it to prove an execution. Clear catalogs stay unchanged.
 
 ## Evaluation
 

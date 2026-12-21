@@ -27,10 +27,10 @@ These polynomial commitments tie together the various algebraic claims generated
 | Proof field | The curve's scalar field | 128-bit prime field |
 | Trace commitments | Separate commitments to witness polynomials | One native `OneHotTrace` commitment group containing the actual trace columns |
 | Final opening | Random linear combination using additive homomorphism | Native grouped opening across trace, advice, and committed-program objects |
-| Zero knowledge in Jolt | Available with `zk` via [BlindFold](../blindfold.md) | Not currently supported |
+| Zero knowledge in Jolt | Available with `zk` via [BlindFold](../blindfold.md) | Available with `akita,zk` via Whiteout |
 | Selection | Default | `akita` Cargo feature |
 
-Both backends use transparent setup and exploit Jolt's small, sparse witness values. They share the sumcheck and lookup architecture, but their commitment layouts and final [opening proofs](../architecture/opening-proof.md) differ. The prover and verifier must be built for the same protocol; `akita` and `zk` are mutually exclusive, and `bls12-381` excludes `akita` and `field-inline`. See [backend selection](../../usage/quickstart.md#choosing-a-commitment-backend) for commands and SDK availability.
+Both backends use transparent setup and exploit Jolt's small, sparse witness values. They share the sumcheck and lookup architecture, but their commitment layouts and final [opening proofs](../architecture/opening-proof.md) differ. The prover and verifier must be built for the same protocol. With `zk`, Dory uses BlindFold and Akita uses Whiteout. The feature `bls12-381` excludes `akita` and `field-inline`. See [backend selection](../../usage/quickstart.md#choosing-a-commitment-backend) for commands and SDK availability.
 
 ## Further Reading
 

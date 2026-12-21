@@ -103,6 +103,7 @@ where
         proof.rw_config,
         stage2.batch_output_points(),
     )?;
+    let ram_val_check_public_eval = init_structure.public_eval;
 
     // Draw the batching gammas in declaration order: the registers gamma, under `field-inline`
     // the field-register read-write gamma, then the RAM value-check gamma, each a single
@@ -177,7 +178,7 @@ where
             challenges,
             batch_consistency: consistency,
             batch_output_claims,
-            ram_val_check_public_eval: init_structure.public_eval,
+            ram_val_check_public_eval,
             output_points,
         }))
     }
@@ -256,7 +257,8 @@ where
     let log_k = crate::num::ilog2(checked.ram_K);
     let trace_dimensions = TraceDimensions::new(log_t);
     let register_dimensions = rw_config.register_dimensions(log_t, REGISTER_ADDRESS_BITS);
-    // Round-count subtractions use the phase split before the opening-point checks.
+    // Eager: the proof-supplied phase split feeds round-count subtractions
+    // (`phase3_cycle_rounds` etc.) before any lazy point-derivation check.
     register_dimensions
         .validate_phase_split()
         .map_err(|error| VerifierError::StageClaimPublicInputFailed {
@@ -291,7 +293,6 @@ where
 
     let ram_val_check_public_eval =
         public_initial_ram_evaluation(checked, preprocessing, r_address)?;
-    // The prover and BlindFold use the same decomposition for advice and program-image openings.
     let init_structure = ram_val_check_init_structure(
         checked,
         checked.untrusted_advice_commitment_present,

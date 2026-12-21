@@ -175,13 +175,13 @@ pub fn build_stage7_sumchecks<F: JoltField>(
         stage6_points,
         #[cfg(not(feature = "akita"))]
         clear.map(|(stage4, _)| stage4),
-        clear.and_then(|(_, stage6)| stage6.bytecode_reduction_weights.as_ref()),
+        clear.and_then(|(_, stage6)| stage6.bytecode_reduction_weights.clone()),
         clear.and_then(|(stage4, _)| {
             stage4
                 .ram_val_check_init
                 .program_image_contribution
                 .as_ref()
-                .map(|(point, _)| point.as_slice())
+                .map(|(point, _)| point.clone())
         }),
     )
 }
@@ -191,8 +191,8 @@ pub(crate) fn build_stage7_from_references<F: JoltField>(
     schedule: &PrecommittedSchedule,
     stage6_points: &Stage6bOutputPoints<F>,
     #[cfg(not(feature = "akita"))] stage4: Option<&Stage4ClearOutput<F>>,
-    bytecode_weights: Option<&BytecodeReductionWeights<F>>,
-    program_image_point: Option<&[F]>,
+    bytecode_weights: Option<BytecodeReductionWeights<F>>,
+    program_image_point: Option<Vec<F>>,
 ) -> Result<Stage7Sumchecks<F>, VerifierError> {
     let booleanity_opening = stage6_points.booleanity_opening_point().ok_or(
         VerifierError::StageClaimPublicInputFailed {
@@ -260,11 +260,7 @@ pub(crate) fn build_stage7_from_references<F: JoltField>(
             stage6_points.bytecode_cycle_phase_variables(),
             bytecode_reduction::cycle_phase_intermediate_opening(),
             |layout, cycle_phase_variables| {
-                BytecodeReductionAddressPhase::new(
-                    layout,
-                    bytecode_weights.cloned(),
-                    cycle_phase_variables,
-                )
+                BytecodeReductionAddressPhase::new(layout, bytecode_weights, cycle_phase_variables)
             },
         )?,
         program_image_address_phase: address_phase_member(
@@ -274,7 +270,7 @@ pub(crate) fn build_stage7_from_references<F: JoltField>(
             |layout, cycle_phase_variables| {
                 ProgramImageReductionAddressPhase::new(
                     layout,
-                    program_image_point.map(<[F]>::to_vec),
+                    program_image_point,
                     cycle_phase_variables,
                 )
             },

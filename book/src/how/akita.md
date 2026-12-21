@@ -2,7 +2,11 @@
 
 Akita is Jolt's lattice-based [polynomial commitment](./appendix/pcs.md) backend. Jolt integrates the [Akita PCS](https://github.com/LayerZero-Labs/akita) through the `jolt-akita` crate. It is an alternative to the elliptic-curve [Dory](./dory.md) backend and uses native trace column batching and grouped openings.
 
-The VM's `akita` feature supports clear proofs, including trusted and untrusted advice and committed programs. Enabling both `akita` and `zk` on the VM produces a compile error. [BlindFold](./blindfold.md) applies to the Dory backend.
+The `akita` feature selects clear Akita. Add `zk` to select Whiteout in `jolt-prover` and `jolt-verifier`. [BlindFold](./blindfold.md) applies to Dory.
+
+Whiteout commits to random pads before the first stage challenge. The verifier derives the pad layout from the public statement, replays stages 1 through 7 and checks the masked opening. Use `akita::zk::prepare_verifier` before `akita::zk::verify_akita_zk` with the same schedule bundle and completion mode. The clear verifier rejects Whiteout proofs.
+
+The padded trace and RAM sizes, program or program commitments, public inputs and outputs, panic flag and presence of each kind of advice remain public. The prover does not run in constant time throughout.
 
 ## Standalone masked group openings
 

@@ -4382,11 +4382,13 @@ dependencies = [
 name = "jolt-verifier"
 version = "0.1.0"
 dependencies = [
+ "akita-params",
  "allocative 0.4.0",
  "ark-serialize 0.5.0",
  "bincode 2.0.1",
  "common",
  "jolt-akita",
+ "jolt-akita-verifier",
  "jolt-claims",
  "jolt-claims-derive",
  "jolt-crypto",
@@ -4407,6 +4409,7 @@ dependencies = [
  "num-traits",
  "postcard",
  "quote",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "sha3 0.12.0",
