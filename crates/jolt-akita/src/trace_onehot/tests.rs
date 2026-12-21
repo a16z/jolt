@@ -553,7 +553,10 @@ fn assert_prefix_kernels_match_materialized<const D: usize>(
         RootPolyShape::<AkitaField, D>::num_ring_elems(source),
         num_positions,
     );
-    let plan = SubringCoefficientPackingPlan { tables: &prepared };
+    let plan = SubringCoefficientPackingPlan {
+        tables: &prepared,
+        secret: false,
+    };
     let streamed = <TestBackend as SubringCoefficientPackingBatchKernel<
         TraceOneHotColumnBatchView<'_, D>,
         AkitaField,
@@ -932,7 +935,10 @@ fn coefficient_packing_rejects_invalid_selector() {
     let prepared = packing_tables::<D>(source.num_vars, num_live_positions, 4);
     let error = coefficient_packing_partials_columns::<AkitaField, D>(
         source,
-        SubringCoefficientPackingPlan { tables: &prepared },
+        SubringCoefficientPackingPlan {
+            tables: &prepared,
+            secret: false,
+        },
     )
     .expect_err("selector outside K must reject");
     assert!(error.to_string().contains("outside K=16"));
