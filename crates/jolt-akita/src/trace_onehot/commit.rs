@@ -19,7 +19,7 @@ use super::digit_windows::{flush_digit_accumulators, DigitWindows};
 use super::metal;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use super::metal::commit::MetalNttCommit;
-use super::ntt_commit::{PreparedNttCommit, MAX_NTT_POSITIONS};
+use super::ntt_commit::{NttDispatch, PreparedNttCommit};
 use super::source::TraceOneHotColumn;
 use super::traversal::{
     flush_deferred_rank, flush_wide, row_is_committed, trace_block_task_schedule,
@@ -81,7 +81,7 @@ pub(super) fn commit_columns<const D: usize>(
             .filter(|row| {
                 verified_generation.is_some()
                     && metal::commit::enabled()
-                    && PreparedNttCommit::<D>::is_admitted(source, plan)
+                    && PreparedNttCommit::<D>::is_metal_admitted(source, plan, &a_rows)
                     && !metal::commit_matrix::covers_for_generation::<D>(
                         row.len(),
                         verified_generation,
@@ -113,10 +113,12 @@ pub(super) fn commit_columns<const D: usize>(
         );
         let (partials, schedule, num_columns) = std::thread::scope(|scope| {
             #[cfg(all(feature = "metal", target_os = "macos"))]
+            let metal_admitted = PreparedNttCommit::<D>::admits_metal(source, plan);
+            #[cfg(all(feature = "metal", target_os = "macos"))]
             let (cached_host, device) = {
                 let (cached_host, cached_device) = a_rows
                     .first()
-                    .filter(|_| PreparedNttCommit::<D>::is_admitted(source, plan))
+                    .filter(|_| PreparedNttCommit::<D>::is_metal_admitted(source, plan, &a_rows))
                     .map_or((None, None), |_| {
                         metal::commit_matrix::lookup_for_generation::<D>(
                             plan.num_positions_per_block.min(prefix_rings),
@@ -125,9 +127,7 @@ pub(super) fn commit_columns<const D: usize>(
                     });
                 let device = a_rows
                     .first()
-                    .filter(|_| {
-                        metal::commit::enabled() && PreparedNttCommit::<D>::admits(source, plan)
-                    })
+                    .filter(|_| metal::commit::enabled() && metal_admitted)
                     .map(|row| {
                         let row = &row[..plan.num_positions_per_block.min(prefix_rings)];
                         scope.spawn(move || {
@@ -149,6 +149,7 @@ pub(super) fn commit_columns<const D: usize>(
             } else {
                 COMMIT_TASKS_PER_RAYON_WORKER
             };
+            // Blocks wholly past the constant suffix hold no work.
             let mut schedule = trace_block_task_schedule::<D>(
                 source.one_hot_k,
                 plan.num_positions_per_block,
@@ -156,17 +157,33 @@ pub(super) fn commit_columns<const D: usize>(
                 tasks_per_worker,
             );
             let num_columns = source.rows.num_columns();
-            let ntt_admitted =
-                !a_rows.is_empty() && PreparedNttCommit::<D>::is_admitted(source, plan);
+            let dispatch = match (D, source.one_hot_k, plan.n_a) {
+                (512, 16, 1) => NttDispatch::AnyEligible,
+                // Only wide batches amortize preparation on the additional layouts.
+                // Keep the one- and two-column schedules on digit windows.
+                (256, 16, 1 | 2) | (512, 16, 2) if num_columns >= 32 => NttDispatch::Parallel {
+                    full_blocks: prefix_rings / plan.num_positions_per_block,
+                    parts: schedule.parts,
+                },
+                _ => NttDispatch::Disabled,
+            };
+            let ntt_alignment =
+                PreparedNttCommit::<D>::admitted_max_ntt_positions(source, plan, &a_rows, dispatch);
             #[cfg(all(feature = "metal", target_os = "macos"))]
-            let first_row = a_rows.first().copied();
+            let ntt_admitted = ntt_alignment.is_some();
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let a_rows_slice = a_rows.as_slice();
             #[cfg(all(feature = "metal", target_os = "macos"))]
             let prepare_ntt = move || {
                 let had_cached_host = cached_host.is_some();
-                let ntt = first_row.and_then(|row| {
-                    PreparedNttCommit::new_with_cached(source, plan, row, cached_host)
-                })?;
-                if !had_cached_host {
+                let ntt = PreparedNttCommit::new_with_cached(
+                    source,
+                    plan,
+                    a_rows_slice,
+                    dispatch,
+                    cached_host,
+                )?;
+                if metal_admitted && !had_cached_host {
                     metal::commit_matrix::attach_host_for_generation::<D>(
                         ntt.active_coefficients().len(),
                         verified_generation,
@@ -176,21 +193,17 @@ pub(super) fn commit_columns<const D: usize>(
                 Some(ntt)
             };
             #[cfg(not(all(feature = "metal", target_os = "macos")))]
-            let prepare_ntt = || {
-                a_rows
-                    .first()
-                    .and_then(|row| PreparedNttCommit::new(source, plan, row))
-            };
+            let prepare_ntt = || PreparedNttCommit::new(source, plan, &a_rows, dispatch);
             // Splitting inside a reconstruction batch repeats inverse transforms
             // and leaves each task with a separately reduced partial commitment.
             // Shared Metal tasks can split finer: `commit_tasks_shared`
             // accumulates consecutive claimed tasks of a block before
             // reconstructing.
-            if ntt_admitted {
+            if let Some(max_ntt_positions) = ntt_alignment {
                 schedule = schedule.with_ring_alignment(if shared_metal_tasks {
                     SHARED_TASK_POSITIONS
                 } else {
-                    MAX_NTT_POSITIONS
+                    max_ntt_positions
                 });
             }
             #[cfg(all(feature = "metal", target_os = "macos"))]

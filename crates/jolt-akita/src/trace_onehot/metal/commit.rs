@@ -944,7 +944,7 @@ pub(in crate::trace_onehot) fn commit_tasks_shared<'a, const D: usize>(
             ..rayon::current_num_threads().max(1))
             .into_par_iter()
             .map(|_| {
-                let mut scratch = PreparedNttCommit::<D>::new_scratch(source);
+                let mut scratch = host.new_scratch(source);
                 let mut finished: Vec<(usize, Part<D>)> = Vec::new();
                 let mut current: Option<(usize, usize, Part<D>)> = None;
                 loop {
@@ -1030,7 +1030,7 @@ pub(in crate::trace_onehot) fn commit_tasks_shared<'a, const D: usize>(
                 .zip(&device_done)
                 .map(|(h, d)| h.load(Ordering::Relaxed) || d.load(Ordering::Relaxed))
                 .collect();
-            let mut scratch = PreparedNttCommit::<D>::new_scratch(source);
+            let mut scratch = host.new_scratch(source);
             let mut run_host = |task: usize,
                                 slot: &mut Option<Part<D>>|
              -> Result<(), AkitaError> {
@@ -1066,6 +1066,7 @@ mod tests {
     use jolt_field::{Fp128x8i32, Unreduced, Zero};
 
     use super::*;
+    use crate::trace_onehot::ntt_commit::NttDispatch;
     use crate::trace_onehot::tests::PackedTestRows;
 
     fn test_plan(positions: usize, blocks: usize) -> CommitInnerPlan {
@@ -1126,8 +1127,14 @@ mod tests {
         matrix: &[CyclotomicRing<AkitaField, RING_D>],
         range: Range<usize>,
     ) -> Part<RING_D> {
-        let prepared = PreparedNttCommit::<RING_D>::new(source, test_plan(matrix.len(), 1), matrix)
-            .expect("admitted");
+        let a_rows = [matrix];
+        let prepared = PreparedNttCommit::<RING_D>::new(
+            source,
+            test_plan(matrix.len(), 1),
+            &a_rows,
+            NttDispatch::AnyEligible,
+        )
+        .expect("admitted");
         prepared.commit_part(source, 0, range).expect("cpu commit")
     }
 
@@ -1182,7 +1189,10 @@ mod tests {
             .remove(0);
         let num_columns = source.rows.num_columns();
         let plan = test_plan(BLOCK_POS, NUM_BLOCKS);
-        let prepared = PreparedNttCommit::<RING_D>::new(&source, plan, &matrix).expect("admitted");
+        let a_rows = [matrix.as_slice()];
+        let prepared =
+            PreparedNttCommit::<RING_D>::new(&source, plan, &a_rows, NttDispatch::AnyEligible)
+                .expect("admitted");
         let block_rings = |b: usize, s: usize, e: usize| {
             let bs = b * BLOCK_POS;
             (bs, (bs + s).min(prefix_rings)..(bs + e).min(prefix_rings))
@@ -1214,7 +1224,14 @@ mod tests {
                 NUM_BLOCKS * PARTS,
                 PARTS,
                 task_rings,
-                || PreparedNttCommit::<RING_D>::new(&source, plan, &matrix),
+                || {
+                    PreparedNttCommit::<RING_D>::new(
+                        &source,
+                        plan,
+                        &a_rows,
+                        NttDispatch::AnyEligible,
+                    )
+                },
             )
         })
         .expect("shared commitment");
