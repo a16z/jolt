@@ -7,7 +7,8 @@
 use super::*;
 use std::{ops::Range, sync::Arc};
 
-use akita_algebra::CyclotomicRing;
+use akita_algebra::tables::q128_primes;
+use akita_algebra::{CrtNttParamSet, CyclotomicRing};
 use akita_challenges::{Challenges, SparseChallenge};
 use akita_params::{BasisMode, SetupMatrixCapacity, SubringCoefficientPackingGeometry};
 use akita_pcs::custom_source::{
@@ -1117,8 +1118,7 @@ fn limb_ntt_commit_preserves_signed_convolution_across_flushes() {
     let matrix = vec![a; POSITIONS];
     let a_rows = [matrix.as_slice()];
     let prepared = PreparedNttCommit::new(&columns[0], plan, &a_rows, NttDispatch::AnyEligible);
-    let params =
-        akita_algebra::CrtNttParamSet::<i32, 1, D>::new([akita_algebra::tables::q128_primes()[0]]);
+    let params = CrtNttParamSet::<i32, 1, D>::new([q128_primes()[0]]);
     if params.pointwise_dot_batch_size() == 1 {
         assert!(prepared.is_none());
         return;
@@ -1240,8 +1240,7 @@ fn check_ntt_commit<const D: usize>(k: usize, n_a: usize) {
         .collect();
     let a_rows = matrix.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let prepared = PreparedNttCommit::new(source, plan, &a_rows, NttDispatch::AnyEligible);
-    let params =
-        akita_algebra::CrtNttParamSet::<i32, 1, D>::new([akita_algebra::tables::q128_primes()[0]]);
+    let params = CrtNttParamSet::<i32, 1, D>::new([q128_primes()[0]]);
     if params.pointwise_dot_batch_size() == 1 {
         assert!(prepared.is_none());
         return;
