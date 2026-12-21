@@ -24,11 +24,11 @@
 .inst 0xab080148
 // adc x9, x11, x9
 .inst 0x9a090169
-// add x10, x8, #59
-.inst 0x9100ed0a
-// cmn x8, #59
-.inst 0xb100ed1f
-// sbcs xzr, x9, xzr
-.inst 0xfa1f013f
-// csel x0, x8, x10, lt
-.inst 0x9a8ab100
+// cmn x8, #60
+.inst 0xb100f11f
+// ccmp x9, #0, #0, ls
+.inst 0xfa409920
+// add x9, x8, #59
+.inst 0x9100ed09
+// csel x0, x9, x8, ne
+.inst 0x9a881120
