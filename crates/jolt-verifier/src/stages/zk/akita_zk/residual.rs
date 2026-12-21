@@ -411,14 +411,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn masked_openings_reject_duplicate_ids_and_aliases() -> Result<(), VerifierError> {
+    fn masked_openings_reject_duplicate_ids_and_aliases() {
         let mut residual = JoltResidual::<AkitaField>::new();
         let source = outer_uniskip_opening().into();
         let alias = product_uniskip_opening().into();
         let message = |start| (vec![AkitaField::default()], PadSlots { start, len: 1 });
-        residual.record_staged(&[source], message(0))?;
-        residual.alias(alias, source)?;
-        assert_eq!(residual.opening(alias)?.pad, PadIndex(0));
+        assert!(residual.record_staged(&[source], message(0)).is_ok());
+        assert!(residual.alias(alias, source).is_ok());
+        assert!(matches!(residual.opening(alias), Ok(opening) if opening.pad == PadIndex(0)));
         assert!(matches!(
             residual.record([source], message(1)),
             Err(VerifierError::UnexpectedOpeningClaim { id }) if id == source
@@ -427,6 +427,5 @@ mod tests {
             residual.alias(alias, source),
             Err(VerifierError::UnexpectedOpeningClaim { id }) if id == alias
         ));
-        Ok(())
     }
 }

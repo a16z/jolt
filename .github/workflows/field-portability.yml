@@ -177,6 +177,11 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: /opt/intel-sde/sde64 -icx --
           RUSTFLAGS: -D warnings -C target-feature=+avx2,+avx512f,+avx512dq
         run: cargo nextest run --release --target x86_64-unknown-linux-gnu -p jolt-algebra --no-default-features --features solinas,asm --test solinas_packed_differential
+      - name: Check extension products on x86-64-v4
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: /opt/intel-sde/sde64 -icx --
+          RUSTFLAGS: -D warnings -C target-cpu=x86-64-v4
+        run: cargo nextest run --release --target x86_64-unknown-linux-gnu -p jolt-algebra --no-default-features --features solinas --test solinas_ext2_product
       - name: Compare scalar assembly with portable arithmetic under emulation
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: /opt/intel-sde/sde64 -icx --
