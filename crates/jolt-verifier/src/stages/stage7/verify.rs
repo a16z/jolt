@@ -37,7 +37,10 @@ use crate::{
     stages::{
         pow::{check_pow, PowSite},
         stage4::{Stage4ClearOutput, Stage4Output},
-        stage6b::{outputs::Stage6bOutputPoints, Stage6bClearOutput, Stage6bOutput},
+        stage6b::{
+            outputs::{BytecodeReductionWeights, Stage6bOutputPoints},
+            Stage6bClearOutput, Stage6bOutput,
+        },
         zk::committed,
         PrecommittedSchedule,
     },
@@ -166,6 +169,31 @@ pub fn build_stage7_sumchecks<F: JoltField>(
     stage6_points: &Stage6bOutputPoints<F>,
     clear: Option<(&Stage4ClearOutput<F>, &Stage6bClearOutput<F>)>,
 ) -> Result<Stage7Sumchecks<F>, VerifierError> {
+    build_stage7_from_references(
+        hamming_dimensions,
+        schedule,
+        stage6_points,
+        #[cfg(not(feature = "akita"))]
+        clear.map(|(stage4, _)| stage4),
+        clear.and_then(|(_, stage6)| stage6.bytecode_reduction_weights.as_ref()),
+        clear.and_then(|(stage4, _)| {
+            stage4
+                .ram_val_check_init
+                .program_image_contribution
+                .as_ref()
+                .map(|(point, _)| point.as_slice())
+        }),
+    )
+}
+
+pub(crate) fn build_stage7_from_references<F: JoltField>(
+    hamming_dimensions: HammingWeightClaimReductionDimensions,
+    schedule: &PrecommittedSchedule,
+    stage6_points: &Stage6bOutputPoints<F>,
+    #[cfg(not(feature = "akita"))] stage4: Option<&Stage4ClearOutput<F>>,
+    bytecode_weights: Option<&BytecodeReductionWeights<F>>,
+    program_image_point: Option<&[F]>,
+) -> Result<Stage7Sumchecks<F>, VerifierError> {
     let booleanity_opening = stage6_points.booleanity_opening_point().ok_or(
         VerifierError::StageClaimPublicInputFailed {
             stage: JoltRelationId::HammingWeightClaimReduction,
@@ -194,7 +222,7 @@ pub fn build_stage7_sumchecks<F: JoltField>(
     // in ZK), the clear-only reference the advice `FinalScale` term reads.
     #[cfg(not(feature = "akita"))]
     let advice_reference = |kind| {
-        clear.and_then(|(stage4, _)| {
+        stage4.and_then(|stage4| {
             advice_reference_point_from_upstream(&stage4.ram_val_check_init, kind)
         })
     };
@@ -234,7 +262,7 @@ pub fn build_stage7_sumchecks<F: JoltField>(
             |layout, cycle_phase_variables| {
                 BytecodeReductionAddressPhase::new(
                     layout,
-                    clear.and_then(|(_, stage6)| stage6.bytecode_reduction_weights.clone()),
+                    bytecode_weights.cloned(),
                     cycle_phase_variables,
                 )
             },
@@ -246,13 +274,7 @@ pub fn build_stage7_sumchecks<F: JoltField>(
             |layout, cycle_phase_variables| {
                 ProgramImageReductionAddressPhase::new(
                     layout,
-                    clear.and_then(|(stage4, _)| {
-                        stage4
-                            .ram_val_check_init
-                            .program_image_contribution
-                            .as_ref()
-                            .map(|(point, _)| point.clone())
-                    }),
+                    program_image_point.map(<[F]>::to_vec),
                     cycle_phase_variables,
                 )
             },
