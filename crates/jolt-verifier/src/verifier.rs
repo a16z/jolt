@@ -37,7 +37,7 @@ use crate::{
         JOLT_VERIFIER_CONFIG, JOLT_VERIFIER_INSTRUCTION_PROFILE, MIN_PADDED_TRACE_LENGTH,
     },
     num,
-    preprocessing::JoltVerifierPreprocessing,
+    preprocessing::{JoltVerifierPreprocessing, ProgramPreprocessing},
     proof::{JoltProof, TracePolynomialOrder},
     stages::{
         stage1, stage2, stage3, stage4, stage5, stage6a, stage6b, stage7, stage8,
@@ -463,6 +463,34 @@ pub struct CheckedInputs {
     pub precommitted: PrecommittedSchedule,
 }
 
+pub(crate) fn validate_program_profile<PCS: VerifierCommitmentScheme>(
+    program: &ProgramPreprocessing<PCS>,
+) -> Result<(), VerifierError> {
+    // Full artifacts expose rows for profile and operand checks. A committed Akita
+    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
+    if let Some(full) = program.as_full() {
+        if let Some(row) = full
+            .bytecode
+            .bytecode
+            .iter()
+            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
+        {
+            return Err(VerifierError::UnsupportedInstruction {
+                kind: row.instruction_kind,
+            });
+        }
+        #[cfg(feature = "field-inline")]
+        for row in &full.bytecode.bytecode {
+            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
+                |error| VerifierError::InvalidFieldInlineBytecode {
+                    reason: error.to_string(),
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_inputs<PCS, VC, ZkProof>(
     preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
     public_io: &JoltDevice,
@@ -532,28 +560,7 @@ where
         });
     }
 
-    // Full artifacts expose rows for profile and operand checks. A committed Akita
-    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
-    if let Some(full) = program.as_full() {
-        if let Some(row) = full
-            .bytecode
-            .bytecode
-            .iter()
-            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
-        {
-            return Err(VerifierError::UnsupportedInstruction {
-                kind: row.instruction_kind,
-            });
-        }
-        #[cfg(feature = "field-inline")]
-        for row in &full.bytecode.bytecode {
-            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
-                |error| VerifierError::InvalidFieldInlineBytecode {
-                    reason: error.to_string(),
-                },
-            )?;
-        }
-    }
+    validate_program_profile(program)?;
     program.validate_entry_row()?;
     #[cfg(all(feature = "field-inline", not(feature = "akita")))]
     stage6b::field_inline::require_full_program(program.committed().is_some())?;
@@ -1288,6 +1295,17 @@ mod tests {
         }
         let is_zk = JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold;
         let mut proof = proof_with_zk(is_zk, if is_zk { zk_claims() } else { clear_claims() });
+        #[cfg(feature = "field-inline")]
+        {
+            let matching_io = JoltDevice {
+                memory_layout: preprocessing.program.memory_layout().clone(),
+                ..JoltDevice::default()
+            };
+            assert!(matches!(
+                validate_inputs(&preprocessing, &matching_io, &proof, false),
+                Err(VerifierError::InvalidFieldInlineBytecode { .. })
+            ));
+        }
         proof.protocol.zk = if is_zk {
             ZkConfig::Transparent
         } else {
