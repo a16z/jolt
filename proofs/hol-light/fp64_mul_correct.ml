@@ -16,7 +16,8 @@ let JOLT_FP64_MUL_CORRECT = time prove
   MAP_EVERY X_GEN_TAC [`a:int64`; `b:int64`; `pc:num`] THEN
   REWRITE_TAC[SOME_FLAGS] THEN
   ENSURES_INIT_TAC "s0" THEN
-  ARM_ACCSTEPS_TAC JOLT_FP64_MUL_EXEC (1--16) (1--17) THEN
+  (* Accumulating CMN at step 14 discards the zero flag needed by CCMP. *)
+  ARM_ACCSTEPS_TAC JOLT_FP64_MUL_EXEC ((1--13) @ [16]) (1--17) THEN
   ENSURES_FINAL_STATE_TAC THEN ASM_REWRITE_TAC[] THEN STRIP_TAC THEN
   RULE_ASSUM_TAC(REWRITE_RULE[COND_SWAP; GSYM WORD_BITVAL]) THEN
   SUBGOAL_THEN
@@ -109,94 +110,31 @@ let JOLT_FP64_MUL_CORRECT = time prove
       USE_THEN "fold2" MP_TAC THEN EXPAND_TAC "t" THEN ARITH_TAC];
     ALL_TAC] THEN
   USE_THEN "congruence" (fun th -> ONCE_REWRITE_TAC[th]) THEN
+
   SUBGOAL_THEN
-   `2 EXP 64 * bitval carry_s14 + val(sum_s14:int64) =
+   `2 EXP 64 * bitval carry_s16 + val(sum_s16:int64) =
     val(sum_s12:int64) + 59`
-  (LABEL_TAC "tail14") THENL
-   [ASM_CASES_TAC `carry_s14:bool` THEN
-    REWRITE_TAC[GSYM REAL_OF_NUM_CLAUSES] THEN
-    ACCUMULATOR_ASSUM_LIST(MP_TAC o end_itlist CONJ o DESUM_RULE) THEN
-    ASM_REWRITE_TAC[BITVAL_CLAUSES] THEN
-    CONV_TAC REAL_RAT_REDUCE_CONV THEN REAL_ARITH_TAC;
-    ALL_TAC] THEN
-  SUBGOAL_THEN
-   `2 EXP 64 * bitval carry_s15 + val(sum_s15:int64) =
-    val(sum_s12:int64) + 59`
-  (LABEL_TAC "tail15") THENL
-   [ASM_CASES_TAC `carry_s15:bool` THEN
-    REWRITE_TAC[GSYM REAL_OF_NUM_CLAUSES] THEN
-    ACCUMULATOR_ASSUM_LIST(MP_TAC o end_itlist CONJ o DESUM_RULE) THEN
-    ASM_REWRITE_TAC[BITVAL_CLAUSES] THEN
-    CONV_TAC REAL_RAT_REDUCE_CONV THEN REAL_ARITH_TAC;
-    ALL_TAC] THEN
-  SUBGOAL_THEN
-   `2 EXP 64 * bitval carry_s16 + val(sum_s13:int64) =
-    val(sum_s16:int64) + bitval(~carry_s15)`
-  (LABEL_TAC "tail16") THENL
-   [ASM_CASES_TAC `carry_s15:bool` THEN ASM_CASES_TAC `carry_s16:bool` THEN
-    REWRITE_TAC[GSYM REAL_OF_NUM_CLAUSES] THEN
-    ACCUMULATOR_ASSUM_LIST(MP_TAC o end_itlist CONJ o DESUM_RULE) THEN
-    ASM_REWRITE_TAC[BITVAL_CLAUSES] THEN
-    CONV_TAC REAL_RAT_REDUCE_CONV THEN REAL_ARITH_TAC;
-    ALL_TAC] THEN
-  SUBGOAL_THEN
-   `2 EXP 64 * bitval carry_s15 + val(sum_s14:int64) =
-    val(sum_s12:int64) + 59`
-  (LABEL_TAC "tail_correction") THENL
-   [ASM_CASES_TAC `carry_s14:bool` THEN ASM_CASES_TAC `carry_s15:bool` THEN
-    MAP_EVERY UNDISCH_TAC
-     [`2 EXP 64 * bitval carry_s14 + val(sum_s14:int64) =
-       val(sum_s12:int64) + 59`;
-      `2 EXP 64 * bitval carry_s15 + val(sum_s15:int64) =
-       val(sum_s12:int64) + 59`] THEN
-    MAP_EVERY (fun t -> MP_TAC(SPEC t VAL_BOUND_64))
-     [`sum_s14:int64`; `sum_s15:int64`] THEN
-    ASM_REWRITE_TAC[BITVAL_CLAUSES] THEN CONV_TAC NUM_REDUCE_CONV THEN
-    ARITH_TAC;
-    ALL_TAC] THEN
-  SUBGOAL_THEN
-  `val(sum_s12:int64) < 2 EXP 64 /\ val(sum_s13:int64) < 2 EXP 64 /\
-    val(sum_s14:int64) < 2 EXP 64 /\ val(sum_s15:int64) < 2 EXP 64 /\
-    val(sum_s16:int64) < 2 EXP 64`
-  STRIP_ASSUME_TAC THENL [BOUNDER_TAC[]; ALL_TAC] THEN
-  SUBGOAL_THEN `val(sum_s13:int64) <= 1` ASSUME_TAC THENL
-   [USE_THEN "reduced_bound" MP_TAC THEN EXPAND_TAC "t" THEN
-    REWRITE_TAC[jolt_fp64_p] THEN CONV_TAC NUM_REDUCE_CONV THEN ARITH_TAC;
-    ALL_TAC] THEN
-  SUBGOAL_THEN
-   `(val(sum_s13:int64) < bitval(~carry_s15)) <=> carry_s16`
-  ASSUME_TAC THENL
-   [REMOVE_THEN "tail16" MP_TAC THEN
-    UNDISCH_TAC `val(sum_s16:int64) < 2 EXP 64` THEN
-    ASM_CASES_TAC `carry_s15:bool` THEN ASM_CASES_TAC `carry_s16:bool` THEN
-    ASM_REWRITE_TAC[BITVAL_CLAUSES] THEN CONV_TAC NUM_REDUCE_CONV THEN
-    ARITH_TAC;
-    ALL_TAC] THEN
-  MP_TAC(MATCH_MP
-    (SPECL [`sum_s13:int64`; `~carry_s15`] JOLT_FP64_SMALL_SIGNED_SUB)
-    (ASSUME `val(sum_s13:int64) <= 1`)) THEN
-  DISCH_THEN(fun th ->
-    REWRITE_TAC[CONJUNCT1 th; CONJUNCT2 th;
-      ASSUME `(val(sum_s13:int64) < bitval(~carry_s15)) <=> carry_s16`;
-      ADD_CLAUSES; INT_ADD_LID;
-      INT_ARITH `x - y:int < &0 <=> x < y`; INT_OF_NUM_LT]) THEN
+  (LABEL_TAC "correction") THENL
+   [ASM_REWRITE_TAC[GSYM REAL_OF_NUM_CLAUSES]; ALL_TAC] THEN
   EXPAND_TAC "t" THEN
-  GEN_REWRITE_TAC LAND_CONV [COND_RAND] THEN
-  MATCH_MP_TAC(SPECL
-   [`val(sum_s13:int64)`; `val(sum_s12:int64)`;
-    `val(sum_s14:int64)`; `val(sum_s16:int64)`;
-    `carry_s15:bool`; `carry_s16:bool`]
-  JOLT_FP64_FINAL_REDUCTION) THEN
-  REPEAT CONJ_TAC THENL
-   [UNDISCH_TAC
-     `2 EXP 64 * val(sum_s13:int64) + val(sum_s12:int64) = t` THEN
-    USE_THEN "reduced_bound" MP_TAC THEN ARITH_TAC;
-    USE_THEN "tail_correction" ACCEPT_TAC;
-    USE_THEN "tail16" ACCEPT_TAC;
-    ASM_REWRITE_TAC[];
-    ASM_REWRITE_TAC[];
-    ASM_REWRITE_TAC[];
-    ASM_REWRITE_TAC[]]);;
+  MATCH_MP_TAC EQ_TRANS THEN
+  EXISTS_TAC
+   `if val(sum_s13:int64) = 0 /\ ~carry_s16
+    then val(sum_s12:int64) else val(sum_s16:int64)` THEN
+  CONJ_TAC THENL
+   [GEN_REWRITE_TAC LAND_CONV [COND_RAND] THEN
+    (* At lo = p - 1, CMN #60 sets both carry and zero, so LS still holds. *)
+    USE_THEN "correction" MP_TAC THEN
+    MP_TAC(SPEC `sum_s16:int64` VAL_BOUND_64) THEN
+    BOOL_CASES_TAC `carry_s16:bool` THEN
+    REWRITE_TAC[WORD_SUB_0; VAL_WORD_ADD_CASES; VAL_WORD; DIMINDEX_64;
+                BITVAL_CLAUSES] THEN
+    CONV_TAC NUM_REDUCE_CONV THEN ARITH_TAC;
+    MATCH_MP_TAC JOLT_FP64_FINAL_REDUCTION THEN REPEAT CONJ_TAC THENL
+     [USE_THEN "reduced_bound" MP_TAC THEN EXPAND_TAC "t" THEN ARITH_TAC;
+      USE_THEN "correction" ACCEPT_TAC;
+      MATCH_ACCEPT_TAC VAL_BOUND_64;
+      MATCH_ACCEPT_TAC VAL_BOUND_64]]);;
 
 let JOLT_FP64_MUL_SUBROUTINE_CORRECT = time prove
  (`!a b pc returnaddress.
