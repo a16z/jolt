@@ -112,54 +112,17 @@ let JOLT_FP64_FOLD_TWICE = prove
 
 (* Select the unique canonical representative after the second fold. *)
 let JOLT_FP64_FINAL_REDUCTION = prove
- (`!hi lo corrected scratch addcarry selectcarry.
+ (`!hi lo corrected addcarry.
       2 EXP 64 * hi + lo < 2 * jolt_fp64_p /\
       2 EXP 64 * bitval addcarry + corrected = lo + 59 /\
-      2 EXP 64 * bitval selectcarry + hi =
-        scratch + bitval(~addcarry) /\
-      lo < 2 EXP 64 /\ hi < 2 EXP 64 /\
-      corrected < 2 EXP 64 /\ scratch < 2 EXP 64
-      ==> (if selectcarry then lo else corrected) =
+      lo < 2 EXP 64 /\ corrected < 2 EXP 64
+      ==> (if hi = 0 /\ ~addcarry then lo else corrected) =
           (2 EXP 64 * hi + lo) MOD jolt_fp64_p`,
-  REPEAT GEN_TAC THEN REWRITE_TAC[jolt_fp64_p] THEN STRIP_TAC THEN
-  SUBGOAL_THEN `hi <= 1` ASSUME_TAC THENL [ASM_ARITH_TAC; ALL_TAC] THEN
-  SUBGOAL_THEN `?hib. hi = bitval hib` CHOOSE_TAC THENL
-   [ASM_REWRITE_TAC[GSYM NUM_AS_BITVAL]; ALL_TAC] THEN
-  MP_TAC(SPECL
-   [`2 EXP 64 * hi + lo`; `18446744073709551557`] MOD_CASES) THEN
-  ANTS_TAC THENL [ASM_REWRITE_TAC[]; DISCH_THEN SUBST1_TAC] THEN
-  UNDISCH_TAC `hi = bitval hib` THEN DISCH_THEN SUBST_ALL_TAC THEN
-  (ASM_CASES_TAC `hib:bool` THENL
-    [RULE_ASSUM_TAC(REWRITE_RULE[ASSUME `hib:bool`; BITVAL_CLAUSES]) THEN
-     ASSUME_TAC(ASSUME `hib:bool`);
-     RULE_ASSUM_TAC(REWRITE_RULE[ASSUME `~hib:bool`; BITVAL_CLAUSES]) THEN
-     ASSUME_TAC(ASSUME `~hib:bool`)]) THEN
-  (ASM_CASES_TAC `addcarry:bool` THENL
-    [RULE_ASSUM_TAC(REWRITE_RULE[ASSUME `addcarry:bool`; BITVAL_CLAUSES]) THEN
-     ASSUME_TAC(ASSUME `addcarry:bool`);
-     RULE_ASSUM_TAC(REWRITE_RULE[ASSUME `~addcarry:bool`; BITVAL_CLAUSES]) THEN
-     ASSUME_TAC(ASSUME `~addcarry:bool`)]) THEN
-  (ASM_CASES_TAC `selectcarry:bool` THENL
-    [RULE_ASSUM_TAC
-      (REWRITE_RULE[ASSUME `selectcarry:bool`; BITVAL_CLAUSES]) THEN
-     ASSUME_TAC(ASSUME `selectcarry:bool`);
-     RULE_ASSUM_TAC
-      (REWRITE_RULE[ASSUME `~selectcarry:bool`; BITVAL_CLAUSES]) THEN
-     ASSUME_TAC(ASSUME `~selectcarry:bool`)]) THEN
-  ASM_REWRITE_TAC[BITVAL_CLAUSES] THEN CONV_TAC NUM_REDUCE_CONV THEN
-  COND_CASES_TAC THEN ASM_REWRITE_TAC[] THEN
-  POP_ASSUM_LIST(MP_TAC o end_itlist CONJ) THEN ARITH_TAC);;
-
-let JOLT_FP64_SMALL_SIGNED_SUB = prove
- (`!h:int64 c.
-      val h <= 1
-      ==> ival h = &(val h) /\
-          ival(word_sub h (word(bitval c))) = &(val h) - &(bitval c)`,
-  REPEAT GEN_TAC THEN DISCH_TAC THEN
-  SUBGOAL_THEN `h:int64 = word 0 \/ h = word 1` MP_TAC THENL
-   [REWRITE_TAC[GSYM VAL_EQ] THEN CONV_TAC WORD_REDUCE_CONV THEN
-    ASM_ARITH_TAC;
-    ALL_TAC] THEN
-  DISCH_THEN(DISJ_CASES_THEN SUBST1_TAC) THEN
-  BOOL_CASES_TAC `c:bool` THEN REWRITE_TAC[BITVAL_CLAUSES] THEN
-  CONV_TAC WORD_REDUCE_CONV THEN INT_ARITH_TAC);;
+  REPEAT GEN_TAC THEN
+  DISCH_THEN(fun th ->
+    SUBST1_TAC(MATCH_MP MOD_CASES (CONJUNCT1 th)) THEN MP_TAC th) THEN
+  DISJ_CASES_THEN2 SUBST1_TAC (DISJ_CASES_THEN2 SUBST1_TAC MP_TAC)
+    (ARITH_RULE `hi = 0 \/ hi = 1 \/ 2 <= hi`) THEN
+  BOOL_CASES_TAC `addcarry:bool` THEN
+  REWRITE_TAC[jolt_fp64_p; BITVAL_CLAUSES] THEN
+  CONV_TAC NUM_REDUCE_CONV THEN ARITH_TAC);;
