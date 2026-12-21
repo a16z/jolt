@@ -1321,6 +1321,17 @@ pub(super) mod tests {
         }
         let is_zk = JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold;
         let mut proof = proof_with_zk(is_zk, if is_zk { zk_claims() } else { clear_claims() });
+        #[cfg(feature = "field-inline")]
+        {
+            let matching_io = JoltDevice {
+                memory_layout: preprocessing.program.memory_layout().clone(),
+                ..JoltDevice::default()
+            };
+            assert!(matches!(
+                validate_inputs(&preprocessing, &matching_io, &proof, false),
+                Err(VerifierError::InvalidFieldInlineBytecode { .. })
+            ));
+        }
         proof.protocol.zk = if is_zk {
             ZkConfig::Transparent
         } else {
