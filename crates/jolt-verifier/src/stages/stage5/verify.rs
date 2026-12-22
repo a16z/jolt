@@ -170,15 +170,15 @@ where
 }
 
 pub(crate) fn build_stage5_batch<F: JoltField>(
-    ram_k: usize,
+    ram_words: usize,
     formula_dimensions: &JoltFormulaDimensions,
 ) -> Stage5Sumchecks<F> {
-    let log_k = crate::num::ilog2(ram_k);
+    let address_bits = crate::num::ilog2(ram_words);
     let trace_dimensions = formula_dimensions.trace;
 
     Stage5Sumchecks {
         instruction_read_raf: InstructionReadRaf::new(formula_dimensions.instruction_read_raf),
-        ram_ra_claim_reduction: RamRaClaimReduction::new(trace_dimensions, log_k),
+        ram_ra_claim_reduction: RamRaClaimReduction::new(trace_dimensions, address_bits),
         registers_val_evaluation: RegistersValEvaluation::new(trace_dimensions),
         #[cfg(feature = "field-inline")]
         field_registers_val_evaluation: FieldRegistersValEvaluation::new(

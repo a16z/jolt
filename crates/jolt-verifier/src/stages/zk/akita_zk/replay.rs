@@ -27,9 +27,9 @@ use crate::stages::{
     stage2::{
         product_tau_low,
         product_uniskip::ProductUniskip,
-        verify::{build_stage2_batch, stage2_raf_dimensions},
+        verify::{build_stage2_batch, stage2_raf_dimensions, ProductBindings},
     },
-    stage3::verify::build_stage3_batch,
+    stage3::verify::{build_stage3_batch, Stage3Bindings},
     stage4::{
         stage4_input_points_from_upstream, verify::build_stage4_batch, RamValCheckInitStructure,
     },
@@ -45,7 +45,8 @@ use crate::stages::{
     },
     stage7::{
         hamming_weight_claim_reduction::hamming_weight_claim_reduction_dimensions,
-        verify::build_stage7_from_references, Stage7OutputPoints,
+        verify::{build_stage7_from_references, ProgramReferences},
+        Stage7OutputPoints,
     },
     uniskip::{draw_spartan_outer_tau, draw_spartan_product_tau_high, UniskipParams},
 };
@@ -137,7 +138,15 @@ where
         channel,
         &mut residual,
     )?;
-    let batch = build_stage2_batch(checked, raf_dimensions, &tau_low, tau_high, challenge)?;
+    let batch = build_stage2_batch(
+        checked,
+        raf_dimensions,
+        ProductBindings {
+            tau_low: &tau_low,
+            tau_high,
+            challenge,
+        },
+    )?;
     check_pow(PowSite::Stage2, nonces, channel.transcript())?;
     let challenges = batch.draw_challenges(channel.transcript())?;
     let stage2 = batch.verify_masked(
@@ -149,8 +158,10 @@ where
 
     let batch = build_stage3_batch(
         checked.trace_length,
-        tau_low,
-        stage2.product_remainder_point().to_vec(),
+        Stage3Bindings {
+            tau_low,
+            points: &stage2,
+        },
     );
     check_pow(PowSite::Stage3, nonces, channel.transcript())?;
     let challenges = batch.draw_challenges(channel.transcript())?;
@@ -258,18 +269,14 @@ where
 
     let hamming =
         hamming_weight_claim_reduction_dimensions(dimensions.ra_layout, committed_chunk_bits)?;
-    let batch = build_stage7_from_references(
-        hamming,
-        &checked.precommitted,
-        &stage6b,
-        #[cfg(not(feature = "akita"))]
-        None,
+    let program = ProgramReferences::project(
         batch
             .bytecode_reduction
             .as_ref()
-            .map(|reduction| reduction.weights().clone()),
-        ram_init.program_image_point.clone(),
+            .map(|reduction| reduction.weights()),
+        ram_init.program_image_point.as_deref(),
     )?;
+    let batch = build_stage7_from_references(hamming, &checked.precommitted, &stage6b, program)?;
     check_pow(PowSite::Stage7, nonces, channel.transcript())?;
     let challenges = batch.draw_challenges(channel.transcript())?;
     let stage7 = batch.verify_masked(

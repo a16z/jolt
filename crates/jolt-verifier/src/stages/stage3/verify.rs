@@ -19,7 +19,7 @@ use crate::{
     stages::{
         pow::{check_pow, PowSite},
         stage1::{Stage1BatchOutputClaims, Stage1Output},
-        stage2::{Stage2BatchOutputClaims, Stage2Output},
+        stage2::{Stage2BatchOutputClaims, Stage2BatchOutputPoints, Stage2Output},
         zk::committed,
     },
     verifier::CheckedInputs,
@@ -56,11 +56,10 @@ where
 {
     let sumchecks = build_stage3_batch(
         checked.trace_length,
-        stage2.product_tau_low().to_vec(),
-        stage2
-            .batch_output_points()
-            .product_remainder_point()
-            .to_vec(),
+        Stage3Bindings {
+            tau_low: stage2.product_tau_low().to_vec(),
+            points: stage2.batch_output_points(),
+        },
     );
 
     // Draw each relation's batching gamma in declaration order (shift, instruction
@@ -119,11 +118,17 @@ where
     }
 }
 
+pub(crate) struct Stage3Bindings<'a, F: JoltField> {
+    pub(crate) tau_low: Vec<F>,
+    pub(crate) points: &'a Stage2BatchOutputPoints<F>,
+}
+
 pub(crate) fn build_stage3_batch<F: JoltField>(
     trace_length: usize,
-    tau_low: Vec<F>,
-    product_remainder_point: Vec<F>,
+    bindings: Stage3Bindings<'_, F>,
 ) -> Stage3Sumchecks<F> {
+    let tau_low = bindings.tau_low;
+    let product_remainder_point = bindings.points.product_remainder_point().to_vec();
     let dimensions = TraceDimensions::new(crate::num::ilog2(trace_length));
     Stage3Sumchecks {
         shift: SpartanShift::new(dimensions, tau_low.clone(), product_remainder_point.clone()),

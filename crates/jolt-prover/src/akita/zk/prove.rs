@@ -27,7 +27,7 @@ use super::{
     preprocessing::{commit_advice, transcript_config},
 };
 use crate::{
-    akita::{preprocessing::AkitaProverPreprocessing, stages::prove_stages, witness::AdviceObject},
+    akita::{preprocessing::AkitaProverPreprocessing, stages::StageInputs, witness::AdviceObject},
     boundary::finish_stage,
     stages::{formula_dimensions, grind_pow},
     JoltBackend, ProofMode, ProverConfig, ProverError,
@@ -197,15 +197,14 @@ fn prove_once<R: CryptoRng + RngCore + Send>(
     let mut messages = MaskedMessages::default();
     let mut nonces = {
         let mode = ProofMode::akita_zk(&mut pads, &mut messages);
-        prove_stages(
-            &mut backend,
-            &mode,
-            &checked,
+        StageInputs {
+            checked: &checked,
             config,
             public_io,
             preprocessing,
-            &mut transcript,
-        )?
+            transcript: &mut transcript,
+        }
+        .prove_stages(&mut backend, &mode)?
         .nonces()
     };
     let replay_span = tracing::info_span!("akita_zk_replay_and_claims").entered();
