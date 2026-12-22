@@ -56,6 +56,12 @@ struct ProductUniskipStep<F: JoltField, C> {
     verified: ProductUniskipVerified<F, C>,
 }
 
+pub(crate) struct ProductBindings<'a, F> {
+    pub(crate) tau_low: &'a [F],
+    pub(crate) tau_high: F,
+    pub(crate) challenge: F,
+}
+
 enum ProductUniskipVerified<F: JoltField, C> {
     Clear,
     Zk(uniskip::UniskipZk<F, C>),
@@ -113,9 +119,11 @@ where
     let sumchecks = build_stage2_batch(
         checked,
         raf_dimensions,
-        &uniskip.tau_low,
-        uniskip.tau_high,
-        uniskip.challenge,
+        ProductBindings {
+            tau_low: &uniskip.tau_low,
+            tau_high: uniskip.tau_high,
+            challenge: uniskip.challenge,
+        },
     )?;
 
     // Draw each relation's challenges in declaration order: the RAM read-write gamma, the
@@ -281,28 +289,26 @@ pub(crate) fn stage2_raf_dimensions(
     checked: &CheckedInputs,
     rw_config: JoltReadWriteConfig,
 ) -> Result<RamRafEvaluationDimensions, VerifierError> {
-    let log_t = crate::num::ilog2(checked.trace_length);
-    let log_k = crate::num::ilog2(checked.ram_K);
-    RamRafEvaluationDimensions::try_from(rw_config.ram_dimensions(log_t, log_k)).map_err(|error| {
-        VerifierError::StageClaimPublicInputFailed {
+    let trace_bits = crate::num::ilog2(checked.trace_length);
+    let address_bits = crate::num::ilog2(checked.ram_K);
+    RamRafEvaluationDimensions::try_from(rw_config.ram_dimensions(trace_bits, address_bits))
+        .map_err(|error| VerifierError::StageClaimPublicInputFailed {
             stage: JoltRelationId::RamRafEvaluation,
             reason: error.to_string(),
-        }
-    })
+        })
 }
 
 pub(crate) fn build_stage2_batch<F: JoltField>(
     checked: &CheckedInputs,
     raf_dimensions: RamRafEvaluationDimensions,
-    tau_low: &[F],
-    tau_high: F,
-    uniskip_challenge: F,
+    product: ProductBindings<'_, F>,
 ) -> Result<Stage2BatchSumchecks<F>, VerifierError> {
+    let tau_low = product.tau_low;
     let read_write_dimensions = raf_dimensions.read_write();
-    let log_t = read_write_dimensions.log_t();
-    let log_k = read_write_dimensions.log_k();
-    let trace_dimensions = TraceDimensions::new(log_t);
-    let product_dimensions = SpartanProductDimensions::new(log_t);
+    let trace_bits = read_write_dimensions.log_t();
+    let address_bits = read_write_dimensions.log_k();
+    let trace_dimensions = TraceDimensions::new(trace_bits);
+    let product_dimensions = SpartanProductDimensions::new(trace_bits);
     let lowest_address = checked.public_io.memory_layout.get_lowest_address();
     let public_memory = PublicIoMemory::new(&checked.public_io).map_err(|error| {
         VerifierError::StageClaimPublicInputFailed {
@@ -313,14 +319,14 @@ pub(crate) fn build_stage2_batch<F: JoltField>(
     Ok(Stage2BatchSumchecks {
         ram_read_write: RamReadWriteChecking::new(
             read_write_dimensions,
-            log_k,
+            address_bits,
             tau_low.to_vec(),
             checked.write_protected_word_intervals.clone(),
         ),
         product_remainder: ProductRemainder::new(
             product_dimensions,
-            uniskip_challenge,
-            tau_high,
+            product.challenge,
+            product.tau_high,
             tau_low.to_vec(),
         ),
         instruction_claim_reduction: InstructionClaimReduction::new(
@@ -329,13 +335,13 @@ pub(crate) fn build_stage2_batch<F: JoltField>(
         ),
         #[cfg(feature = "field-inline")]
         field_registers_claim_reduction: FieldRegistersClaimReduction::new(
-            FieldRegistersTraceDimensions::new(log_t),
+            FieldRegistersTraceDimensions::new(trace_bits),
             tau_low.to_vec(),
         ),
         ram_raf_evaluation: RamRafEvaluation::new(
             read_write_dimensions,
             raf_dimensions,
-            log_k,
+            address_bits,
             lowest_address,
             tau_low.to_vec(),
         ),

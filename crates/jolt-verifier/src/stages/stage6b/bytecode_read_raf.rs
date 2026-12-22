@@ -119,13 +119,10 @@ fn cycle_symbolic_committed(dimensions: BytecodeReadRafDimensions) -> CycleSymbo
 
 /// The stage-6b bytecode read-RAF cycle phase, full-program mode.
 ///
-/// Its expected output is the bytecode-table public values evaluated at
-/// `(r_address, r_cycle)` folded against the committed `BytecodeRa` product — the
-/// same quantity `read_raf`'s output expression computes. The table depends only
-/// on the address variables, so the `O(2^log_k)` fold against `eq(r_address)` runs
-/// once at construction (clear mode only) and the cycle-dependent factors are
-/// attached in [`ConcreteSumcheck::expected_output`], which it OVERRIDES to
-/// evaluate the publics once and reuse the `expected_output_from_publics` helper.
+/// When the caller supplies rows, construction folds the bytecode table once
+/// against `eq(r_address)`. The verifier combines the fold with the cycle factors,
+/// in `expected_output` for clear proofs and in `masked_output_expression` for Whiteout.
+/// The BlindFold verifier omits the rows and computes public values during lowering.
 #[derive(Clone)]
 pub struct BytecodeReadRaf<F: JoltField> {
     symbolic: CycleSymbolic,

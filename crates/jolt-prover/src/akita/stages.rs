@@ -3,8 +3,7 @@ use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
-use jolt_transcript::{Encoding, FieldTranscript, ProverTranscript};
-
+use jolt_transcript::{FieldTranscript, ProverTranscript};
 use jolt_verifier::{
     stages::pow::{PowSite, StagePowNonces},
     CheckedInputs,
@@ -52,114 +51,133 @@ impl<F: JoltField, C> Stages<F, C> {
     }
 }
 
-pub(super) fn prove_stages<F, PCS, VC, T>(
-    backend: &mut KernelContext<'_, F, JoltBackend<F, PCS>>,
-    mode: &ProofMode<'_, VC>,
-    checked: &CheckedInputs,
-    config: &ProverConfig,
-    public_io: &JoltDevice,
-    preprocessing: &JoltProverPreprocessing<PCS, VC>,
-    transcript: &mut T,
-) -> Result<Stages<F, VC::Output>, ProverError<F>>
+/// Inputs to stages 1 through 7 that the clear and ZK provers share once their
+/// witness commitments are absorbed into `transcript`.
+pub(super) struct StageInputs<'a, PCS, VC, T>
+where
+    PCS: CommitmentScheme,
+    VC: VectorCommitment<Field = PCS::Field>,
+{
+    pub(super) checked: &'a CheckedInputs,
+    pub(super) config: &'a ProverConfig,
+    pub(super) public_io: &'a JoltDevice,
+    pub(super) preprocessing: &'a JoltProverPreprocessing<PCS, VC>,
+    pub(super) transcript: &'a mut T,
+}
+
+impl<F, PCS, VC, T> StageInputs<'_, PCS, VC, T>
 where
     F: JoltField,
     PCS: CommitmentScheme<Field = F>,
     VC: VectorCommitment<Field = F>,
-    VC::Output: Encoding,
     T: FieldTranscript<F> + ProverTranscript,
 {
-    let log_t = config.trace_length.ilog2() as usize;
-    let stage1 = prove_stage1::<F, PCS, VC, T>(backend, mode, log_t, transcript)?;
-    finish_stage("stage1", log_t, backend.session(), &stage1.clear_output);
-    let stage2 = prove_stage2::<F, PCS, VC, T>(
-        backend,
-        mode,
-        checked,
-        config,
-        public_io,
-        &stage1.clear_output,
-        transcript,
-    )?;
-    finish_stage("stage2", log_t, backend.session(), &stage2.clear_output);
-    let stage3 = prove_stage3::<F, PCS, VC, T>(
-        backend,
-        mode,
-        config,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        transcript,
-    )?;
-    finish_stage("stage3", log_t, backend.session(), &stage3.clear_output);
-    let stage4 = prove_stage4::<F, PCS, VC, T>(
-        backend,
-        mode,
-        checked,
-        config,
-        preprocessing,
-        &stage2.clear_output,
-        &stage3.clear_output,
-        transcript,
-    )?;
-    finish_stage("stage4", log_t, backend.session(), &stage4.clear_output);
-    let stage5 = prove_stage5::<F, PCS, VC, T>(
-        backend,
-        mode,
-        checked,
-        config,
-        preprocessing,
-        &stage2.clear_output,
-        &stage4.clear_output,
-        transcript,
-    )?;
-    finish_stage("stage5", log_t, backend.session(), &stage5.clear_output);
-    let stage6a = prove_stage6a::<F, PCS, VC, T>(
-        backend,
-        mode,
-        checked,
-        config,
-        preprocessing,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        &stage3.clear_output,
-        &stage4.clear_output,
-        &stage5.clear_output,
-        transcript,
-    )?;
-    finish_stage("stage6a", log_t, backend.session(), &stage6a.clear_output);
-    let stage6b = prove_stage6b::<F, PCS, VC, T>(
-        backend,
-        mode,
-        checked,
-        config,
-        preprocessing,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        &stage3.clear_output,
-        &stage4.clear_output,
-        &stage5.clear_output,
-        &stage6a.clear_output,
-        transcript,
-    )?;
-    finish_stage("stage6b", log_t, backend.session(), &stage6b.clear_output);
-    let stage7 = prove_stage7::<F, PCS, VC, T>(
-        backend,
-        mode,
-        checked,
-        config,
-        preprocessing,
-        &stage4.clear_output,
-        &stage6b.clear_output,
-        transcript,
-    )?;
-    finish_stage("stage7", log_t, backend.session(), &stage7.clear_output);
-    Ok(Stages {
-        stage1,
-        stage2,
-        stage3,
-        stage4,
-        stage5,
-        stage6a,
-        stage6b,
-        stage7,
-    })
+    #[expect(non_snake_case)]
+    pub(super) fn prove_stages(
+        self,
+        backend: &mut KernelContext<'_, F, JoltBackend<F, PCS>>,
+        mode: &ProofMode<'_, VC>,
+    ) -> Result<Stages<F, VC::Output>, ProverError<F>> {
+        let Self {
+            checked,
+            config,
+            public_io,
+            preprocessing,
+            transcript,
+        } = self;
+        let log_T = config.trace_length.ilog2() as usize;
+        let stage1 = prove_stage1::<F, PCS, VC, T>(backend, mode, log_T, transcript)?;
+        finish_stage("stage1", log_T, backend.session(), &stage1.clear_output);
+        let stage2 = prove_stage2::<F, PCS, VC, T>(
+            backend,
+            mode,
+            checked,
+            config,
+            public_io,
+            &stage1.clear_output,
+            transcript,
+        )?;
+        finish_stage("stage2", log_T, backend.session(), &stage2.clear_output);
+        let stage3 = prove_stage3::<F, PCS, VC, T>(
+            backend,
+            mode,
+            config,
+            &stage1.clear_output,
+            &stage2.clear_output,
+            transcript,
+        )?;
+        finish_stage("stage3", log_T, backend.session(), &stage3.clear_output);
+        let stage4 = prove_stage4::<F, PCS, VC, T>(
+            backend,
+            mode,
+            checked,
+            config,
+            preprocessing,
+            &stage2.clear_output,
+            &stage3.clear_output,
+            transcript,
+        )?;
+        finish_stage("stage4", log_T, backend.session(), &stage4.clear_output);
+        let stage5 = prove_stage5::<F, PCS, VC, T>(
+            backend,
+            mode,
+            checked,
+            config,
+            preprocessing,
+            &stage2.clear_output,
+            &stage4.clear_output,
+            transcript,
+        )?;
+        finish_stage("stage5", log_T, backend.session(), &stage5.clear_output);
+        let stage6a = prove_stage6a::<F, PCS, VC, T>(
+            backend,
+            mode,
+            checked,
+            config,
+            preprocessing,
+            &stage1.clear_output,
+            &stage2.clear_output,
+            &stage3.clear_output,
+            &stage4.clear_output,
+            &stage5.clear_output,
+            transcript,
+        )?;
+        finish_stage("stage6a", log_T, backend.session(), &stage6a.clear_output);
+        let stage6b = prove_stage6b::<F, PCS, VC, T>(
+            backend,
+            mode,
+            checked,
+            config,
+            preprocessing,
+            &stage1.clear_output,
+            &stage2.clear_output,
+            &stage3.clear_output,
+            &stage4.clear_output,
+            &stage5.clear_output,
+            &stage6a.clear_output,
+            transcript,
+        )?;
+        finish_stage("stage6b", log_T, backend.session(), &stage6b.clear_output);
+        let stage7 = prove_stage7::<F, PCS, VC, T>(
+            backend,
+            mode,
+            checked,
+            config,
+            preprocessing,
+            &stage4.clear_output,
+            &stage6b.clear_output,
+            transcript,
+        )?;
+        finish_stage("stage7", log_T, backend.session(), &stage7.clear_output);
+        Ok(Stages {
+            stage1,
+            stage2,
+            stage3,
+            stage4,
+            stage5,
+            stage6a,
+            stage6b,
+            stage7,
+        })
+    }
 }

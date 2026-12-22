@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use akita_algebra::ntt::{butterfly::inverse_ntt, I32_LAZY_DOT_BATCH as MAX_DOT_BATCH};
+use akita_algebra::ntt::{butterfly::inverse_ntt, I32_LAZY_DOT_BATCH as DOT_BATCH};
 use akita_algebra::tables::q128_primes;
 use akita_algebra::{CrtNttParamSet, CyclotomicCrtNtt, CyclotomicRing, DigitMontLut, MontCoeff};
 use akita_error::AkitaError;
@@ -21,13 +21,18 @@ const MAX_DIGIT: usize = (1 << DIGIT_BITS) - 1;
 const COLUMN_TILE: usize = 4;
 type NttRing<const D: usize> = CyclotomicCrtNtt<i32, 1, D>;
 
+pub(super) enum NttDispatch {
+    Disabled,
+    AnyEligible,
+    Parallel { full_blocks: usize, parts: usize },
+}
+
 pub(super) struct PreparedNttCommit<'a, const D: usize> {
     params: CrtNttParamSet<i32, 1, D>,
     lut: DigitMontLut<i32, 1>,
     one_hot: Option<OneHotNtt<D>>,
     matrix: Vec<[Vec<NttRing<D>>; DIGIT_LIMBS]>,
     coefficients: &'a [&'a [CyclotomicRing<AkitaField, D>]],
-    dot_batch: usize,
     max_ntt_positions: usize,
     max_accumulated_positions: usize,
 }
@@ -37,9 +42,11 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
         source: &TraceOneHotColumn,
         plan: CommitInnerPlan,
         a_rows: &'a [&'a [CyclotomicRing<AkitaField, D>]],
+        dispatch: NttDispatch,
     ) -> Option<Self> {
         let k = source.one_hot_k;
-        if k >= D
+        if matches!(dispatch, NttDispatch::Disabled)
+            || k >= D
             || !D.is_multiple_of(k)
             || plan.n_a == 0
             || a_rows.len() != plan.n_a
@@ -55,8 +62,8 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
             return None;
         }
         let params = CrtNttParamSet::new([q128_primes()[0]]);
-        let dot_batch = params.pointwise_dot_batch_size();
-        if dot_batch == 0 || dot_batch > MAX_DOT_BATCH {
+        // Scalar kernels process one product at a time. Keep them on digit windows.
+        if params.pointwise_dot_batch_size() != DOT_BATCH {
             return None;
         }
         // Each signed limb convolution is bounded by positions * (D/K) * (2^16-1).
@@ -64,9 +71,17 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
             (params.primes[0].p as usize / 2).saturating_sub(1) / (rows_per_ring * MAX_DIGIT);
         // Sparse shifts and reconstructed limbs share the same signed digit lanes.
         let wide_positions = MAX_WIDE_ACCUMULATIONS / rows_per_ring;
-        let max_ntt_positions = max_raw.min(wide_positions) / dot_batch * dot_batch;
+        let max_ntt_positions = max_raw.min(wide_positions) / DOT_BATCH * DOT_BATCH;
         if max_ntt_positions == 0 {
             return None;
+        }
+        if let NttDispatch::Parallel { full_blocks, parts } = dispatch {
+            // Alignment can leave too few tasks to amortize key preparation.
+            // Count only full batches in complete blocks.
+            let aligned_parts = parts.min(plan.num_positions_per_block / max_ntt_positions);
+            if full_blocks * aligned_parts < rayon::current_num_threads() {
+                return None;
+            }
         }
         let max_accumulated_positions = wide_positions / max_ntt_positions * max_ntt_positions;
 
@@ -100,7 +115,6 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
             one_hot,
             matrix,
             coefficients: a_rows,
-            dot_batch,
             max_ntt_positions,
             max_accumulated_positions,
         })
@@ -146,10 +160,10 @@ struct NttCommitScratch<const D: usize> {
     one_hot_k: usize,
     rows: Vec<u8>,
     masks: Vec<u64>,
-    populated_rows: [usize; MAX_DOT_BATCH],
+    populated_rows: [usize; DOT_BATCH],
     buffered: usize,
     batch_start: usize,
-    transformed: Vec<[NttRing<D>; MAX_DOT_BATCH]>,
+    transformed: Vec<[NttRing<D>; DOT_BATCH]>,
     accumulators: Vec<[NttRing<D>; DIGIT_LIMBS]>,
     ntt_used: Vec<bool>,
     digit_accumulators: Vec<DigitAccumulator<D>>,
@@ -162,14 +176,13 @@ impl<const D: usize> NttCommitScratch<D> {
         let num_columns = source.rows.num_columns();
         let rows_per_ring = D / source.one_hot_k;
         let num_outputs = num_columns * prepared.matrix.len();
-        let dot_batch = prepared.dot_batch;
         Self {
             num_columns,
             rows_per_ring,
             one_hot_k: source.one_hot_k,
-            rows: vec![0; dot_batch * rows_per_ring * num_columns],
-            masks: vec![0; dot_batch * rows_per_ring],
-            populated_rows: [0; MAX_DOT_BATCH],
+            rows: vec![0; DOT_BATCH * rows_per_ring * num_columns],
+            masks: vec![0; DOT_BATCH * rows_per_ring],
+            populated_rows: [0; DOT_BATCH],
             buffered: 0,
             batch_start: 0,
             transformed: (0..COLUMN_TILE)
@@ -181,9 +194,9 @@ impl<const D: usize> NttCommitScratch<D> {
             ntt_used: vec![false; num_columns],
             digit_accumulators: vec![[Fp128x8i32([0; 8]); D]; num_outputs],
             windows: (0..prepared.matrix.len())
-                .map(|_| (0..dot_batch).map(|_| DigitWindows::new()).collect())
+                .map(|_| (0..DOT_BATCH).map(|_| DigitWindows::new()).collect())
                 .collect(),
-            shifts: vec![0; dot_batch * rows_per_ring],
+            shifts: vec![0; DOT_BATCH * rows_per_ring],
         }
     }
 
@@ -203,7 +216,7 @@ impl<const D: usize> NttCommitScratch<D> {
         self.masks[mask_start..mask_start + masks.len()].copy_from_slice(masks);
         self.populated_rows[self.buffered] = masks.len();
         self.buffered += 1;
-        if self.buffered == prepared.dot_batch {
+        if self.buffered == DOT_BATCH {
             self.accumulate(prepared);
         }
     }
@@ -212,7 +225,7 @@ impl<const D: usize> NttCommitScratch<D> {
         if self.buffered == 0 {
             return;
         }
-        let mut windows_loaded = [false; MAX_DOT_BATCH];
+        let mut windows_loaded = [false; DOT_BATCH];
         let mut tile_columns = [0usize; COLUMN_TILE];
         let mut tile_len = 0;
         let num_columns = self.num_columns;
@@ -226,7 +239,7 @@ impl<const D: usize> NttCommitScratch<D> {
             let rows = &self.rows;
             let masks = &self.masks;
             let mut selected = 0;
-            let mut shifts = [&[][..]; MAX_DOT_BATCH];
+            let mut shifts = [&[][..]; DOT_BATCH];
             for (slot, buffer) in self
                 .shifts
                 .chunks_exact_mut(rows_per_ring)

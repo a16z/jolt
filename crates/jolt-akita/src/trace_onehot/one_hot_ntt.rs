@@ -20,8 +20,6 @@ use akita_algebra::{CrtNttParamSet, CyclotomicCrtNtt, DigitMontLut, MontCoeff};
 /// Outputs are canonical, within the `(-p, p)` contract of those products.
 pub(super) struct OneHotNtt<const D: usize> {
     p: u32,
-    window: usize,
-    rows: usize,
     /// `[value][row][class]` lanes of `scale * beta_class^r * gamma_class^v`.
     row_terms: Vec<u32>,
     /// `omega^j` and its Shoup quotient for the DIF twiddles `j < window / 2`.
@@ -38,12 +36,7 @@ impl<const D: usize> OneHotNtt<D> {
         window: usize,
     ) -> Option<Self> {
         let p = u32::try_from(params.primes[0].p).ok()?;
-        if window < 2
-            || !window.is_power_of_two()
-            || D < window
-            || !D.is_multiple_of(window)
-            || p >= 1 << 30
-        {
+        if window != 16 || !matches!(D, 256 | 512) || p >= 1 << 30 {
             return None;
         }
         let rows = D / window;
@@ -125,8 +118,6 @@ impl<const D: usize> OneHotNtt<D> {
 
         Some(Self {
             p,
-            window,
-            rows,
             row_terms,
             twiddles,
             slots: slots.into_iter().collect::<Option<_>>()?,
@@ -138,17 +129,15 @@ impl<const D: usize> OneHotNtt<D> {
     pub(super) fn transform(&self, shifts: &[usize], out: &mut [MontCoeff<i32>; D]) {
         // Every lane stays in [0, 2p): additions reach at most 4p < 2^32,
         // Shoup products accept any u32 and return [0, 2p).
-        match self.rows {
-            16 => self.transform_fixed::<16>(shifts, out),
-            32 => self.transform_fixed::<32>(shifts, out),
-            64 => self.transform_fixed::<64>(shifts, out),
-            128 => self.transform_fixed::<128>(shifts, out),
-            _ => self.transform_dynamic(shifts, out),
+        if D == 256 {
+            self.transform_fixed::<16>(shifts, out);
+        } else {
+            self.transform_fixed::<32>(shifts, out);
         }
     }
 
     fn transform_fixed<const ROWS: usize>(&self, shifts: &[usize], out: &mut [MontCoeff<i32>; D]) {
-        let window = self.window;
+        let window = D / ROWS;
         let mut lanes = [0u32; D];
         let (lane_chunks, _) = lanes.as_chunks_mut::<ROWS>();
         let (term_chunks, _) = self.row_terms.as_chunks::<ROWS>();
@@ -181,66 +170,34 @@ impl<const D: usize> OneHotNtt<D> {
         }
     }
 
-    fn transform_dynamic(&self, shifts: &[usize], out: &mut [MontCoeff<i32>; D]) {
-        let (window, rows) = (self.window, self.rows);
-        let mut lanes = [0u32; D];
-        let log_window = window.trailing_zeros();
-        for &shift in shifts {
-            let value_start = (shift & (window - 1)) * rows;
-            let term_start = (value_start + (shift >> log_window)) * rows;
-            self.add_terms(
-                &mut lanes[value_start..][..rows],
-                &self.row_terms[term_start..][..rows],
-            );
-        }
-        let mut half = window / 2;
-        while half > 1 {
-            let stride = window / (2 * half);
-            for block in lanes.chunks_exact_mut(2 * half * rows) {
-                let (lo, hi) = block.split_at_mut(half * rows);
-                for (j, (a, b)) in lo
-                    .chunks_exact_mut(rows)
-                    .zip(hi.chunks_exact_mut(rows))
-                    .enumerate()
-                {
-                    self.butterfly(a, b, self.twiddles[j * stride]);
-                }
-            }
-            half /= 2;
-        }
-        for (pair, out) in lanes
-            .chunks_exact(2 * rows)
-            .zip(out.chunks_exact_mut(2 * rows))
-        {
-            let (a, b) = pair.split_at(rows);
-            let (out_a, out_b) = out.split_at_mut(rows);
-            self.final_butterfly(a, b, out_a, out_b);
-        }
-    }
-
     // Keeping the lane loops out of line prevents LLVM from fully unrolling
     // them before vectorization. Array arguments retain the fixed lane width.
     #[inline(never)]
-    fn add_terms<T: AsMut<[u32]> + AsRef<[u32]> + ?Sized>(&self, lanes: &mut T, terms: &T) {
+    fn add_terms<const N: usize>(&self, lanes: &mut [u32; N], terms: &[u32; N]) {
         let p2 = 2 * self.p;
-        for (lane, &term) in lanes.as_mut().iter_mut().zip(terms.as_ref()) {
+        for (lane, &term) in lanes.iter_mut().zip(terms) {
             *lane = reduce(*lane + term, p2);
         }
     }
 
     /// DIF butterfly `(a + b, (a - b) * w)`.
     #[inline(never)]
-    fn butterfly<T: AsMut<[u32]> + ?Sized>(&self, a: &mut T, b: &mut T, (w, w_shoup): (u32, u32)) {
+    fn butterfly<const N: usize>(
+        &self,
+        a: &mut [u32; N],
+        b: &mut [u32; N],
+        (w, w_shoup): (u32, u32),
+    ) {
         let (p, p2) = (self.p, 2 * self.p);
         if w == 1 {
-            for (a, b) in a.as_mut().iter_mut().zip(b.as_mut()) {
+            for (a, b) in a.iter_mut().zip(b) {
                 let (x, y) = (*a, *b);
                 *a = reduce(x + y, p2);
                 *b = reduce(x + p2 - y, p2);
             }
             return;
         }
-        for (a, b) in a.as_mut().iter_mut().zip(b.as_mut()) {
+        for (a, b) in a.iter_mut().zip(b) {
             let (x, y) = (*a, *b);
             let difference = x + p2 - y;
             *a = reduce(x + y, p2);
@@ -253,20 +210,15 @@ impl<const D: usize> OneHotNtt<D> {
 
     /// The last DIF stage has unit twiddles and emits canonical residues.
     #[inline(never)]
-    fn final_butterfly<T: AsRef<[u32]> + ?Sized, U: AsMut<[MontCoeff<i32>]> + ?Sized>(
+    fn final_butterfly<const N: usize>(
         &self,
-        a: &T,
-        b: &T,
-        out_a: &mut U,
-        out_b: &mut U,
+        a: &[u32; N],
+        b: &[u32; N],
+        out_a: &mut [MontCoeff<i32>; N],
+        out_b: &mut [MontCoeff<i32>; N],
     ) {
         let (p, p2) = (self.p, 2 * self.p);
-        for ((&x, &y), (out_a, out_b)) in a
-            .as_ref()
-            .iter()
-            .zip(b.as_ref())
-            .zip(out_a.as_mut().iter_mut().zip(out_b.as_mut()))
-        {
+        for ((&x, &y), (out_a, out_b)) in a.iter().zip(b).zip(out_a.iter_mut().zip(out_b)) {
             *out_a = MontCoeff::from_raw(reduce(reduce(x + y, p2), p) as i32);
             *out_b = MontCoeff::from_raw(reduce(reduce(x + p2 - y, p2), p) as i32);
         }
@@ -395,14 +347,7 @@ mod tests {
 
     #[test]
     fn matches_library_transform_modulo_prime() {
-        check_transform::<64>(16);
-        check_transform::<128>(16);
         check_transform::<256>(16);
         check_transform::<512>(16);
-        check_transform::<512>(256);
-        check_transform::<64>(2);
-        check_transform::<128>(2);
-        check_transform::<256>(2);
-        check_transform::<64>(64);
     }
 }
