@@ -4,18 +4,23 @@ use std::{
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{exit, Command},
 };
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use log::{debug, info};
+use object::build::elf::Builder;
+use object::elf::{SHF_EXECINSTR, STB_LOCAL, STT_NOTYPE};
 use rand::prelude::SliceRandom;
 use sysinfo::System;
 
 use build_wasm::build_wasm;
-use zeroos_build::cmds::{build::BacktraceMode, BuildArgs, StdMode};
+use zeroos_build::cmds::{
+    build::{BacktraceMode, TARGET_NO_STD, TARGET_STD},
+    BuildArgs, StdMode,
+};
 use zeroos_build::spec::TargetRenderOptions;
 
 static LINKER_TEMPLATE: &str = include_str!("linker.ld.template");
@@ -320,7 +325,51 @@ fn build_command(args: JoltBuildArgs) -> Result<()> {
         Some(&jolt_rustflags),
     )?;
 
+    if !preserve_debuginfo {
+        let target = args.base.target.as_deref().unwrap_or(match args.base.mode {
+            StdMode::Std => TARGET_STD,
+            StdMode::NoStd => TARGET_NO_STD,
+        });
+        let profile = zeroos_build::project::detect_profile(cargo_args);
+        keep_mapping_symbols(&lock_dir.join(target).join(profile).join(&args.base.package))?;
+    }
+
     Ok(())
+}
+
+/// Leaves only the ELF's RISC-V mapping symbols (local untyped `$x`/`$d` symbols of
+/// executable sections), in address order: the loader reads no others, and the rest of
+/// the table depends on the build host through crate hashes in mangled names and the
+/// order of local symbols.
+fn keep_mapping_symbols(elf: &Path) -> Result<()> {
+    let data = fs::read(elf).with_context(|| format!("read {}", elf.display()))?;
+    let mut builder = Builder::read(&*data).context("parse the guest ELF")?;
+    let mut kept = Vec::new();
+    for symbol in &mut builder.symbols {
+        let executable = symbol.section.is_some_and(|section| {
+            builder
+                .sections
+                .get(section)
+                .sh_flags
+                .contains(SHF_EXECINSTR)
+        });
+        symbol.delete = !(executable
+            && symbol.st_bind() == STB_LOCAL
+            && symbol.st_type() == STT_NOTYPE
+            && (symbol.name.starts_with(b"$x") || symbol.name.starts_with(b"$d")));
+        if !symbol.delete {
+            kept.push((symbol.st_value, symbol.name.clone(), symbol.section));
+        }
+    }
+    kept.sort_by(|(a, a_name, _), (b, b_name, _)| (a, &**a_name).cmp(&(b, &**b_name)));
+    for (symbol, (st_value, name, section)) in builder.symbols.iter_mut().zip(kept) {
+        symbol.st_value = st_value;
+        symbol.name = name;
+        symbol.section = section;
+    }
+    let mut out = Vec::new();
+    builder.write(&mut out).context("write the guest ELF")?;
+    fs::write(elf, out).with_context(|| format!("write {}", elf.display()))
 }
 
 fn find_jolt_emu() -> Option<PathBuf> {
