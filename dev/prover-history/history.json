@@ -2,6 +2,44 @@
   "format_version": 1,
   "runs": [
     {
+      "key": "github-1d9241e8b4624fa8c59caca244f419cdf89ddbf1-51576830041-1",
+      "source": {
+        "type": "github",
+        "repository": "a16z/jolt",
+        "commit": "1d9241e8b4624fa8c59caca244f419cdf89ddbf1",
+        "run_head_sha": "1d9241e8b4624fa8c59caca244f419cdf89ddbf1",
+        "run_id": 51576830041,
+        "run_attempt": 1,
+        "event": "schedule",
+        "workflow": "End-to-end benchmark ingest",
+        "workflow_file": ".github/workflows/e2e-bench-ingest.yml",
+        "url": "https://github.com/a16z/jolt/actions/runs/51576830041/attempts/1",
+        "conclusion": "success",
+        "artifact": {
+          "id": 17762644611,
+          "name": "jolt-e2e-51576830041-1",
+          "digest": "sha256:9723487f5995e275f70f34c51f0597fde6d92df7fe5b6891f9d1fb6efa4cc30f"
+        },
+        "plan_run_id": 51532624382,
+        "plan_run_attempt": 1,
+        "plan_artifact_id": 17746350982,
+        "plan_sha256": "5ff859507051fc77390f7733ab0b3bff98b710c01db46db81a65d6febdf8345d",
+        "commit_index": 0
+      },
+      "started_at": "2026-12-24T07:06:06+00:00",
+      "tier": "nightly",
+      "kind": "history",
+      "status": "complete",
+      "publication_status": "ready",
+      "reason": null,
+      "benchmark_schema": 1,
+      "sha256": "0d70396c141d121ff0e22be42de7ca88d73cb59bdca1c41b99f075a74657465e",
+      "push_index": null,
+      "push_index_sha256": null,
+      "publisher_revision": "1d9241e8b4624fa8c59caca244f419cdf89ddbf1",
+      "raw": "runs/github-1d9241e8b4624fa8c59caca244f419cdf89ddbf1-51576830041-1.json"
+    },
+    {
       "key": "github-1d9241e8b4624fa8c59caca244f419cdf89ddbf1-51543973336-1",
       "source": {
         "type": "github",
