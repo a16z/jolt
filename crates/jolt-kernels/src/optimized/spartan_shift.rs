@@ -45,8 +45,8 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 use rayon::prelude::*;
 
 use super::support::{
-    fmadd_u64_split, gamma_powers_array, pin_derived_term, pool_workers, BundleStore,
-    RoundChallenges,
+    bind_chunk, fmadd_u64_split, gamma_powers_array, pin_derived_term, pool_workers, scan_chunks,
+    BundleStore, RoundChallenges,
 };
 use crate::{
     KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
@@ -482,14 +482,7 @@ impl<F: JoltField, const N: usize> Row<F, N> {
                 }
             };
             if let Some(r) = bind {
-                for i in 0..chunk.len() / 4 {
-                    let [a, b, c, d] = chunk.as_chunks::<4>().0[i];
-                    let lo = a.bind(b, r);
-                    let hi = c.bind(d, r);
-                    add(&lo, &hi);
-                    chunk[2 * i] = lo;
-                    chunk[2 * i + 1] = hi;
-                }
+                bind_chunk(chunk, |a, b| a.bind(b, r), |_, lo, hi| add(lo, hi));
             } else {
                 for [lo, hi] in chunk.as_chunks::<2>().0 {
                     add(lo, hi);
@@ -497,25 +490,16 @@ impl<F: JoltField, const N: usize> Row<F, N> {
             }
             sums.map(|sum| sum.map(Accumulator::reduce))
         };
-        #[cfg(feature = "parallel")]
-        let sums = if rows.len() >= 512 {
-            const CHUNK: usize = 128;
-            let sums = rows.par_chunks_exact_mut(CHUNK).map(chunk_sums).reduce(
-                || [[F::zero(); 2]; K],
-                |a, b| std::array::from_fn(|j| [a[j][0] + b[j][0], a[j][1] + b[j][1]]),
-            );
-            if bind.is_some() {
-                // Each power-of-two chunk holds bound rows in its first half.
-                for start in (CHUNK..rows.len()).step_by(CHUNK) {
-                    rows.copy_within(start..start + CHUNK / 2, start / 2);
-                }
-            }
-            sums
-        } else {
-            chunk_sums(rows)
-        };
-        #[cfg(not(feature = "parallel"))]
-        let sums = chunk_sums(rows);
+        let parallel = rows.len() >= 512;
+        let sums = scan_chunks(
+            rows,
+            128,
+            parallel,
+            bind.is_some(),
+            |_, chunk| chunk_sums(chunk),
+            || [[F::zero(); 2]; K],
+            |a, b| std::array::from_fn(|j| [a[j][0] + b[j][0], a[j][1] + b[j][1]]),
+        );
         if bind.is_some() {
             rows.truncate(rows.len() / 2);
         }
@@ -737,7 +721,48 @@ mod tests {
     use super::super::registers_read_write::test_support::{
         assert_kernel_parity, assert_nontrivial, challenge_sequence,
     };
-    use super::OptimizedSpartanShift;
+    use super::{OptimizedSpartanShift, Row};
+
+    #[test]
+    fn coefficients_match_serial_across_row_threshold() {
+        for len in [256, 512, 1024] {
+            for bind in [None, Some(Fr::from_u64(13))] {
+                let mut rows: Vec<_> = (0..len)
+                    .map(|x| Row {
+                        outer: Fr::from_u64(x * x + 3),
+                        product: Fr::from_u64(5 * x + 1),
+                        values: [x * x * x, x * x + x].map(Fr::from_u64),
+                    })
+                    .collect();
+                let expected = match bind {
+                    None => rows.clone(),
+                    Some(r) => rows
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|[lo, hi]| lo.bind(*hi, r))
+                        .collect(),
+                };
+                let mut sums = [[Fr::from_u64(0); 2]; 2];
+                for [lo, hi] in expected.as_chunks::<2>().0 {
+                    sums[0][0] += lo.outer * lo.values[0];
+                    sums[0][1] += (hi.outer - lo.outer) * (hi.values[0] - lo.values[0]);
+                    sums[1][0] += lo.product * lo.values[1];
+                    sums[1][1] += (hi.product - lo.product) * (hi.values[1] - lo.values[1]);
+                }
+                let actual = Row::coefficients(&mut rows, bind, |row| {
+                    [(row.outer, row.values[0]), (row.product, row.values[1])]
+                });
+                assert_eq!(actual, sums);
+                assert_eq!(rows.len(), expected.len());
+                for (row, reference) in rows.iter().zip(expected) {
+                    assert_eq!(row.outer, reference.outer);
+                    assert_eq!(row.product, reference.product);
+                    assert_eq!(row.values, reference.values);
+                }
+            }
+        }
+    }
 
     fn instruction(
         address: usize,
