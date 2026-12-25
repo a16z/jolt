@@ -14,10 +14,11 @@
 //!
 //! Pipeline: guest compile/decode, modular preprocessing and trace
 //! (`TracerBackend`), derived `ProverConfig`, `TraceBackend` witness, the
-//! compiled protocol's prove over the selected backend — `dory::prove`, or
-//! `akita::prove` on the Akita build (artifact names gain an `_akita`
-//! suffix so the two protocols' runs never collide) — and a full
-//! `jolt_verifier::verify` as the correctness gate. PCS setup, prove, and
+//! compiled protocol's prove over the selected backend — `dory::prove` over
+//! BN254 by default or over BLS12-381 on the `bls12-381` build, or
+//! `akita::prove` on the Akita build (BLS12-381 and Akita artifact names gain
+//! a `_bls12_381` or `_akita` suffix so the protocols' runs never collide) —
+//! and a full `jolt_verifier::verify` as the correctness gate. PCS setup, prove, and
 //! verifier latency under explicit host-parallel and single-threaded
 //! pools are measured separately. With a prebuilt ELF and fixed input file,
 //! `--result-json` also reports the interval through proof serialization,
@@ -45,12 +46,6 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 #[cfg(feature = "akita")]
 use jolt_akita::{AkitaChunkProfile, AkitaField};
-#[cfg(not(feature = "akita"))]
-use jolt_crypto::{Bn254G1, Pedersen};
-#[cfg(not(feature = "akita"))]
-use jolt_dory::DoryScheme;
-#[cfg(not(feature = "akita"))]
-use jolt_field::Fr;
 use jolt_field::JoltField;
 use jolt_host::memory::Allocatable;
 use jolt_host::{GuestElf, JoltProgramSource, Program};
@@ -59,6 +54,10 @@ use jolt_inlines_keccak256 as _;
 use jolt_inlines_secp256k1 as _;
 use jolt_inlines_sha2 as _;
 use jolt_kernels::optimized::StreamingFamilies;
+#[cfg(feature = "cuda")]
+use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
+#[cfg(feature = "cuda")]
+use jolt_profiling::summary::DeviceSummary;
 use jolt_profiling::summary::{finalize_trace, ProfileSummary, SummaryContext};
 use jolt_profiling::{
     format_memory_size, report_stage_boundaries, setup_tracing_with_trace_path, PeakMemory,
@@ -69,7 +68,7 @@ use jolt_program::preprocess::JoltProgramPreprocessing;
 #[cfg(feature = "field-inline")]
 use jolt_riscv::RV64IMAC_JOLT_FIELD_INLINE;
 #[cfg(not(feature = "akita"))]
-type ProofField = Fr;
+type ProofField = DoryField;
 #[cfg(feature = "akita")]
 type ProofField = AkitaField;
 #[cfg(not(feature = "akita"))]
@@ -79,6 +78,8 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 use rayon::ThreadPoolBuilder;
 use tracer::execution_backend::TracerBackend;
 
+#[cfg(not(feature = "akita"))]
+use crate::dory::{Curve, DoryCurveScheme, DoryField, DoryVc};
 use crate::JoltBackend;
 use crate::JoltSharedPreprocessing;
 use crate::MemoryBudget;
@@ -100,27 +101,35 @@ fn scale_to_target_ops(target_cycles: usize, cycles_per_op: f64) -> u32 {
 }
 
 /// The compiled protocol's artifact-name suffix: one compiled harness proves
-/// exactly one protocol, and the Akita runs must never collide with the
-/// homomorphic runs' trace names, `latest_` links, or CSV rows (the Dory
-/// names stay unsuffixed — they are the paths existing consumers key on).
-#[cfg(not(feature = "akita"))]
+/// exactly one protocol, and the Akita and BLS12-381 Dory runs must never
+/// collide with the BN254 Dory runs' trace names, `latest_` links, or CSV rows
+/// (the BN254 Dory names stay unsuffixed — they are the paths existing
+/// consumers key on).
+#[cfg(not(any(feature = "akita", feature = "bls12-381")))]
 const PROTOCOL_SUFFIX: &str = "";
+#[cfg(all(feature = "bls12-381", not(feature = "akita")))]
+const PROTOCOL_SUFFIX: &str = "_bls12_381";
 #[cfg(feature = "akita")]
 const PROTOCOL_SUFFIX: &str = "_akita";
 
-/// The compiled protocol's name: `run.protocol` in `summary.json`, `pcs` in
-/// `--result-json` (checked against the suite case by `scripts/bench/run.py`),
-/// and the `--protocol` value `scripts/benchmark_summary.py` selects its rows by.
-#[cfg(not(feature = "akita"))]
+/// The compiled protocol's name: `dory` (BN254 Dory), `dory-bls12-381`, or
+/// `akita`. It is `run.protocol` in `summary.json`, `pcs` in `--result-json`,
+/// and the `--protocol` value `scripts/benchmark_summary.py` selects its rows
+/// by. `scripts/bench/run.py` accepts only `dory` and `akita` suite cases, so
+/// BLS12-381 runs are local only.
+#[cfg(not(any(feature = "akita", feature = "bls12-381")))]
 const PROTOCOL: &str = "dory";
+#[cfg(all(feature = "bls12-381", not(feature = "akita")))]
+const PROTOCOL: &str = "dory-bls12-381";
 #[cfg(feature = "akita")]
 const PROTOCOL: &str = "akita";
 
 /// The run identity `modular_{workload}{protocol}_{scale}{backend}` — the
 /// trace-name stem shared by the run directory, the `latest_` link (which
-/// the sweep's resume check reads), and the artifact lock. The reference
+/// the sweep's resume check reads), and the artifact lock. The BN254 reference
 /// Dory names stay bare `modular_{workload}_{scale}` — the deterministic
-/// paths `jolt-eval` telemetry reads.
+/// paths `jolt-eval` telemetry reads; BLS12-381 Dory writes
+/// `modular_{workload}_bls12_381_{scale}`.
 fn trace_name(workload: Workload, scale: u32, backend: BackendKind) -> String {
     format!(
         "modular_{}{PROTOCOL_SUFFIX}_{scale}{}",
@@ -260,6 +269,56 @@ impl OutputFormat {
     }
 }
 
+// jolt-kernels-cuda builds its device kernels for BN254's scalar field on the
+// Dory path, so `CudaBackend::install` cannot take a BLS12-381 backend.
+#[cfg(all(feature = "cuda", feature = "bls12-381"))]
+compile_error!("the profile harness cannot combine the `bls12-381` and `cuda` features");
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct CudaArgs {
+    /// Comma-separated CUDA ordinals in worker order (default 0).
+    #[arg(long, value_delimiter = ',')]
+    pub gpus: Option<Vec<u32>>,
+    /// Fail when a CUDA slot declines a request.
+    #[arg(long)]
+    pub cuda_strict: bool,
+    /// Bytes to leave free per device at admission.
+    #[arg(long)]
+    pub cuda_reserve: Option<u64>,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaArgs {
+    fn backend(&self) -> ProfileResult<CudaBackend> {
+        let mut config = CudaConfig::default();
+        if let Some(devices) = &self.gpus {
+            config.devices.clone_from(devices);
+        }
+        if self.cuda_strict {
+            config.policy = Policy::Strict;
+        }
+        if let Some(bytes) = self.cuda_reserve {
+            config.reserve_bytes = bytes;
+        }
+        let backend = CudaBackend::new(config)?;
+        for device in backend.descriptors() {
+            let descriptor = DeviceSummary {
+                ordinal: device.ordinal,
+                name: device.name.clone(),
+                compute_capability: device.compute_capability.to_string(),
+                sm_count: device.sm_count,
+                total_memory: device.total_memory,
+                pci: device.pci.to_string(),
+                memory_pools_supported: device.memory_pools_supported,
+                driver_version: device.driver_version.to_string(),
+            };
+            tracing::info!(cuda_device = %serde_json::to_string(&descriptor)?, "cuda_device");
+        }
+        Ok(backend)
+    }
+}
+
 /// Prover backend selector. `reference` is the naive test oracle (absolute
 /// numbers provisional, attribution meaningful relatively); `optimized` is
 /// the performance tier, slotting into the same instrumented seams.
@@ -267,6 +326,8 @@ impl OutputFormat {
 pub enum BackendKind {
     Reference,
     Optimized,
+    #[cfg(feature = "cuda")]
+    Cuda,
 }
 
 impl BackendKind {
@@ -278,6 +339,8 @@ impl BackendKind {
         match self {
             Self::Reference => "reference",
             Self::Optimized => "optimized",
+            #[cfg(feature = "cuda")]
+            Self::Cuda => "cuda",
         }
     }
 
@@ -288,6 +351,8 @@ impl BackendKind {
         match self {
             Self::Reference => "",
             Self::Optimized => "_optimized",
+            #[cfg(feature = "cuda")]
+            Self::Cuda => "_cuda",
         }
     }
 }
@@ -329,12 +394,16 @@ pub struct ProfileArgs {
     #[clap(long, value_enum, default_value = "reference")]
     pub backend: BackendKind,
 
+    #[cfg(feature = "cuda")]
+    #[clap(flatten)]
+    pub cuda: CudaArgs,
+
     /// Comma-separated streaming kernel families: instruction-input, spartan, ram,
     /// registers, instruction-rows. An `akita` build also accepts ring-switch: the
     /// Akita opening transforms the setup-matrix rows of its ring-switch relations
     /// as it reads them instead of caching their NTT form, which lowers the
     /// opening's memory and costs time on large traces.
-    /// Requires --backend optimized. Uses row recomputation or sparse RAM events,
+    /// Requires the optimized or CUDA backend. Uses row recomputation or sparse RAM events,
     /// not a process-memory limit. Cannot be combined with --memory-budget:
     /// its reservations price only eager kernels.
     #[clap(long, value_parser = parse_streaming_selection, conflicts_with = "memory_budget")]
@@ -605,9 +674,12 @@ type ProfileResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 /// ([`ProverError::MemoryBudgetExceeded`](crate::ProverError::MemoryBudgetExceeded)),
 /// a host whose limits `--memory-budget auto` cannot read
 /// ([`MemoryDiscoveryError`](jolt_host::memory::MemoryDiscoveryError)),
-/// and, under Akita, a PCS setup failure, such as a budgeted setup shape the
-/// matrix limit does not price.
-/// Streaming selections require the optimized backend and cannot be combined
+/// a failed prove and, under Akita, a PCS setup failure, such as a budgeted
+/// setup shape the matrix limit does not price.
+/// With `--backend cuda` it also returns a backend that cannot be built and,
+/// from the prove, a Strict decline or a device failure; the CUDA flags
+/// without that backend are an error.
+/// Streaming selections cannot be combined with the reference backend or
 /// with a memory budget, whose reservations price only eager kernels.
 ///
 /// # Panics
@@ -618,12 +690,18 @@ type ProfileResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 /// subscriber-installing format (the global tracing subscriber can only be
 /// set once).
 pub fn run(args: &ProfileArgs) -> ProfileResult<ProfileArtifacts> {
+    #[cfg(feature = "cuda")]
+    if args.backend != BackendKind::Cuda
+        && (args.cuda.gpus.is_some() || args.cuda.cuda_strict || args.cuda.cuda_reserve.is_some())
+    {
+        return Err("--gpus, --cuda-strict and --cuda-reserve require --backend cuda".into());
+    }
     if args.streaming.is_some() {
         if args.memory_budget.is_some() {
             return Err("--streaming cannot be combined with --memory-budget: streaming kernels are not priced".into());
         }
-        if args.backend != BackendKind::Optimized {
-            return Err("--streaming requires --backend optimized".into());
+        if args.backend == BackendKind::Reference {
+            return Err("--streaming cannot be combined with --backend reference".into());
         }
     }
     assert!(
@@ -668,6 +746,10 @@ pub fn run(args: &ProfileArgs) -> ProfileResult<ProfileArtifacts> {
     // The workload's high-water mark, sampled before the flush-time trace
     // parse/rewrite below can inflate it with tooling allocations.
     let peak = PeakMemory::sample();
+
+    // The prover drops its session in the background, and a resident device
+    // trace reports its transfer totals from that drop.
+    jolt_kernels::mem::wait_for_background_work();
 
     // Dropping the guards flushes the chrome trace; only then can the
     // flush-time pipeline parse it.
@@ -1155,7 +1237,7 @@ fn prove_workload(
     let memory_layout = program_preprocessing.memory_layout.clone();
     let max_trace_length = program_preprocessing.max_padded_trace_length;
 
-    let config = ProverConfig::derive_from_dimensions::<Fr>(
+    let config = ProverConfig::derive_from_dimensions::<DoryField>(
         trace_output.dimensions,
         &memory_layout,
         program_preprocessing.ram.min_bytecode_address,
@@ -1164,13 +1246,13 @@ fn prove_workload(
     )
     .expect("derive config");
     if let Some(budget) = memory_budget {
-        let budget = reserve_profile_owners::<Fr>(
+        let budget = reserve_profile_owners::<DoryField>(
             budget,
             &trace_output,
             jolt_program,
             &program_preprocessing,
         )?;
-        let _ = budget.check_known_eager::<Fr>(&config, &trace_output.trace)?;
+        let _ = budget.check_known_eager::<DoryField>(&config, &trace_output.trace)?;
     }
     let shared_preprocessing =
         JoltSharedPreprocessing::new(program_preprocessing).expect("shared preprocessing");
@@ -1178,7 +1260,7 @@ fn prove_workload(
     let setup_guard = setup_span.enter();
     let setup_now = Instant::now();
     let prover_preprocessing =
-        crate::dory::from_shared(shared_preprocessing).expect("Dory preprocessing");
+        crate::dory::from_shared::<Curve>(shared_preprocessing).expect("Dory preprocessing");
     let setup_duration = setup_now.elapsed();
     drop(setup_guard);
     let program_preprocessing = prover_preprocessing
@@ -1195,8 +1277,13 @@ fn prove_workload(
     ));
 
     let backend = match args.backend {
-        BackendKind::Reference => JoltBackend::<Fr, DoryScheme>::reference(),
-        BackendKind::Optimized => JoltBackend::<Fr, DoryScheme>::optimized()
+        BackendKind::Reference => JoltBackend::<DoryField, DoryCurveScheme>::reference(),
+        #[cfg(feature = "cuda")]
+        BackendKind::Cuda => args.cuda.backend()?.install(
+            JoltBackend::<DoryField, DoryCurveScheme>::optimized()
+                .with_streaming(args.streaming.unwrap_or_default().families),
+        ),
+        BackendKind::Optimized => JoltBackend::<DoryField, DoryCurveScheme>::optimized()
             .with_streaming(args.streaming.unwrap_or_default().families),
     };
 
@@ -1205,14 +1292,13 @@ fn prove_workload(
     // `jolt_prover::prove` root span covers exactly this interval; the
     // Instant is the `--format none` no-subscriber baseline.
     let now = Instant::now();
-    let proof = crate::dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+    let proof = crate::dory::prove::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
         backend.with_witness(&witness),
         &prover_preprocessing,
         &config,
         None,
         &public_io,
-    )
-    .expect("modular prove");
+    )?;
     let duration = now.elapsed();
 
     let proof_size = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
@@ -1232,7 +1318,7 @@ fn prove_workload(
         .build()
         .expect("single-threaded verifier pool must build");
     let verify = || {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
             &prover_preprocessing.verifier,
             &public_io,
             &proof,
@@ -1275,6 +1361,10 @@ fn prove_workload(
 
     let backend = match args.backend {
         BackendKind::Reference => JoltBackend::reference(),
+        #[cfg(feature = "cuda")]
+        BackendKind::Cuda => args.cuda.backend()?.install(
+            JoltBackend::optimized().with_streaming(args.streaming.unwrap_or_default().families),
+        ),
         BackendKind::Optimized => {
             JoltBackend::optimized().with_streaming(args.streaming.unwrap_or_default().families)
         }
@@ -1373,8 +1463,7 @@ fn prove_workload(
         &config,
         None,
         &public_io,
-    )
-    .expect("modular Akita prove");
+    )?;
     let duration = now.elapsed();
 
     // Akita's opening is the argument string's suffix, after the stage 1-7

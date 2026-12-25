@@ -10,11 +10,11 @@ use jolt_akita::{
     AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaField, AkitaScheduleArtifacts,
     AkitaScheme,
 };
-use jolt_openings::{CommitmentScheme, OpeningsError};
+use jolt_openings::{CommitmentScheme, OpeningsError, VerifierCommitmentScheme};
 use jolt_transcript::{prover_transcript, Blake2b512};
 
 struct ProofFixture {
-    verifier_setup: <AkitaScheme as CommitmentScheme>::VerifierSetup,
+    verifier_setup: <AkitaScheme as VerifierCommitmentScheme>::VerifierSetup,
     commitment: AkitaCommitment,
     point: Vec<AkitaField>,
     eval: AkitaField,

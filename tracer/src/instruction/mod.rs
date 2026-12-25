@@ -194,7 +194,7 @@ use format::{InstructionFormat, NormalizedOperands};
 pub use jolt_riscv::JoltInstructionRow;
 use jolt_riscv::{
     JoltInstructionKind, RamAccess, RamRead, RamWrite, SourceInlineKey, SourceInstructionKind,
-    JOLT_SUCCESS_WORD, RV64IMAC_JOLT,
+    EBREAK_WORD, JOLT_SUCCESS_WORD, RV64IMAC_JOLT,
 };
 pub use jolt_riscv::{SourceInstruction, SourceInstructionRow};
 #[cfg(any(feature = "test-utils", test))]
@@ -1336,7 +1336,7 @@ impl Instruction {
                     (0, 0, 0) if instr == 0x00000073 => {
                         Ok(ECALL::new(instr, address, true, compressed).into())
                     }
-                    (0, 0, 1) if instr == 0x00100073 => {
+                    (0, 0, 1) if instr == EBREAK_WORD => {
                         Ok(EBREAK::new(instr, address, true, compressed).into())
                     }
                     (0, 0x18, 2) if instr == 0x30200073 => {
@@ -1955,7 +1955,7 @@ pub fn uncompress_instruction(halfword: u32) -> u32 {
                                 (0, 0) => {
                                     // C.EBREAK
                                     // ebreak
-                                    return 0x00100073;
+                                    return EBREAK_WORD;
                                 }
                                 (rs1, 0) if rs1 != 0 => {
                                     // C.JALR

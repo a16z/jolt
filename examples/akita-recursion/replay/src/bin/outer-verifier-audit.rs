@@ -1,10 +1,12 @@
 //! Native verification and guest-material preparation for generated proof bundles.
 use akita_types::setup_claims::SetupBatchStatement;
 use anyhow::{anyhow, ensure, Result};
-use jolt_akita::deferred::SetupMode;
-use jolt_akita::{AkitaField, AkitaScheme, AkitaVerifierResources, AkitaVerifierTranscript};
 use jolt_akita_external::pair_api::{ProofPair, Vc};
 use jolt_akita_external::{ExternalInput, OuterAdvice, PairAdvice, Tape};
+use jolt_akita_verifier::deferred::SetupMode;
+use jolt_akita_verifier::{
+    AkitaField, AkitaVerifierResources, AkitaVerifierScheme, AkitaVerifierTranscript,
+};
 use jolt_field::Ring;
 use std::{
     fs,
@@ -54,7 +56,7 @@ fn main() -> Result<()> {
     let _resources = AkitaVerifierResources::prepare([Ok(input.preprocessing.pcs_setup.clone())])?;
     let preparation = start.elapsed().as_secs_f64();
     ensure!(
-        jolt_verifier::verify::<AkitaField, AkitaScheme, Vc, AkitaVerifierTranscript<'_>>(
+        jolt_verifier::verify::<AkitaField, AkitaVerifierScheme, Vc, AkitaVerifierTranscript<'_>>(
             &input.preprocessing,
             &input.outer.io,
             &input.outer.proof,

@@ -6,6 +6,8 @@ pub mod field_inline;
 pub mod memory;
 mod program;
 
+pub use program::profile_output_dir;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Error as IoError;
 use std::path::PathBuf;

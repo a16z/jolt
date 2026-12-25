@@ -1,4 +1,5 @@
-//! Fixed-tape, little-endian field challenge codecs.
+//! Fixed-tape, little-endian challenge codecs for field elements and raw
+//! bytes.
 //!
 //! Each call is one verifier message: all elements share a conventional total
 //! variation (TV) budget of at most 2^-161. The soundness theorem charges twice
@@ -15,8 +16,17 @@
 //! A protocol's session/version must bind the field, message lengths, and codec
 //! rules; changing any of these changes the Fiat-Shamir decoding map.
 
-#[cfg(any(feature = "solinas", feature = "bn254", feature = "binary"))]
+#[cfg(feature = "binary")]
+use jolt_field::CanonicalBytes;
+#[cfg(any(
+    feature = "solinas",
+    feature = "bn254",
+    feature = "bls12-381",
+    feature = "binary"
+))]
 use jolt_field::CanonicalEncoding;
+#[cfg(feature = "bls12-381")]
+use jolt_field::{Bls12381Fq, Bls12381Fr};
 #[cfg(feature = "solinas")]
 use jolt_field::{
     Ext2, ExtField, Fp128, Fp32, Fp64, FpExt4, FpExt8, Prime128Offset275, Prime24Offset3,
@@ -31,7 +41,6 @@ use jolt_field::{F128, F192, F64, F8};
 use spongefish::instantiations::Keccak;
 use spongefish::{DuplexSpongeInterface, VerificationError};
 
-#[cfg(any(feature = "solinas", feature = "binary"))]
 use crate::codec::WORD_BYTES;
 #[cfg(feature = "transcript-blake2b")]
 use crate::Blake2b512;
@@ -43,7 +52,8 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Decodes a fixed-length uniform byte tape into one message of field elements.
+/// Decodes a fixed-length uniform byte tape into one message of challenges:
+/// field elements, or raw bytes for [`ChallengeBytes`].
 ///
 /// Implementations must budget conventional TV ≤ 2^-161 for the entire message,
 /// including rejection-pool exhaustion, rather than for each element separately.
@@ -90,12 +100,27 @@ mod sealed {
 /// TV < 2^-177, within the 2^-161 budget; the width would meet the budget up
 /// to 2^35 elements.
 ///
+/// # BLS12-381 (`bls12-381`)
+///
+/// `Bls12381Fr` reduces 56 bytes per element and `Bls12381Fq` reduces 72
+/// bytes per element. Both widths are whole words. The respective moduli
+/// have 255 and 381 bits, leaving 193 and 195 bits of slack. By the same TV
+/// bound as BN254, even a message of 2^19 elements has TV below 2^-176
+/// for either field.
+///
 /// # Binary fields (`binary`)
 ///
 /// `F8`, `F64`, `F128`, and `F192` decode consecutive `NUM_BYTES` chunks with
 /// checked little-endian decoding. Every correctly sized pattern is canonical,
 /// making the map a bijection with zero bias and no exhaustion. An `F8`
 /// message squeezes `ceil(len / 8)` words and decodes its first `len` bytes.
+///
+/// # Bytes
+///
+/// [`ChallengeBytes<N>`] copies `N` squeezed bytes into each challenge. The
+/// map is the identity, so it has zero bias and no exhaustion. A message of
+/// `len` challenges squeezes `ceil(len·N / 8)` words and decodes its first
+/// `len·N` bytes, as for `F8`.
 ///
 /// The trait is sealed: every implementation lives in this module, next to
 /// the argument for its TV bound.
@@ -123,6 +148,9 @@ pub trait ChallengeCodec: Sized + Sealed {
     /// Returns `None` on a wrong/unsupported length or rejection-pool exhaustion.
     /// Allocates only the returned vector, with capacity `len`.
     fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>>;
+
+    /// `decode_challenges(bytes, 1)`'s one element, without allocating.
+    fn decode_challenge(bytes: &[u8]) -> Option<Self>;
 }
 
 /// A sponge whose squeezed bytes are uniform, up to the sponge's own
@@ -184,8 +212,13 @@ fn pool_bytes<F: PseudoMersenne>(len: usize) -> Option<usize> {
     }
 }
 
+/// The `len` challenges of a pooled message, in order; `None` if `bytes` is
+/// not exactly that message. An item is `None` once the pool is exhausted.
 #[cfg(feature = "solinas")]
-fn decode_pool<F, E, const D: usize>(bytes: &[u8], len: usize) -> Option<Vec<E>>
+fn pooled<F, E, const D: usize>(
+    bytes: &[u8],
+    len: usize,
+) -> Option<impl Iterator<Item = Option<E>> + '_>
 where
     F: PseudoMersenne,
     E: ExtField<F>,
@@ -194,22 +227,36 @@ where
         return None;
     }
     let mask = u128::MAX.checked_shr(128u32.checked_sub(F::MODULUS_BITS)?)?;
-    let mut accepted = bytes.chunks_exact(F::NUM_BYTES).filter_map(|candidate| {
-        let mut word = [0u8; 16];
-        word.get_mut(..F::NUM_BYTES)?.copy_from_slice(candidate);
-        let masked = (u128::from_le_bytes(word) & mask).to_le_bytes();
-        F::from_bytes_le_checked(masked.get(..F::NUM_BYTES)?)
-    });
-    let mut result = Vec::with_capacity(len);
-    for _ in 0..len {
+    let mut accepted = bytes
+        .chunks_exact(F::NUM_BYTES)
+        .filter_map(move |candidate| {
+            let mut word = [0u8; 16];
+            word.get_mut(..F::NUM_BYTES)?.copy_from_slice(candidate);
+            let masked = (u128::from_le_bytes(word) & mask).to_le_bytes();
+            F::from_bytes_le_checked(masked.get(..F::NUM_BYTES)?)
+        });
+    Some((0..len).map(move |_| {
         let mut coordinates = [F::default(); D];
         for coordinate in &mut coordinates {
             *coordinate = accepted.next()?;
         }
         // ExtField::from_base_fn supplies exactly 0..DEGREE; D is checked above.
-        result.push(E::from_base_fn(|i| {
+        Some(E::from_base_fn(|i| {
             coordinates.get(i).copied().unwrap_or_default()
-        }));
+        }))
+    }))
+}
+
+#[cfg(feature = "solinas")]
+fn decode_pool<F, E, const D: usize>(bytes: &[u8], len: usize) -> Option<Vec<E>>
+where
+    F: PseudoMersenne,
+    E: ExtField<F>,
+{
+    let challenges = pooled::<F, E, D>(bytes, len)?;
+    let mut result = Vec::with_capacity(len);
+    for challenge in challenges {
+        result.push(challenge?);
     }
     Some(result)
 }
@@ -229,6 +276,10 @@ macro_rules! prime_codec {
 
             fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>> {
                 decode_pool::<Self, Self, 1>(bytes, len)
+            }
+
+            fn decode_challenge(bytes: &[u8]) -> Option<Self> {
+                pooled::<Self, Self, 1>(bytes, 1)?.next().flatten()
             }
         }
     };
@@ -280,6 +331,10 @@ macro_rules! extension_codec {
             fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>> {
                 decode_pool::<F, Self, $degree>(bytes, len)
             }
+
+            fn decode_challenge(bytes: &[u8]) -> Option<Self> {
+                pooled::<F, Self, $degree>(bytes, 1)?.next().flatten()
+            }
         }
     };
 }
@@ -291,13 +346,9 @@ extension_codec!(FpExt4, 4);
 #[cfg(feature = "solinas")]
 extension_codec!(FpExt8, 8);
 
-/// Bytes per BN254 element in every message: seven words.
-#[cfg(feature = "bn254")]
-const BN254_ELEMENT_BYTES: usize = 56;
-
-#[cfg(feature = "bn254")]
+#[cfg(any(feature = "bn254", feature = "bls12-381"))]
 macro_rules! reduction_codec {
-    ($($field:ident),+ $(,)?) => {$(
+    ($($field:ident => $width:literal),+ $(,)?) => {$(
         impl Sealed for $field {}
 
         impl ChallengeCodec for $field {
@@ -305,7 +356,11 @@ macro_rules! reduction_codec {
                 ChallengeSetSize::from_limbs(<Self as CanonicalEncoding>::CHALLENGE_SET_LIMBS);
 
             fn challenge_bytes(len: usize) -> Option<usize> {
-                len.checked_mul(BN254_ELEMENT_BYTES)
+                len.checked_mul($width)
+            }
+
+            fn decode_challenge(bytes: &[u8]) -> Option<Self> {
+                (bytes.len() == $width).then(|| Self::from_bytes_le_reduced(bytes))
             }
 
             fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>> {
@@ -313,7 +368,7 @@ macro_rules! reduction_codec {
                     return None;
                 }
                 let mut result = Vec::with_capacity(len);
-                for chunk in bytes.chunks_exact(BN254_ELEMENT_BYTES) {
+                for chunk in bytes.chunks_exact($width) {
                     result.push(Self::from_bytes_le_reduced(chunk));
                 }
                 Some(result)
@@ -323,7 +378,10 @@ macro_rules! reduction_codec {
 }
 
 #[cfg(feature = "bn254")]
-reduction_codec!(Fr, Fq);
+reduction_codec!(Fr => 56, Fq => 56);
+
+#[cfg(feature = "bls12-381")]
+reduction_codec!(Bls12381Fr => 56, Bls12381Fq => 72);
 
 // F8/F64/F128 checked decoding wraps the entire little-endian integer;
 // F192 checked decoding accepts every 24-byte tuple of three F64 coordinates.
@@ -338,15 +396,23 @@ macro_rules! binary_codec {
                 ChallengeSetSize::from_limbs(<Self as CanonicalEncoding>::CHALLENGE_SET_LIMBS);
 
             fn challenge_bytes(len: usize) -> Option<usize> {
-                len.checked_mul(<Self as jolt_field::CanonicalBytes>::NUM_BYTES)?
+                len.checked_mul(<Self as CanonicalBytes>::NUM_BYTES)?
                     .checked_next_multiple_of(WORD_BYTES)
+            }
+
+            fn decode_challenge(bytes: &[u8]) -> Option<Self> {
+                if bytes.len() != Self::challenge_bytes(1)? {
+                    return None;
+                }
+                let width = <Self as CanonicalBytes>::NUM_BYTES;
+                Self::from_bytes_le_checked(bytes.get(..width)?)
             }
 
             fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>> {
                 if bytes.len() != Self::challenge_bytes(len)? {
                     return None;
                 }
-                let width = <Self as jolt_field::CanonicalBytes>::NUM_BYTES;
+                let width = <Self as CanonicalBytes>::NUM_BYTES;
                 let decoded = bytes.get(..len.checked_mul(width)?)?;
                 let mut result = Vec::with_capacity(len);
                 for chunk in decoded.chunks_exact(width) {
@@ -360,6 +426,58 @@ macro_rules! binary_codec {
 
 #[cfg(feature = "binary")]
 binary_codec!(F8, F64, F128, F192);
+
+/// `N` uniform bytes as one challenge, for protocols whose verifier message
+/// is a bit string rather than a field element: for example a proof-of-work
+/// bit followed by a label that the protocol reads in its own alphabet.
+///
+/// Its codec is the identity on squeezed bytes ([`ChallengeCodec`], "Bytes"),
+/// so every `N`-byte string is equally likely and the protocol can count bad
+/// challenges exactly. It works with every [`FieldTranscript`] implementation,
+/// like a field.
+///
+/// [`FieldTranscript`]: crate::FieldTranscript
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChallengeBytes<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> ChallengeBytes<N> {
+    /// The challenges' total width in bytes, `len·N`.
+    fn width(len: usize) -> Option<usize> {
+        len.checked_mul(N)
+    }
+}
+
+impl<const N: usize> Sealed for ChallengeBytes<N> {}
+
+impl<const N: usize> ChallengeCodec for ChallengeBytes<N> {
+    /// `2^(8N)`, saturating at `2^256 − 1` from `N = 32` on.
+    const CHALLENGE_SET_SIZE: ChallengeSetSize =
+        ChallengeSetSize::power_of_two(if N < 32 { 8 * N as u32 } else { 256 });
+
+    fn challenge_bytes(len: usize) -> Option<usize> {
+        Self::width(len)?.checked_next_multiple_of(WORD_BYTES)
+    }
+
+    fn decode_challenge(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::challenge_bytes(1)? {
+            return None;
+        }
+        Some(Self(bytes.get(..N)?.try_into().ok()?))
+    }
+
+    fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>> {
+        if bytes.len() != Self::challenge_bytes(len)? {
+            return None;
+        }
+        let mut result = Vec::with_capacity(len);
+        for index in 0..len {
+            let start = Self::width(index)?;
+            let chunk = bytes.get(start..start.checked_add(N)?)?;
+            result.push(Self(chunk.try_into().ok()?));
+        }
+        Some(result)
+    }
+}
 
 /// Bytes squeezed for a message of `len` elements of `F`.
 ///
@@ -420,6 +538,20 @@ mod tests {
         let mut verifier =
             verifier_transcript::<Saturated>(&SESSION, &INSTANCE, prover.narg_string());
         assert!(FieldTranscript::<Prime64Offset59>::challenge_vector(&mut verifier, 3).is_err());
+        assert!(verifier.prover_message::<BytesMsg>().is_err());
+        assert!(verifier.check_eof().is_err());
+    }
+
+    #[test]
+    fn scalar_exhaustion_fails_on_both_sides_and_poisons_the_verifier() {
+        let mut prover = prover_transcript::<Saturated>(&SESSION, &INSTANCE);
+        assert!(FieldTranscript::<Prime64Offset59>::challenge(&mut prover).is_err());
+
+        let mut prover = prover_transcript::<Saturated>(&SESSION, &INSTANCE);
+        prover.send(&BytesMsg(b"after".to_vec()));
+        let mut verifier =
+            verifier_transcript::<Saturated>(&SESSION, &INSTANCE, prover.narg_string());
+        assert!(FieldTranscript::<Prime64Offset59>::challenge(&mut verifier).is_err());
         assert!(verifier.prover_message::<BytesMsg>().is_err());
         assert!(verifier.check_eof().is_err());
     }

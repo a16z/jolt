@@ -1,7 +1,6 @@
-use jolt_field::JoltField;
 use thiserror::Error;
 
-use crate::{eq_index_msb, EqPolynomial};
+use crate::{eq_index_msb, EqPolynomial, PolyField};
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum MleError {
@@ -23,13 +22,13 @@ pub enum MleError {
     BlockEndOutOfDomain { end: u128, domain_size: u128 },
 }
 
-pub fn sparse_mle_msb<F: JoltField>(start_index: u128, values: &[u64], point: &[F]) -> F {
+pub fn sparse_mle_msb<F: PolyField>(start_index: u128, values: &[u64], point: &[F]) -> F {
     sparse_segments_mle_msb(core::iter::once((start_index, values)), point)
 }
 
 pub fn sparse_segments_mle_msb<'a, F, I>(segments: I, point: &[F]) -> F
 where
-    F: JoltField,
+    F: PolyField,
     I: IntoIterator<Item = (u128, &'a [u64])>,
     I::IntoIter: Clone,
 {
@@ -92,7 +91,7 @@ where
     value
 }
 
-pub fn block_selector_mle_msb<F: JoltField>(
+pub fn block_selector_mle_msb<F: PolyField>(
     start_index: u128,
     block_num_vars: usize,
     point: &[F],
@@ -136,7 +135,7 @@ pub fn block_selector_mle_msb<F: JoltField>(
     Ok(eq_index_msb(&point[..selector_point_len], block_index))
 }
 
-pub fn range_mask_mle_msb<F: JoltField>(
+pub fn range_mask_mle_msb<F: PolyField>(
     range_start: u128,
     range_end: u128,
     point: &[F],
@@ -162,7 +161,7 @@ pub fn range_mask_mle_msb<F: JoltField>(
 
 /// Evaluate the Boolean mask of canonical disjoint, merged half-open intervals.
 /// Each interval needs two O(log K) prefix evaluations and no domain-sized table.
-pub fn interval_mask_mle_msb<F: JoltField>(
+pub fn interval_mask_mle_msb<F: PolyField>(
     intervals: &[(usize, usize)],
     point: &[F],
 ) -> Result<F, MleError> {
@@ -183,7 +182,7 @@ pub fn interval_mask_mle_msb<F: JoltField>(
     Ok(value)
 }
 
-fn less_than_mle_msb<F: JoltField>(bound: u128, point: &[F]) -> F {
+fn less_than_mle_msb<F: PolyField>(bound: u128, point: &[F]) -> F {
     if Some(bound) == 1u128.checked_shl(point.len() as u32) {
         return F::one();
     }
@@ -470,7 +469,7 @@ mod sparse_segment_table_tests {
         check_sparse_segments::<Prime128Offset6A23801F>();
     }
 
-    fn check_sparse_segments<F: JoltField>() {
+    fn check_sparse_segments<F: PolyField>() {
         for arity in [0, 1, 7, 11, 25, 129] {
             for kind in 0..3 {
                 let point: Vec<F> = (0..arity)

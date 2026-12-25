@@ -349,7 +349,7 @@ fn generate_provable_macro(
 }};
 macro_rules! provable_with_config {{
     ($item: item) => {{
-        #[jolt::provable(
+        #[cfg_attr(feature = "guest", jolt::provable(
             input_error = 0,
             max_input_size = {},
             max_output_size = {},
@@ -358,7 +358,7 @@ macro_rules! provable_with_config {{
             heap_size = {},
             stack_size = {},
             max_trace_length = {}
-        )]
+        ))]
         $item
     }};
 }}"#,

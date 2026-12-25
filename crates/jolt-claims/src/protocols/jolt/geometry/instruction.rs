@@ -20,19 +20,23 @@ use super::spartan::{
 
 pub(crate) const INPUT_VIRTUALIZATION_DEGREE: usize = 3;
 pub(crate) const READ_RAF_BASE_DEGREE: usize = 2;
+/// The read-RAF summand's degree in each address variable: the variable lies
+/// in exactly one `ra` chunk, and the table value term (`Val + γ·RafVal`) is
+/// multilinear in it.
+pub(crate) const READ_RAF_ADDRESS_ROUND_DEGREE: usize = 2;
 
 /// Whether instruction read-RAF must pin the lookup address to its canonical
 /// representative in `[0, p)`.
 ///
 /// The identity-RAF leg ties the committed `2^(2·XLEN)`-cell address to the
 /// right lookup operand only *modulo* the field characteristic, so it is
-/// injective exactly when `p >= 2^(2·XLEN)`. BN254's scalar field clears
-/// `2^128` by 126 bits, and an aliased address `k + p ~ 2^254` is not even
-/// representable in 128 one-hot address variables. The Akita fp128 field is
-/// `p = 2^128 - 1780711455`, which falls short of `2^128` by 1_780_711_455,
-/// giving every honest index below that window a second committable preimage
-/// that the lookup table reads differently. See [`upper_half_all_ones`] for the
-/// predicate that closes it.
+/// injective exactly when `p >= 2^(2·XLEN)`. Dory's scalar fields clear
+/// `2^128`, BN254's by 126 bits and BLS12-381's by 127, and an aliased
+/// address `k + p > 2^253` is not even representable in 128 one-hot address
+/// variables. The Akita fp128 field is `p = 2^128 - 1780711455`, which falls
+/// short of `2^128` by 1_780_711_455, giving every honest index below that
+/// window a second committable preimage that the lookup table reads
+/// differently. See [`upper_half_all_ones`] for the predicate that closes it.
 ///
 /// This is a property of the *field*, not of the commitment scheme; `akita`
 /// is the feature that selects fp128 and is the only configuration where the
@@ -386,15 +390,16 @@ where
     sum
 }
 
-pub(crate) fn instruction_ra_product<F>(dimensions: InstructionReadRafDimensions) -> JoltExpr<F>
+/// The virtual instruction-RA openings whose product is the read-RAF RA factor.
+pub(crate) fn instruction_ra_factors<F>(
+    dimensions: InstructionReadRafDimensions,
+) -> Vec<JoltExpr<F>>
 where
     F: Ring,
 {
-    let mut product = JoltExpr::one();
-    for i in 0..dimensions.num_virtual_ra_polys() {
-        product = product * opening(instruction_ra(i));
-    }
-    product
+    (0..dimensions.num_virtual_ra_polys())
+        .map(|i| opening(instruction_ra(i)))
+        .collect()
 }
 
 pub(crate) fn committed_instruction_ra_product<F>(

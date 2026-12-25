@@ -1,0 +1,45 @@
+[package]
+name = "jolt-kernels-cuda"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "CUDA kernel overlay for the modular Jolt prover"
+repository = "https://github.com/a16z/jolt"
+
+[package.metadata.cargo-machete]
+ignored = ["jolt-cuda-build"]
+
+[lints]
+workspace = true
+
+[features]
+cuda = []
+akita = ["jolt-kernels/akita"]
+field-inline = ["jolt-kernels/field-inline"]
+zk = ["jolt-kernels/zk"]
+allocative = ["dep:allocative", "jolt-kernels/allocative"]
+
+[dependencies]
+allocative = { workspace = true, optional = true }
+bytemuck = { workspace = true, features = ["derive", "must_cast"] }
+jolt-claims.workspace = true
+jolt-cuda.workspace = true
+jolt-field = { workspace = true, features = ["bn254", "solinas"] }
+jolt-kernels.workspace = true
+jolt-lookup-tables.workspace = true
+jolt-openings.workspace = true
+jolt-poly.workspace = true
+jolt-riscv = { workspace = true, features = ["bytemuck"] }
+jolt-verifier.workspace = true
+jolt-witness.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+jolt-cuda-build.workspace = true
+
+[dev-dependencies]
+common = { workspace = true, features = ["std"] }
+jolt-claims = { workspace = true, features = ["test-utils"] }
+jolt-program.workspace = true
+jolt-sumcheck.workspace = true

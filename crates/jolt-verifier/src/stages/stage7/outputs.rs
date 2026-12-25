@@ -295,11 +295,11 @@ mod tests {
         );
     }
 
-    /// Locks the `output_shape` commitment count against Expr/geometry drift: the
+    /// Locks the `output_shape` commitment count against output-expression/geometry drift: the
     /// per-member `expected_output_openings` counts (which the generated
     /// `output_claim_count` sums) must match the hand-derived opening counts each
     /// configuration commits. Guards the ZK commitment count switching from the
-    /// old hand count to the Expr-derived sums.
+    /// old hand count to the output-expression-derived sums.
     #[test]
     #[expect(clippy::unwrap_used)]
     fn output_shape_column_counts_match_hand_derived_openings() {
@@ -330,13 +330,13 @@ mod tests {
         let reduction_dimensions = PrecommittedReductionDimensions::new(4, 3, true);
         #[cfg(not(feature = "akita"))]
         {
-            let trusted_advice = TrustedAddressPhase::new(reduction_dimensions);
+            let trusted_advice = TrustedAddressPhase::new(reduction_dimensions.clone());
             assert_eq!(trusted_advice.expected_output_openings::<Fr>().len(), 1);
-            let untrusted_advice = UntrustedAddressPhase::new(reduction_dimensions);
+            let untrusted_advice = UntrustedAddressPhase::new(reduction_dimensions.clone());
             assert_eq!(untrusted_advice.expected_output_openings::<Fr>().len(), 1);
         }
 
-        let bytecode = BytecodeAddressPhase::new(reduction_dimensions);
+        let bytecode = BytecodeAddressPhase::new(reduction_dimensions.clone());
         assert_eq!(bytecode.expected_output_openings::<Fr>().len(), 1);
 
         let program_image = ProgramImageAddressPhase::new(reduction_dimensions);

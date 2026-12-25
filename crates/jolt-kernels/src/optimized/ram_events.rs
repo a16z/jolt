@@ -12,6 +12,8 @@ use jolt_witness::witnesses::{RamReadValue, RamWriteValue, RemappedRamAddress};
 use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 
 use super::ram_trace::val_init_from_first_accesses;
+#[cfg(test)]
+use super::ram_trace::{RamAccessColumns, NO_ACCESS};
 use super::streaming::{exact_task_fill, task_ranges, TaskSlots, VISIT_ROWS};
 use super::support::BundleStore;
 use crate::{KernelError, ProofSession};
@@ -132,6 +134,32 @@ impl RamEventLog {
         &self.events
     }
 
+    /// The log of already collected access columns: one event per cycle that
+    /// accesses RAM or changes the increment, in cycle order. The columns'
+    /// addresses must have been checked against `ram_k`.
+    #[cfg(test)]
+    pub(crate) fn from_columns(columns: &RamAccessColumns, log_t: usize, ram_k: usize) -> Self {
+        let addresses = columns.addresses.prefix();
+        let cycles = columns.value_prefix_len().max(addresses.len());
+        let events = (0..cycles)
+            .filter_map(|cycle| {
+                let address = addresses.get(cycle).copied().filter(|a| *a != NO_ACCESS);
+                let (pre_value, post_value) = (columns.pre_value(cycle), columns.post_value(cycle));
+                (address.is_some() || pre_value != post_value).then_some(RamEvent {
+                    cycle: cycle as u32,
+                    address,
+                    pre_value,
+                    post_value,
+                })
+            })
+            .collect();
+        Self {
+            log_t,
+            ram_k,
+            events: Arc::new(events),
+        }
+    }
+
     /// One serial visit per [`task_ranges`] task counts its events and a
     /// second writes them into that task's slots of one exactly sized
     /// allocation ([`exact_task_fill`]). Every remapped address is checked
@@ -244,15 +272,13 @@ mod tests {
                 RamOp::UnmappedWrite { pre: 9, post: 1 },
             ],
         );
-        // (cycle, word, pre, post); cycle 7 is the fixture's termination
-        // write, cycles 8.. are padding.
+        // (cycle, word, pre, post); cycles 7.. are padding.
         let expected = [
             (0, Some(2), 7, 7),
             (2, None, 3, 8),
             (3, Some(2), 7, 7),
             (5, Some(5), 0, 2),
             (6, None, 9, 1),
-            (7, Some(1), 0, 1),
         ];
         let log = RamEventLog::collect::<Fr>(&witness, shape.log_t, shape.ram_k).unwrap();
         let events: Vec<_> = log
@@ -280,9 +306,9 @@ mod tests {
         let witness = ram_fixture(shape, Vec::new(), ops.clone());
         // A configured domain shorter than the trace leaves no row handle.
         let mut shortened = ram_fixture(shape, Vec::new(), ops);
-        shortened.config.log_t = 1;
+        shortened.config.log_t = 0;
         assert!(matches!(
-            RamEventLog::collect::<Fr>(&shortened, 1, shape.ram_k),
+            RamEventLog::collect::<Fr>(&shortened, 0, shape.ram_k),
             Err(KernelError::Witness(WitnessError::UnavailableView { .. }))
         ));
         assert!(matches!(

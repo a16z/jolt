@@ -2,12 +2,10 @@
 
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
-use jolt_field::JoltField;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::eq::EqPolynomial;
-use crate::BindingOrder;
+use crate::{BindingOrder, EqPolynomial, MultilinearBinding, MultilinearEvaluation, PolyField};
 
 #[cfg(feature = "parallel")]
 const PAR_THRESHOLD: usize = 1024;
@@ -19,7 +17,7 @@ const IN_PLACE_SHRINK_FACTOR: usize = 8;
 /// Multilinear polynomial stored as evaluations over the Boolean hypercube $\{0,1\}^n$.
 ///
 /// Generic over the scalar type `T`:
-/// - When `T` is a [`JoltField`] type: full polynomial with in-place [`bind`](Polynomial::bind),
+/// - When `T` is a [`PolyField`] type: full polynomial with in-place [`bind`](Polynomial::bind),
 ///   [`evaluate`](Polynomial::evaluate), and arithmetic operators.
 /// - When `T` is a small type (`u8`, `bool`, `i64`, etc.): compact storage with
 ///   [`bind_to_field`](Polynomial::bind_to_field) for on-demand field promotion.
@@ -44,7 +42,7 @@ pub struct Polynomial<T> {
 /// Binds adjacent evaluation pairs in place, with `boundary` supplying the
 /// missing high entry of an odd-length prefix. The implicit suffix itself
 /// is the caller's responsibility. Returns whether backing storage shrank.
-pub fn bind_prefix_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, boundary: F) -> bool {
+pub fn bind_prefix_in_place<F: PolyField>(values: &mut Vec<F>, scalar: F, boundary: F) -> bool {
     bind_prefix_waves(values, scalar, &[boundary], |dst, src| {
         let write = |(k, out): (usize, &mut F)| {
             let lo = src[2 * k];
@@ -66,7 +64,7 @@ pub fn bind_prefix_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, bounda
 /// Row-major [`bind_prefix_in_place`]: `values` holds whole rows of
 /// `boundary.len()` columns, adjacent rows bind column-wise, and `boundary`
 /// supplies the missing high row of an odd-length prefix.
-pub fn bind_prefix_rows_in_place<F: JoltField>(
+pub fn bind_prefix_rows_in_place<F: PolyField>(
     values: &mut Vec<F>,
     scalar: F,
     boundary: &[F],
@@ -93,8 +91,8 @@ pub fn bind_prefix_rows_in_place<F: JoltField>(
 }
 
 #[cfg(feature = "parallel")]
-fn min_parallel_binds<F: JoltField>() -> usize {
-    if F::NUM_BYTES <= 16 {
+fn min_parallel_binds<F: PolyField>() -> usize {
+    if std::mem::size_of::<F>() <= 16 {
         1 << 14
     } else {
         1 << 10
@@ -102,7 +100,7 @@ fn min_parallel_binds<F: JoltField>() -> usize {
 }
 
 #[inline]
-fn bind_row<F: JoltField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
+fn bind_row<F: PolyField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
     for ((out, &lo), &hi) in out.iter_mut().zip(lo).zip(hi) {
         *out = scalar.mul_add(hi - lo, lo);
     }
@@ -113,7 +111,7 @@ fn bind_row<F: JoltField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
 ///
 /// Each wave writes below its source window, so parallel writes never
 /// overwrite an unread entry. No second field buffer is allocated.
-fn bind_prefix_waves<F: JoltField>(
+fn bind_prefix_waves<F: PolyField>(
     values: &mut Vec<F>,
     scalar: F,
     boundary: &[F],
@@ -237,7 +235,7 @@ impl<T: Copy> Polynomial<T> {
     ///
     /// When `T = F`, the `From` conversion is the identity and the compiler
     /// eliminates it, making this equivalent to an allocating bind.
-    pub fn bind_to_field<F: JoltField + From<T>>(&self, scalar: F) -> Polynomial<F> {
+    pub fn bind_to_field<F: PolyField + From<T>>(&self, scalar: F) -> Polynomial<F> {
         assert!(self.num_vars > 0, "cannot bind a zero-variable polynomial");
         let half = self.evals.len() / 2;
         let mut result = Vec::with_capacity(half);
@@ -253,11 +251,15 @@ impl<T: Copy> Polynomial<T> {
     }
 }
 
-impl<F: JoltField> Polynomial<F> {
+impl<F: PolyField> Polynomial<F> {
     /// Creates a polynomial with random evaluations.
+    ///
+    /// # Panics
+    /// Panics if the evaluation count or allocation size exceeds `Vec`'s limits.
     pub fn random(num_vars: usize, rng: &mut impl RngCore) -> Self {
-        let evals = (0..(1 << num_vars)).map(|_| F::random(rng)).collect();
-        Self { evals, num_vars }
+        jolt_utils::math::assert_shiftable_dim(num_vars);
+        let len = 1usize << num_vars;
+        Self::new((0..len).map(|_| F::random(rng)).collect())
     }
 
     /// Fixes the first (MSB) variable to `scalar` in place, halving the evaluations.
@@ -523,13 +525,13 @@ impl<F: JoltField> Polynomial<F> {
     }
 }
 
-impl<F: JoltField> From<Vec<F>> for Polynomial<F> {
+impl<F: PolyField> From<Vec<F>> for Polynomial<F> {
     fn from(evaluations: Vec<F>) -> Self {
         Self::new(evaluations)
     }
 }
 
-impl<F: JoltField> crate::MultilinearEvaluation<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearEvaluation<F> for Polynomial<F> {
     #[inline]
     fn num_vars(&self) -> usize {
         self.num_vars
@@ -545,14 +547,14 @@ impl<F: JoltField> crate::MultilinearEvaluation<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> crate::MultilinearBinding<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearBinding<F> for Polynomial<F> {
     fn bind(&mut self, scalar: F) {
         Polynomial::bind(self, scalar);
     }
 }
 
 #[inline]
-fn assert_matching_dims<F: JoltField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (usize, usize) {
+fn assert_matching_dims<F: PolyField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (usize, usize) {
     assert_eq!(
         a.num_vars, b.num_vars,
         "num_vars mismatch: {} vs {}",
@@ -561,7 +563,7 @@ fn assert_matching_dims<F: JoltField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (
     (a.num_vars, a.evals.len())
 }
 
-impl<F: JoltField> Add for Polynomial<F> {
+impl<F: PolyField> Add for Polynomial<F> {
     type Output = Self;
 
     fn add(mut self, rhs: Self) -> Self {
@@ -570,7 +572,7 @@ impl<F: JoltField> Add for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Add<&Self> for Polynomial<F> {
+impl<F: PolyField> Add<&Self> for Polynomial<F> {
     type Output = Self;
 
     fn add(mut self, rhs: &Self) -> Self {
@@ -579,13 +581,13 @@ impl<F: JoltField> Add<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> AddAssign for Polynomial<F> {
+impl<F: PolyField> AddAssign for Polynomial<F> {
     fn add_assign(&mut self, rhs: Self) {
         *self += &rhs;
     }
 }
 
-impl<F: JoltField> AddAssign<&Self> for Polynomial<F> {
+impl<F: PolyField> AddAssign<&Self> for Polynomial<F> {
     fn add_assign(&mut self, rhs: &Self) {
         let (_nv, len) = assert_matching_dims(self, rhs);
 
@@ -607,7 +609,7 @@ impl<F: JoltField> AddAssign<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Sub for Polynomial<F> {
+impl<F: PolyField> Sub for Polynomial<F> {
     type Output = Self;
 
     fn sub(mut self, rhs: Self) -> Self {
@@ -616,7 +618,7 @@ impl<F: JoltField> Sub for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Sub<&Self> for Polynomial<F> {
+impl<F: PolyField> Sub<&Self> for Polynomial<F> {
     type Output = Self;
 
     fn sub(mut self, rhs: &Self) -> Self {
@@ -625,13 +627,13 @@ impl<F: JoltField> Sub<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> SubAssign for Polynomial<F> {
+impl<F: PolyField> SubAssign for Polynomial<F> {
     fn sub_assign(&mut self, rhs: Self) {
         *self -= &rhs;
     }
 }
 
-impl<F: JoltField> SubAssign<&Self> for Polynomial<F> {
+impl<F: PolyField> SubAssign<&Self> for Polynomial<F> {
     fn sub_assign(&mut self, rhs: &Self) {
         let (_nv, len) = assert_matching_dims(self, rhs);
 
@@ -653,7 +655,7 @@ impl<F: JoltField> SubAssign<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Mul<F> for Polynomial<F> {
+impl<F: PolyField> Mul<F> for Polynomial<F> {
     type Output = Self;
 
     fn mul(mut self, rhs: F) -> Self {
@@ -675,7 +677,7 @@ impl<F: JoltField> Mul<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Mul<F> for &Polynomial<F> {
+impl<F: PolyField> Mul<F> for &Polynomial<F> {
     type Output = Polynomial<F>;
 
     fn mul(self, rhs: F) -> Polynomial<F> {
@@ -683,7 +685,7 @@ impl<F: JoltField> Mul<F> for &Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Neg for Polynomial<F> {
+impl<F: PolyField> Neg for Polynomial<F> {
     type Output = Self;
 
     fn neg(mut self) -> Self {

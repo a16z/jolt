@@ -4,10 +4,13 @@ pub(crate) use product_sum::{LowDegreeProductSum, TailFactorProducts};
 pub(crate) use repeat_cache::{repeat_hash, repeats_often, repeats_often_in_window, RepeatCache};
 
 use std::ops::Range;
+#[cfg(feature = "parallel")]
+use std::thread::Builder;
 
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{
-    BindingOrder, EqPolynomial, GruenRound, LtPolynomial, Polynomial, TensorEqTable, UnivariatePoly,
+    BindingOrder, EqPolynomial, GruenRound, GruenSplitEqPolynomial, LtPolynomial, Polynomial,
+    TensorEqTable, UnivariatePoly,
 };
 use jolt_sumcheck::SumcheckError;
 #[cfg(feature = "parallel")]
@@ -62,6 +65,152 @@ impl RoundProgress {
             })
         }
     }
+}
+
+/// A bound-round count against its total, as [`RoundOrder`] reads it.
+pub(crate) trait RoundCount {
+    fn bound(&self) -> usize;
+    fn total(&self) -> usize;
+}
+
+impl RoundCount for RoundProgress {
+    fn bound(&self) -> usize {
+        RoundProgress::bound(self)
+    }
+
+    fn total(&self) -> usize {
+        RoundProgress::total(self)
+    }
+}
+
+/// A bound-round count plus the driver's round order: round 0 comes without a
+/// bind and each later round binds the round before it. Round 0 counts once
+/// its message is recorded, so an unbound round 0 whose message fails leaves
+/// the order unchanged; a later round counts once its bind advances the order.
+/// A kernel that revisits its challenges keeps them in the order as
+/// [`RoundChallenges`], so their number is its one bound-round count.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct RoundOrder<P = RoundProgress> {
+    progress: P,
+    started: bool,
+}
+
+impl RoundOrder {
+    pub(crate) fn new(total: usize) -> Self {
+        Self {
+            progress: RoundProgress::new(total),
+            started: false,
+        }
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.progress.advance();
+    }
+}
+
+impl<F: JoltField> RoundOrder<RoundChallenges<F>> {
+    pub(crate) fn with_challenges(total: usize) -> Self {
+        Self {
+            progress: RoundChallenges::new(total),
+            started: false,
+        }
+    }
+
+    /// Advances the order, keeping the bound round's `challenge`.
+    pub(crate) fn push(&mut self, challenge: F) {
+        self.progress.push(challenge);
+    }
+}
+
+impl<P: RoundCount> RoundOrder<P> {
+    pub(crate) fn progress(&self) -> &P {
+        &self.progress
+    }
+
+    pub(crate) fn check_round<F: JoltField>(
+        &self,
+        bind: bool,
+        round: usize,
+    ) -> Result<(), SumcheckKernelError<F>> {
+        if bind != self.started
+            || round != self.progress.bound() + usize::from(self.started)
+            || round >= self.progress.total()
+        {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "sumcheck round out of order",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_message(&mut self) {
+        self.started = true;
+    }
+
+    pub(crate) fn check_final_bind<F: JoltField>(&self) -> Result<(), SumcheckKernelError<F>> {
+        if !self.started || self.progress.bound() + 1 != self.progress.total() {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "final bind out of order",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Below this many rows, a sequential split-eq fold avoids Rayon pool wakeups
+/// and per-block scratch allocations across small tail rounds.
+const SMALL_FOLD_PREFIX_THRESHOLD: usize = 1024;
+
+pub(crate) fn fold_out_in_prefix_with_threshold<F: JoltField, OuterAcc: Send, InnerAcc: Send>(
+    eq: &GruenSplitEqPolynomial<F>,
+    len: usize,
+    threshold: usize,
+    make_inner: impl Fn() -> InnerAcc + Sync + Send,
+    inner_step: impl Fn(&mut InnerAcc, usize, usize, F) + Sync + Send,
+    outer_step: impl Fn(usize, F, InnerAcc) -> OuterAcc + Sync + Send,
+    merge: impl Fn(OuterAcc, OuterAcc) -> OuterAcc + Sync + Send,
+) -> OuterAcc {
+    if len >= threshold {
+        return eq.par_fold_out_in_prefix(len, make_inner, inner_step, outer_step, merge);
+    }
+    let e_out = eq.e_out_current();
+    let e_in = eq.e_in_current();
+    assert!(len <= e_out.len() * e_in.len());
+    let outer_len = len.div_ceil(e_in.len());
+    let mut acc = None;
+    for (x_out, &e_out_val) in e_out[..outer_len].iter().enumerate() {
+        let mut inner_acc = make_inner();
+        let inner_len = (len - x_out * e_in.len()).min(e_in.len());
+        for (x_in, &e_in_val) in e_in[..inner_len].iter().enumerate() {
+            let row = eq.group_index(x_out, x_in);
+            inner_step(&mut inner_acc, row, x_in, e_in_val);
+        }
+        let value = outer_step(x_out, e_out_val, inner_acc);
+        acc = Some(match acc {
+            Some(acc) => merge(acc, value),
+            None => value,
+        });
+    }
+    acc.unwrap_or_else(|| outer_step(0, F::zero(), make_inner()))
+}
+
+pub(crate) fn fold_out_in_prefix<F: JoltField, OuterAcc: Send, InnerAcc: Send>(
+    eq: &GruenSplitEqPolynomial<F>,
+    len: usize,
+    make_inner: impl Fn() -> InnerAcc + Sync + Send,
+    inner_step: impl Fn(&mut InnerAcc, usize, usize, F) + Sync + Send,
+    outer_step: impl Fn(usize, F, InnerAcc) -> OuterAcc + Sync + Send,
+    merge: impl Fn(OuterAcc, OuterAcc) -> OuterAcc + Sync + Send,
+) -> OuterAcc {
+    fold_out_in_prefix_with_threshold(
+        eq,
+        len,
+        SMALL_FOLD_PREFIX_THRESHOLD,
+        make_inner,
+        inner_step,
+        outer_step,
+        merge,
+    )
 }
 
 /// The streaming chunk of [`collect_rows`]: large enough that the per-chunk
@@ -442,12 +591,11 @@ fn extend_by_differences<F: JoltField>(
     }
 }
 
-/// Accumulate `eq · F(value)` for a full-range `u64` on the small-scalar
-/// accumulator without overflowing it: the accumulator's headroom is one
-/// extra limb, which ~4 full-magnitude `field × u64` products exhaust, so the
-/// value is split into u32 halves (products ≤ 2^286, headroom ≥ 2^34 terms).
-/// `eq_shifted` must be `eq · 2^32`; the two fused adds sum to exactly
-/// `eq · F(value)`.
+/// Accumulate `eq · F(value)` for a full-range `u64` with two u32 products.
+/// BN254's five-limb small-scalar buckets do not check for overflow and must
+/// stay below `p * 2^64` (one full-u64 product fits; splitting into u32 halves
+/// leaves more than 2^31 terms). `eq_shifted` must be `eq · 2^32`; the two
+/// fused adds sum to exactly `eq · F(value)`.
 #[inline]
 pub(crate) fn fmadd_u64_split<F: JoltField>(
     accumulator: &mut F::SmallScalarAccumulator,
@@ -586,6 +734,16 @@ impl<F: JoltField> RoundChallenges<F> {
     }
 }
 
+impl<F: JoltField> RoundCount for RoundChallenges<F> {
+    fn bound(&self) -> usize {
+        RoundChallenges::bound(self)
+    }
+
+    fn total(&self) -> usize {
+        RoundChallenges::total(self)
+    }
+}
+
 /// Pin a kernel-maintained derived value (typically its fully bound split-eq
 /// scalar) against the verifier's own `derive_output_term` — the optimized
 /// tier's drift detector for tables it never materializes, mirroring the
@@ -671,6 +829,31 @@ pub(crate) trait GruenRoundMessage<F: JoltField> {
         q_at_zero: impl FnOnce() -> F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>>;
 
+    /// [`Self::checked_cubic`] with `q(1)` from a scanner, which must return it
+    /// exactly when `ℓ(1) = 0`, the only case that reads it. Any other
+    /// presence is a [`SumcheckKernelError::InvariantViolation`] with `reason`.
+    fn checked_scanned_cubic(
+        &self,
+        q_zero: F,
+        q_leading: F,
+        q_one: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>>;
+
+    /// [`Self::checked_toom`] with `q(0)` from a scanner, which must return it
+    /// exactly when `ℓ(0) = 0`, the only case that reads it. Any other
+    /// presence is a [`SumcheckKernelError::InvariantViolation`] with `reason`.
+    fn checked_scanned_toom(
+        &self,
+        q_evals: &[F],
+        q_zero: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>>;
+
     #[cfg(feature = "field-inline")]
     fn checked_linear(
         &self,
@@ -739,6 +922,41 @@ impl<F: JoltField> GruenRoundMessage<F> for GruenRound<'_, F> {
             })
     }
 
+    fn checked_scanned_cubic(
+        &self,
+        q_zero: F,
+        q_leading: F,
+        q_one: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if q_one.is_some() != self.linear_evals().1.is_zero() {
+            return Err(SumcheckKernelError::InvariantViolation { reason });
+        }
+        self.checked_cubic(q_zero, q_leading, previous_claim, round, || {
+            q_one.unwrap_or_else(F::zero)
+        })
+        .map_err(Into::into)
+    }
+
+    fn checked_scanned_toom(
+        &self,
+        q_evals: &[F],
+        q_zero: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if q_zero.is_some() != self.linear_evals().0.is_zero() {
+            return Err(SumcheckKernelError::InvariantViolation { reason });
+        }
+        self.checked_toom(q_evals, previous_claim, round, || {
+            q_zero.unwrap_or_else(F::zero)
+        })
+        .map_err(Into::into)
+    }
+
     #[cfg(feature = "field-inline")]
     fn checked_linear(
         &self,
@@ -764,6 +982,9 @@ pub(crate) fn try_par_sum_vecs<F: JoltField, E: Send>(
     task: impl Fn(usize) -> Result<Vec<F>, E> + Send + Sync,
 ) -> Result<Vec<F>, E> {
     let merge = |mut left: Vec<F>, right: Vec<F>| {
+        if left.is_empty() {
+            return right;
+        }
         for (left, right) in left.iter_mut().zip(right) {
             *left += right;
         }
@@ -827,6 +1048,10 @@ pub(crate) fn accumulate_triple_product<F: JoltField>(
     acc[2].fmadd((a_2 + a_m) * (b_2 + b_m), c_2 + c_m);
 }
 
+/// Small pair groups run on the calling thread to avoid queueing behind background work.
+#[cfg(feature = "parallel")]
+const SMALL_PAR_THRESHOLD: usize = 4096;
+
 /// `s(t)` samples at `t ∈ {0, 2, 3}` of the cubic triple-product summand
 /// `Σ_y a(y) · b(y) · c(y)` over the remaining low-to-high `(lo, hi)` pairs,
 /// through the deferred-reduction accumulator; `s(1)` comes from the engine's
@@ -842,8 +1067,8 @@ pub(crate) fn triple_product_round_evals<F: JoltField>(
     };
 
     #[cfg(feature = "parallel")]
-    {
-        (0..half)
+    if half > SMALL_PAR_THRESHOLD {
+        return (0..half)
             .into_par_iter()
             .fold(
                 || [F::Accumulator::default(); 3],
@@ -856,16 +1081,13 @@ pub(crate) fn triple_product_round_evals<F: JoltField>(
             .reduce(
                 || [F::zero(); 3],
                 |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
-            )
+            );
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let mut acc = [F::Accumulator::default(); 3];
-        for y in 0..half {
-            accumulate(y, &mut acc);
-        }
-        acc.map(F::Accumulator::reduce)
+    let mut acc = [F::Accumulator::default(); 3];
+    for y in 0..half {
+        accumulate(y, &mut acc);
     }
+    acc.map(F::Accumulator::reduce)
 }
 
 /// Sum per-pair-group evaluation contributions over `y = 0..groups` into a
@@ -889,8 +1111,8 @@ pub(crate) fn par_sum_pair_groups_reusing<F: JoltField, S: Send>(
     accumulate: impl Fn(&mut [F], &mut S, usize) + Send + Sync,
 ) -> Vec<F> {
     #[cfg(feature = "parallel")]
-    {
-        (0..groups)
+    if groups > SMALL_PAR_THRESHOLD {
+        return (0..groups)
             .into_par_iter()
             .fold(
                 || (vec![F::zero(); slots], scratch()),
@@ -900,17 +1122,14 @@ pub(crate) fn par_sum_pair_groups_reusing<F: JoltField, S: Send>(
                 },
             )
             .map(|(acc, _)| acc)
-            .reduce(|| vec![F::zero(); slots], merge_evals)
+            .reduce(|| vec![F::zero(); slots], merge_evals);
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let mut acc = vec![F::zero(); slots];
-        let mut scratch = scratch();
-        for y in 0..groups {
-            accumulate(&mut acc, &mut scratch, y);
-        }
-        acc
+    let mut acc = vec![F::zero(); slots];
+    let mut scratch = scratch();
+    for y in 0..groups {
+        accumulate(&mut acc, &mut scratch, y);
     }
+    acc
 }
 
 pub(crate) fn map_reduce_chunks<R: Send>(
@@ -926,16 +1145,15 @@ pub(crate) fn map_reduce_chunks<R: Send>(
     #[cfg(feature = "parallel")]
     {
         let chunks = len.div_ceil(chunk_size);
-        (0..chunks)
-            .into_par_iter()
-            .map(|c| map(c * chunk_size..((c + 1) * chunk_size).min(len)))
-            .reduce(identity, merge)
+        if chunks > 1 {
+            return (0..chunks)
+                .into_par_iter()
+                .map(|c| map(c * chunk_size..((c + 1) * chunk_size).min(len)))
+                .reduce(identity, merge);
+        }
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let _ = (merge, identity, chunk_size);
-        map(0..len)
-    }
+    let _ = (merge, identity, chunk_size);
+    map(0..len)
 }
 
 /// Collect `f(0), …, f(len − 1)`.
@@ -1000,7 +1218,7 @@ pub(crate) enum SplitLt<F> {
 impl<F: JoltField> SplitLt<F> {
     /// Variables of `lt_lo` over a `vars`-variable point; `lt_hi` and
     /// `eq_hi` take the rest.
-    const fn lo_vars(vars: usize) -> usize {
+    pub(super) const fn lo_vars(vars: usize) -> usize {
         vars / 2
     }
 
@@ -1037,6 +1255,19 @@ impl<F: JoltField> SplitLt<F> {
                 .map(|lt| lt + constant)
                 .collect(),
             eq_hi: EqPolynomial::<F>::evals(r_hi, None),
+        }
+    }
+
+    /// The tables `(lt_lo, lt_hi, eq_hi)` while low variables remain:
+    /// `LT[j] = lt_hi[hi] + eq_hi[hi] * lt_lo[lo]` at `j = hi * lt_lo.len() + lo`.
+    pub(crate) fn split(&self) -> Option<(&[F], &[F], &[F])> {
+        match self {
+            Self::Split {
+                lt_lo,
+                lt_hi,
+                eq_hi,
+            } => Some((lt_lo, lt_hi, eq_hi)),
+            Self::Dense(_) => None,
         }
     }
 
@@ -1232,6 +1463,22 @@ impl<B: WitnessBundle + Copy + PartialEq> BundleAccess<'_, B> {
     }
 }
 
+/// With `parallel`, spawning the drop keeps page unmapping off the Rayon pool.
+pub(crate) fn drop_on_dedicated_thread<T: Send + 'static>(name: &'static str, value: T) {
+    #[cfg(feature = "parallel")]
+    {
+        let spawned = Builder::new()
+            .name(name.to_owned())
+            .spawn(move || drop(value));
+        crate::mem::track_background_thread(spawned);
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = name;
+        drop(value);
+    }
+}
+
 pub(crate) struct PrefixCycleWeights<F: JoltField> {
     eq: TensorEqTable<F>,
     prefix: usize,
@@ -1241,17 +1488,30 @@ pub(crate) struct PrefixCycleWeights<F: JoltField> {
 impl<F: JoltField> PrefixCycleWeights<F> {
     const BLOCK_BITS: usize = 12;
 
+    /// Rows of a `2^log_t`-cycle domain with `prefix_cycles` before its
+    /// constant suffix: the prefix and one row for the suffix
+    /// ([`Self::rows`]).
+    pub(crate) fn row_count(log_t: usize, prefix_cycles: usize) -> usize {
+        prefix_cycles.min((1usize << log_t) - 1) + 1
+    }
+
     pub(crate) fn new(point: &[F], prefix_cycles: usize) -> Self {
-        let prefix = prefix_cycles.min((1usize << point.len()) - 1);
+        Self::new_with_min_inner_bits(point, prefix_cycles, Self::BLOCK_BITS)
+    }
+
+    pub(crate) fn new_with_min_inner_bits(
+        point: &[F],
+        prefix_cycles: usize,
+        min_inner_bits: usize,
+    ) -> Self {
+        let prefix = Self::row_count(point.len(), prefix_cycles) - 1;
         let active_bits = prefix.next_power_of_two().ilog2() as usize;
         let (leading_point, active_point) = point.split_at(point.len() - active_bits);
         // Every index below the prefix has zero leading coordinates.
         let scale = leading_point
             .iter()
             .fold(F::one(), |scale, &r| scale * (F::one() - r));
-        let inner_bits = active_bits
-            .div_ceil(2)
-            .max(active_bits.min(Self::BLOCK_BITS));
+        let inner_bits = active_bits.div_ceil(2).max(active_bits.min(min_inner_bits));
         Self {
             eq: TensorEqTable::new_with_scaling_and_split(
                 active_point,
@@ -1293,6 +1553,10 @@ impl<F: JoltField> PrefixCycleWeights<F> {
         }
     }
 
+    pub(crate) fn rows(&self) -> usize {
+        self.prefix + 1
+    }
+
     /// One weight per row `0..=prefix`, the last carrying the constant suffix.
     pub(crate) fn to_dense(&self) -> Vec<F> {
         map_indices(self.prefix + 1, |row| self.evaluate(row))
@@ -1304,6 +1568,63 @@ impl<F: JoltField> PrefixCycleWeights<F> {
             self.tail_mass
         } else {
             self.eq.evaluate_index(row)
+        }
+    }
+
+    /// When `start..start + len` lies strictly inside the prefix (`0..prefix`)
+    /// and within a single outer equality block, returns `(inner_slice, outer)`
+    /// so callers can accumulate `inner_slice[offset]` without multiplying per
+    /// cycle and apply `outer` once per merged slot.
+    #[cfg(test)]
+    pub(crate) fn single_outer_slice(&self, start: usize, len: usize) -> Option<(&[F], F)> {
+        if len == 0 {
+            return None;
+        }
+        let end = start.checked_add(len)?;
+        if end > self.prefix {
+            return None;
+        }
+        let e_in = self.eq.e_in();
+        let inner_len = e_in.len();
+        let outer_index = start / inner_len;
+        if (end - 1) / inner_len != outer_index {
+            return None;
+        }
+        let inner_start = start % inner_len;
+        Some((
+            &e_in[inner_start..inner_start + len],
+            self.eq.e_out()[outer_index],
+        ))
+    }
+
+    /// Invokes `f(offset, weight)` for each row in `start..start + len`,
+    /// hoisting the outer equality factor per inner block.
+    #[cfg(test)]
+    pub(crate) fn for_each_in_range(&self, start: usize, len: usize, mut f: impl FnMut(usize, F)) {
+        if len == 0 {
+            return;
+        }
+        let end = start + len;
+        assert!(end <= self.prefix + 1);
+        let prefix_end = end.min(self.prefix);
+        if start < prefix_end {
+            let e_in = self.eq.e_in();
+            let e_out = self.eq.e_out();
+            let inner_len = e_in.len();
+            let mut row = start;
+            while row < prefix_end {
+                let outer = e_out[row / inner_len];
+                let inner_start = row % inner_len;
+                let count = (inner_len - inner_start).min(prefix_end - row);
+                let base_offset = row - start;
+                for (i, &inner) in e_in[inner_start..inner_start + count].iter().enumerate() {
+                    f(base_offset + i, outer * inner);
+                }
+                row += count;
+            }
+        }
+        if end == self.prefix + 1 {
+            f(self.prefix - start, self.tail_mass);
         }
     }
 }
@@ -1571,9 +1892,18 @@ mod prefix_cycle_weights_tests {
                 }
                 assert_eq!(actual, expected);
                 assert_eq!(weights.to_dense(), expected);
-                for (row, value) in expected.into_iter().enumerate() {
-                    assert_eq!(weights.evaluate(row), value);
+                for (row, value) in expected.iter().enumerate() {
+                    assert_eq!(weights.evaluate(row), *value);
                 }
+                let mut ranged = Vec::new();
+                for start in (0..expected.len()).step_by(7) {
+                    let len = 7.min(expected.len() - start);
+                    weights.for_each_in_range(start, len, |offset, value| {
+                        assert_eq!(offset, ranged.len() - start);
+                        ranged.push(value);
+                    });
+                }
+                assert_eq!(ranged, expected);
             }
         }
     }
@@ -1583,5 +1913,126 @@ mod prefix_cycle_weights_tests {
         check::<Fr>();
         #[cfg(feature = "akita")]
         check::<Prime128Offset6A23801F>();
+    }
+
+    #[test]
+    fn prefix_cycle_weights_min_inner_bits_and_single_outer_slice_match_reference() {
+        use jolt_field::Ring as _;
+        for (log_t, prefix_cycles, min_inner_bits) in
+            [(18usize, 200_000usize, 16usize), (10, 777, 16)]
+        {
+            let point: Vec<Fr> = (0..log_t)
+                .map(|i| Fr::from_u64((i as u64) * 13 + 5))
+                .collect();
+            let baseline = PrefixCycleWeights::new(&point, prefix_cycles);
+            let wider =
+                PrefixCycleWeights::new_with_min_inner_bits(&point, prefix_cycles, min_inner_bits);
+            assert_eq!(wider.rows(), baseline.rows());
+            let (total_rows, prefix) = (wider.rows(), wider.rows() - 1);
+            assert!(
+                wider.single_outer_slice(0, 0).is_none()
+                    && wider.single_outer_slice(prefix, 1).is_none()
+            );
+            let step = 1usize << min_inner_bits.min(log_t);
+            for (start, len) in [
+                (0usize, step.min(prefix)),
+                (7, 513usize.min(prefix.saturating_sub(7))),
+                (
+                    step.saturating_sub(5),
+                    10usize.min(total_rows.saturating_sub(step.saturating_sub(5))),
+                ),
+            ] {
+                if len == 0 || start + len > total_rows {
+                    continue;
+                }
+                let (mut r, mut w) = (Vec::with_capacity(len), Vec::with_capacity(len));
+                baseline.for_each_in_range(start, len, |_, v| r.push(v));
+                wider.for_each_in_range(start, len, |_, v| w.push(v));
+                assert_eq!(w, r);
+                if let Some((inner, outer)) = wider.single_outer_slice(start, len) {
+                    assert_eq!(inner.iter().map(|&v| v * outer).collect::<Vec<_>>(), r);
+                } else {
+                    let ilen = wider.eq.e_in().len();
+                    assert!(start + len > prefix || start / ilen != (start + len - 1) / ilen);
+                }
+            }
+            assert_eq!(wider.evaluate(prefix), baseline.evaluate(prefix));
+        }
+    }
+
+    #[test]
+    fn par_sum_pair_groups_reusing_matches_serial_across_threshold() {
+        use super::par_sum_pair_groups_reusing;
+        #[cfg(feature = "parallel")]
+        use super::SMALL_PAR_THRESHOLD;
+        use jolt_field::{Fr, Ring as _, Zero as _};
+
+        #[cfg(feature = "parallel")]
+        let sizes = [0usize, SMALL_PAR_THRESHOLD, SMALL_PAR_THRESHOLD + 1];
+        #[cfg(not(feature = "parallel"))]
+        let sizes = [0usize, 17];
+        for groups in sizes {
+            let mut expected = vec![Fr::zero(); 3];
+            for y in 0..groups {
+                let x = Fr::from_u64((y as u64).wrapping_mul(13).wrapping_add(5));
+                expected[0] += x;
+                expected[1] += x * x;
+                expected[2] += x + Fr::from_u64(y as u64);
+            }
+            let got: Vec<Fr> = par_sum_pair_groups_reusing(
+                groups,
+                3,
+                || [Fr::zero(); 2],
+                |acc, scratch, y| {
+                    let x = Fr::from_u64((y as u64).wrapping_mul(13).wrapping_add(5));
+                    scratch[0] = x;
+                    scratch[1] = x * x;
+                    acc[0] += scratch[0];
+                    acc[1] += scratch[1];
+                    acc[2] += scratch[0] + Fr::from_u64(y as u64);
+                },
+            );
+            assert_eq!(got, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod round_order_tests {
+    use jolt_field::Fr;
+
+    use super::RoundOrder;
+    use crate::SumcheckKernelError;
+
+    fn accepts(order: &RoundOrder, bind: bool, round: usize) -> bool {
+        order.check_round::<Fr>(bind, round).is_ok()
+    }
+
+    /// `ProveRounds`' contract: no bind on round 0, the previous round's
+    /// challenge on each later round, then one final bind.
+    #[test]
+    fn accepts_only_the_driver_order() {
+        assert!(RoundOrder::new(1).check_final_bind::<Fr>().is_err());
+
+        let mut order = RoundOrder::new(2);
+        assert!(!accepts(&order, true, 0));
+        assert!(!accepts(&order, true, 1));
+        assert!(accepts(&order, false, 0));
+        order.record_message();
+        assert!(!accepts(&order, false, 0));
+        assert!(!accepts(&order, false, 1));
+        assert!(order.check_final_bind::<Fr>().is_err());
+        assert!(accepts(&order, true, 1));
+        order.advance();
+        order.record_message();
+        assert!(!accepts(&order, true, 2));
+        assert!(matches!(
+            order.progress().require_complete::<Fr>(),
+            Err(SumcheckKernelError::NotFullyBound { remaining: 1 })
+        ));
+        assert!(order.check_final_bind::<Fr>().is_ok());
+        order.advance();
+        assert!(order.check_final_bind::<Fr>().is_err());
+        assert!(order.progress().require_complete::<Fr>().is_ok());
     }
 }

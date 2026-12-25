@@ -31,7 +31,22 @@ bn254 = [
   "dep:num-traits",
   "jolt-field/bn254",
 ]
-parallel = ["dep:rayon", "jolt-poly/parallel"]
+bls12-381 = [
+  "dep:ark-bls12-381",
+  "dep:ark-ec",
+  "dep:ark-ff",
+  "dep:ark-serialize",
+  "dep:ark-std",
+  "dep:thiserror",
+  "jolt-field/bls12-381",
+]
+parallel = [
+  "dep:rayon",
+  "jolt-poly/parallel",
+  "ark-ec?/parallel",
+  "ark-ff?/parallel",
+  "ark-std?/parallel",
+]
 
 [dependencies]
 jolt-field = { path = "../jolt-field", default-features = false }
@@ -40,7 +55,7 @@ jolt-transcript = { path = "../jolt-transcript", default-features = false }
 serde = { workspace = true, features = ["derive", "alloc"] }
 rand_core = { workspace = true }
 
-# Arkworks — BN254 backend (internal, gated behind `bn254` feature)
+ark-bls12-381 = { workspace = true, features = ["curve"], optional = true }
 ark-bn254 = { workspace = true, features = ["curve"], optional = true }
 ark-ec = { workspace = true, optional = true }
 ark-ff = { workspace = true, optional = true }
@@ -50,10 +65,13 @@ num-bigint = { workspace = true, optional = true }
 num-integer = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
+jolt-optimizations = { workspace = true }
 ark-std = { workspace = true }
 rand_chacha = { workspace = true }
+sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 bincode = { workspace = true }
 criterion = { workspace = true }
@@ -65,25 +83,33 @@ jolt-transcript = { workspace = true, features = [
 
 [[test]]
 name = "coverage"
-required-features = ["bn254"]
 
 [[test]]
 name = "group_laws"
-required-features = ["bn254"]
 
 [[test]]
 name = "pairing"
-required-features = ["bn254"]
 
 [[test]]
 name = "pedersen"
-required-features = ["bn254"]
 
 [[test]]
 name = "serialization"
-required-features = ["bn254"]
 
 [[bench]]
 name = "crypto"
 harness = false
 required-features = ["bn254"]
+
+[[bench]]
+name = "curves"
+harness = false
+
+[[test]]
+name = "bls12_381_routines"
+required-features = ["bls12-381"]
+
+[[bench]]
+name = "curve_routines"
+harness = false
+required-features = ["bls12-381", "bn254", "parallel"]

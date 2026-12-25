@@ -4,7 +4,7 @@
 
 use jolt_field::Ring;
 
-use crate::{challenge, derived, opening, Expr};
+use crate::{challenge, derived, opening, Expr, FactoredExpr};
 
 /// Id supplier for the value claim-reduction shape: three upstream openings
 /// folded by `gamma`, reduced to three openings at the shared reduction point,
@@ -37,15 +37,16 @@ pub fn value_reduction_input<F: Ring, S: ValueReductionIds>(
     opening(c0) + gamma.clone() * opening(c1) + gamma.clone().pow(2) * opening(c2)
 }
 
-/// `EqSpartan · (r₀ + γ·r₁ + γ²·r₂)`, expanded.
+/// `EqSpartan · (r₀ + γ·r₁ + γ²·r₂)`.
 pub fn value_reduction_output<F: Ring, S: ValueReductionIds>(
-) -> Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
+) -> FactoredExpr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
     let gamma: Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> = challenge(S::gamma());
     let eq_spartan = derived(S::eq_spartan());
     let [r0, r1, r2] = S::reduced();
-    eq_spartan.clone() * opening(r0)
-        + eq_spartan.clone() * gamma.clone() * opening(r1)
-        + eq_spartan * gamma.pow(2) * opening(r2)
+    FactoredExpr::product(vec![
+        eq_spartan,
+        opening(r0) + gamma.clone() * opening(r1) + gamma.pow(2) * opening(r2),
+    ])
 }
 
 /// One increment-reduction source group: two semantic openings of the same
@@ -98,11 +99,11 @@ pub fn increment_reduction_input<F: Ring, S: IncrementReductionIds>(
     expr
 }
 
-/// `Σ_g γ^(2g) · (Eq_rw + γ·Eq_val) · reduced_g`, expanded.
+/// `Σ_g γ^(2g) · (Eq_rw + γ·Eq_val) · reduced_g`.
 pub fn increment_reduction_output<F: Ring, S: IncrementReductionIds>(
-) -> Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
+) -> FactoredExpr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
     let gamma: Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> = challenge(S::gamma());
-    let mut expr = Expr::zero();
+    let mut expr = FactoredExpr::zero();
     for (group_index, group) in S::groups().into_iter().enumerate() {
         let [eq_read_write, eq_val] = group.eq_publics;
         let coefficient = derived(eq_read_write) + gamma.clone() * derived(eq_val);
@@ -111,7 +112,11 @@ pub fn increment_reduction_output<F: Ring, S: IncrementReductionIds>(
             reason = "group counts are tiny constants (at most two per protocol family)"
         )]
         let offset = 2 * group_index;
-        expr = expr + gamma.clone().pow(offset) * coefficient * opening(group.reduced);
+        expr = expr
+            + FactoredExpr::product(vec![
+                gamma.clone().pow(offset) * coefficient,
+                opening(group.reduced),
+            ]);
     }
     expr
 }
@@ -185,7 +190,7 @@ macro_rules! instantiate_value_reduction {
             }
             fn output_expression<F: ::jolt_field::Ring>(
                 &self,
-            ) -> $crate::Expr<F, $opening_id, $derived_id, $challenge_id> {
+            ) -> $crate::FactoredExpr<F, $opening_id, $derived_id, $challenge_id> {
                 $crate::twist::claim_reductions::value_reduction_output::<F, Self>()
             }
         }
@@ -254,7 +259,7 @@ macro_rules! instantiate_increment_reduction {
             }
             fn output_expression<F: ::jolt_field::Ring>(
                 &self,
-            ) -> $crate::Expr<F, $opening_id, $derived_id, $challenge_id> {
+            ) -> $crate::FactoredExpr<F, $opening_id, $derived_id, $challenge_id> {
                 $crate::twist::claim_reductions::increment_reduction_output::<F, Self>()
             }
         }

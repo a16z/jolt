@@ -59,7 +59,9 @@ use rayon::prelude::*;
 
 use super::registers_read_write::address::{OperandEq, RegisterAddressState};
 use super::registers_read_write::sparse::layout::{merge_bind, split_pair_group, Cell};
-use super::registers_read_write::sparse::ops::{bind_sparse_entries_in_place, pair_aligned_bounds};
+use super::registers_read_write::sparse::ops::bind_sparse_entries_in_place;
+#[cfg(feature = "parallel")]
+use super::registers_read_write::sparse::ops::pair_aligned_bounds;
 use super::support::{
     map_indices, map_reduce_chunks, pin_derived_term, GruenRoundMessage, RoundChallenges,
 };
@@ -73,6 +75,7 @@ use jolt_witness::field_inline::FieldInlineWitnessOracle;
 /// Entry count above which the round accumulation and the bind run over
 /// pair-aligned parallel blocks (the v2-port `DENSE_BIND_PAR_THRESHOLD`
 /// convention — below it the sequential walk beats the fork/join overhead).
+#[cfg(feature = "parallel")]
 const PARALLEL_THRESHOLD: usize = 1 << 12;
 
 /// One non-zero cell of the conceptual `K × T` field register matrices: the bound `Val`
@@ -761,7 +764,7 @@ impl<F: JoltField> FieldReadWriteKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for FieldReadWriteKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for FieldReadWriteKernel<F> {
     fn num_rounds(&self) -> usize {
         self.log_t + self.log_k
     }
@@ -771,19 +774,19 @@ impl<F: JoltField> ProveRounds<F> for FieldReadWriteKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
         if self.challenges.bound() < self.log_t {
-            self.cycle_round_message(round, previous_claim)
+            Ok(self.cycle_round_message(round, previous_claim)?)
         } else {
-            self.address.round_message(round, previous_claim)
+            Ok(self.address.round_message(round, previous_claim)?)
         }
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

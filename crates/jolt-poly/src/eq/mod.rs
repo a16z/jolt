@@ -1,4 +1,4 @@
-use crate::MultilinearEvaluation;
+use crate::{MultilinearEvaluation, PolyField};
 use jolt_field::Field;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,6 @@ pub mod alloc;
 mod build;
 mod cached;
 mod scalar;
-use jolt_field::JoltField;
 pub use scalar::{
     boolean_bits_msb, boolean_index_msb, boolean_point_msb, eq_index, eq_index_msb, try_eq_mle,
 };
@@ -27,9 +26,6 @@ pub struct EqPolynomial<F: Field> {
     point: Vec<F>,
 }
 
-#[cfg(feature = "parallel")]
-const PAR_THRESHOLD: usize = 1024;
-
 impl<F: Field> EqPolynomial<F> {
     pub fn new(point: Vec<F>) -> Self {
         Self { point }
@@ -39,60 +35,11 @@ impl<F: Field> EqPolynomial<F> {
         self.point.len()
     }
 
-    /// Materializes all $2^n$ evaluations of $\widetilde{eq}(\cdot, r)$ over the Boolean hypercube.
-    ///
-    /// Uses a bottom-up doubling construction: starting from `[1]`, each coordinate
-    /// $r_i$ doubles the table by producing entries $e \cdot (1 - r_i)$ and $e \cdot r_i$.
-    ///
-    /// Time: $O(2^n)$. Space: $O(2^n)$.
+    /// Materializes all $2^n$ Boolean evaluations in index order, with the
+    /// first coordinate as the most significant bit, in $O(2^n)$ time and space.
     #[tracing::instrument(skip_all, name = "EqPolynomial::evaluations")]
     pub fn evaluations(&self) -> Vec<F> {
-        let n = self.point.len();
-        let size = 1usize << n;
-        let mut table = Vec::with_capacity(size);
-        table.push(F::one());
-
-        for &r_i in &self.point {
-            let one_minus_r_i = F::one() - r_i;
-            let prev_len = table.len();
-
-            table.resize(prev_len * 2, F::zero());
-
-            // Process in reverse to avoid overwriting entries we still need.
-            // After this loop, table[2*j] = old[j] * (1 - r_i) and
-            // table[2*j+1] = old[j] * r_i.
-            #[cfg(feature = "parallel")]
-            {
-                if prev_len >= PAR_THRESHOLD {
-                    use rayon::prelude::*;
-                    let prev: Vec<F> = table[..prev_len].to_vec();
-                    let dest = &mut table[..prev_len * 2];
-                    dest.par_chunks_mut(2)
-                        .zip(prev.par_iter())
-                        .for_each(|(pair, &base)| {
-                            pair[0] = base * one_minus_r_i;
-                            pair[1] = base * r_i;
-                        });
-                } else {
-                    for j in (0..prev_len).rev() {
-                        let base = table[j];
-                        table[2 * j] = base * one_minus_r_i;
-                        table[2 * j + 1] = base * r_i;
-                    }
-                }
-            }
-
-            #[cfg(not(feature = "parallel"))]
-            {
-                for j in (0..prev_len).rev() {
-                    let base = table[j];
-                    table[2 * j] = base * one_minus_r_i;
-                    table[2 * j + 1] = base * r_i;
-                }
-            }
-        }
-
-        table
+        Self::evals(&self.point, None)
     }
 
     /// Evaluates $\widetilde{eq}(p, r)$ at a single point without materializing the full table.
@@ -116,7 +63,7 @@ impl<F: Field> EqPolynomial<F> {
     }
 }
 
-impl<F: JoltField> MultilinearEvaluation<F> for EqPolynomial<F> {
+impl<F: PolyField> MultilinearEvaluation<F> for EqPolynomial<F> {
     fn num_vars(&self) -> usize {
         self.point.len()
     }
@@ -201,21 +148,6 @@ mod tests {
     }
 
     #[test]
-    fn parallel_evaluations_sum_is_one() {
-        // num_vars=11 -> 2048 entries, above PAR_THRESHOLD=1024
-        // Verifies the parallel path produces a valid eq table whose entries sum to 1.
-        let mut rng = ChaCha20Rng::seed_from_u64(300);
-        let n = 11;
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-        let eq = EqPolynomial::new(point);
-        let table = eq.evaluations();
-
-        assert_eq!(table.len(), 1 << n);
-        let sum: Fr = table.iter().copied().sum();
-        assert_eq!(sum, Fr::one());
-    }
-
-    #[test]
     fn evaluate_cross_verification_random_point() {
         let mut rng = ChaCha20Rng::seed_from_u64(302);
         let n = 6;
@@ -267,17 +199,6 @@ mod tests {
     }
 
     #[test]
-    fn evals_serial_matches_instance() {
-        let mut rng = ChaCha20Rng::seed_from_u64(400);
-        for n in 1..=8 {
-            let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-            let instance = EqPolynomial::new(r.clone()).evaluations();
-            let via_static = EqPolynomial::<Fr>::evals_serial(&r, None);
-            assert_eq!(instance, via_static, "mismatch for n={n}");
-        }
-    }
-
-    #[test]
     fn evals_parallel_matches_serial() {
         let mut rng = ChaCha20Rng::seed_from_u64(401);
         for n in [5, 10, 12] {
@@ -317,20 +238,20 @@ mod tests {
     }
 
     #[test]
-    fn parallel_evaluations_pointwise_correctness() {
-        // Verifies that the parallel path in evaluations() produces the correct
-        // entry at every index — catches layout mismatches (blocked vs interleaved).
+    fn large_evaluations_match_boolean_indices() {
         let mut rng = ChaCha20Rng::seed_from_u64(500);
-        let n = 12; // 4096 entries, well above PAR_THRESHOLD=1024
+        let n = 17;
         let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-        let eq = EqPolynomial::new(point);
-        let table = eq.evaluations();
+        let table = EqPolynomial::new(point.clone()).evaluations();
         assert_eq!(table.len(), 1 << n);
+        assert_eq!(table.iter().copied().sum::<Fr>(), Fr::one());
 
         for (idx, &entry) in table.iter().enumerate() {
-            let bits = index_to_bits(idx, n);
-            let expected = eq.evaluate(&bits);
-            assert_eq!(entry, expected, "mismatch at index {idx}");
+            assert_eq!(
+                entry,
+                eq_index(&point, idx as u128),
+                "mismatch at index {idx}"
+            );
         }
     }
 

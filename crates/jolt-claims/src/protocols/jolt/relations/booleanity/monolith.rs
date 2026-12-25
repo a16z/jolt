@@ -2,7 +2,7 @@ use jolt_field::Ring;
 use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::geometry::booleanity::{booleanity_cycle_output, BooleanityDimensions};
-use crate::protocols::jolt::{BooleanityChallenge, JoltExpr, JoltRelationId};
+use crate::protocols::jolt::{BooleanityChallenge, JoltExpr, JoltFactoredExpr, JoltRelationId};
 use crate::{InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck};
 
 /// The committed per-family `Ra` openings produced by the cycle phase; every
@@ -79,7 +79,7 @@ impl SymbolicSumcheck for Booleanity {
         JoltExpr::zero()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         booleanity_cycle_output(self.shape)
     }
 }

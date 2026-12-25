@@ -1,11 +1,11 @@
 #![cfg(feature = "akita")]
 //! Verify an accumulated outer proof, consume its input batch, and export its direct-fold obligations.
 use akita_types::setup_claims::{SetupBatchStatement, SetupClaim, SetupQuery};
-use jolt_akita::deferred::{SetupClaimAccumulator, SetupClaimAdvice, SetupMode};
-use jolt_akita::{
-    AkitaError, AkitaField, AkitaScheme, AkitaVerificationContext, AkitaVerifierTranscript,
-};
 use jolt_akita_recursion::{InnerProof, Preprocessing, Vc};
+use jolt_akita_verifier::deferred::{SetupClaimAccumulator, SetupClaimAdvice, SetupMode};
+use jolt_akita_verifier::{
+    AkitaError, AkitaField, AkitaVerificationContext, AkitaVerifierScheme, AkitaVerifierTranscript,
+};
 use serde::{Deserialize, Serialize};
 use std::slice::Iter;
 
@@ -63,7 +63,7 @@ impl ExternalInput {
         observe(Event::JoltStart);
         let result = jolt_verifier::verifier::verify_with_context::<
             AkitaField,
-            AkitaScheme,
+            AkitaVerifierScheme,
             Vc,
             AkitaVerifierTranscript<'_>,
         >(

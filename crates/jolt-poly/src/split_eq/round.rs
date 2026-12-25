@@ -1,5 +1,8 @@
 use super::{GruenRound, GruenRoundMut};
-use crate::split_eq::recovery::{mul_linear, PreparedLinearRecovery};
+use crate::split_eq::recovery::{
+    gruen_mul_linear, gruen_recover_endpoint, mul_linear, PreparedLinearRecovery,
+};
+use crate::split_eq::split_eq_vars;
 use crate::{BindingOrder, UnivariatePoly};
 use jolt_field::Field;
 
@@ -67,6 +70,18 @@ impl<'state, F: Field> GruenRound<'state, F> {
     /// Toom samples are `q(1)..q(d-1), q`'s leading coefficient, with `d>=2`.
     /// The caller must supply at least two entries in `q_evals`.
     /// The missing `q(0)` is evaluated only when `l(0)` vanishes.
+    ///
+    /// With three or more finite samples, the factorials through `(d-1)!`
+    /// must be invertible, requiring field characteristic greater than `d-1`.
+    /// Two finite samples use only `0, 1` and work in characteristic two;
+    /// for more samples there, use [`Self::recover_q_one`] and
+    /// [`Self::gruen_mul`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `q_evals` is empty and the current scalar is nonzero.
+    /// [`UnivariatePoly::from_evals_toom`] panics if interpolation requires a
+    /// factorial with no inverse.
     pub fn gruen_poly_from_evals(
         &self,
         q_evals: &[F],
@@ -100,23 +115,27 @@ impl<'state, F: Field> GruenRound<'state, F> {
 
     fn recover_q_zero(&self, q_one: F, hint: F, q_at_zero: impl FnOnce() -> F) -> Result<F, F> {
         let (l_zero, l_one) = self.linear_evals();
-        if let Some(inverse) = l_zero.inverse() {
-            Ok((hint - l_one * q_one) * inverse)
-        } else {
-            let q_zero = q_at_zero();
-            let actual = l_zero * q_zero + l_one * q_one;
-            if actual == hint {
-                Ok(q_zero)
-            } else {
-                Err(actual)
-            }
-        }
+        gruen_recover_endpoint(l_one * q_one, l_zero, hint, q_at_zero)
     }
 
-    /// Multiplies the coefficient-form inner polynomial by the current linear factor.
+    /// Recovers `q(1)` for this round's `s = l*q` from `q(0)` and its claim.
+    ///
+    /// Calls `q_at_one` once only when `l(1)` is zero, including a zero current
+    /// scalar; returns `Err` containing the actual endpoint sum if the claim fails.
+    pub fn recover_q_one(
+        &self,
+        q_zero: F,
+        s_0_plus_s_1: F,
+        q_at_one: impl FnOnce() -> F,
+    ) -> Result<F, F> {
+        let (l_zero, l_one) = self.linear_evals();
+        gruen_recover_endpoint(l_zero * q_zero, l_one, s_0_plus_s_1, q_at_one)
+    }
+
+    /// Multiplies the coefficient-form inner polynomial by the current linear factor,
+    /// retaining `q_coeffs.len() + 1` coefficients, including trailing zeros.
     pub fn gruen_mul(&self, q_coeffs: &[F]) -> UnivariatePoly<F> {
-        let (at_zero, at_one) = self.linear_evals();
-        mul_linear(q_coeffs, at_zero, at_one - at_zero)
+        gruen_mul_linear(self.linear_evals(), q_coeffs)
     }
 
     fn zero_round(coefficients: usize, hint: F) -> Result<UnivariatePoly<F>, F> {
@@ -137,15 +156,14 @@ impl<F: Field> GruenRoundMut<'_, F> {
     }
 
     pub fn bind(self, challenge: F) {
+        let split = split_eq_vars(self.state.point.len()).high;
         match self.state.binding_order {
             BindingOrder::LowToHigh => {
                 let point = self.coordinate;
                 let product = point * challenge;
                 self.state.current_scalar *= F::one() - point - challenge + product + product;
                 self.state.current_index -= 1;
-                if self.state.point.len() / 2 < self.state.current_index
-                    && self.state.e_in_vec.len() > 1
-                {
+                if split < self.state.current_index && self.state.e_in_vec.len() > 1 {
                     let _ = self.state.e_in_vec.pop();
                 } else if 0 < self.state.current_index && self.state.e_out_vec.len() > 1 {
                     let _ = self.state.e_out_vec.pop();
@@ -156,9 +174,7 @@ impl<F: Field> GruenRoundMut<'_, F> {
                 let product = point * challenge;
                 self.state.current_scalar *= F::one() - point - challenge + product + product;
                 self.state.current_index += 1;
-                if self.state.current_index <= self.state.point.len() / 2
-                    && self.state.e_in_vec.len() > 1
-                {
+                if self.state.current_index <= split && self.state.e_in_vec.len() > 1 {
                     let _ = self.state.e_in_vec.pop();
                 } else if self.state.current_index <= self.state.point.len()
                     && self.state.e_out_vec.len() > 1

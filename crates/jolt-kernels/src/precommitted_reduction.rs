@@ -34,6 +34,8 @@
 //! expected-output algebra encodes; reproduce it exactly, do not "fix" it to
 //! the unpadded true polynomial.
 
+pub(crate) mod device;
+
 use std::marker::PhantomData;
 
 use jolt_claims::protocols::jolt::relations::claim_reductions::bytecode::BytecodeReductionIntermediateClaims;
@@ -43,7 +45,7 @@ use jolt_claims::protocols::jolt::{
 use jolt_field::JoltField;
 use jolt_poly::{BindingOrder, EqPolynomial, Polynomial, UnivariatePoly};
 use jolt_riscv::JoltInstructionRow;
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::SumcheckInputClaims;
 use jolt_verifier::stages::stage6b::committed_reduction_cycle_phase::{
     BytecodeReductionCyclePhase, BytecodeReductionCyclePhaseOutputClaims,
@@ -132,6 +134,10 @@ impl<F: JoltField> PrecommittedTables<F> {
         };
         #[cfg(not(feature = "parallel"))]
         let [eval_0, eval_2] = (0..half).fold([F::zero(); 2], |acc, j| accumulate(acc, term(j)));
+        self.interpolate([eval_0, eval_2], previous_claim)
+    }
+
+    fn interpolate(&self, [eval_0, eval_2]: [F; 2], previous_claim: F) -> UnivariatePoly<F> {
         let eval_1 = previous_claim * self.scale_inv - eval_0;
         let c2 = (eval_0 - eval_1 - eval_1 + eval_2) * self.two_inv;
         let c1 = eval_1 - eval_0 - c2;
@@ -315,7 +321,7 @@ impl<F: JoltField, R> CycleReductionKernel<F, R> {
     }
 }
 
-impl<F: JoltField, R> ProveRounds<F> for CycleReductionKernel<F, R> {
+impl<F: JoltField, R> ProveRounds<F, SumcheckKernelError<F>> for CycleReductionKernel<F, R> {
     fn num_rounds(&self) -> usize {
         self.reduction.cycle_phase_total_rounds()
     }
@@ -325,7 +331,7 @@ impl<F: JoltField, R> ProveRounds<F> for CycleReductionKernel<F, R> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         Ok(self.tables.prove_round(
             self.reduction.cycle_phase_rounds(),
             bind,
@@ -334,7 +340,7 @@ impl<F: JoltField, R> ProveRounds<F> for CycleReductionKernel<F, R> {
         ))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         let total_rounds = self.num_rounds();
         self.tables
             .finish_rounds(self.reduction.cycle_phase_rounds(), total_rounds, bind);
@@ -367,7 +373,7 @@ impl<F: JoltField, R> AddressReductionKernel<F, R> {
     }
 }
 
-impl<F: JoltField, R> ProveRounds<F> for AddressReductionKernel<F, R> {
+impl<F: JoltField, R> ProveRounds<F, SumcheckKernelError<F>> for AddressReductionKernel<F, R> {
     fn num_rounds(&self) -> usize {
         self.reduction.address_phase_total_rounds()
     }
@@ -377,7 +383,7 @@ impl<F: JoltField, R> ProveRounds<F> for AddressReductionKernel<F, R> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         Ok(self.tables.prove_round(
             self.reduction.address_phase_rounds(),
             bind,
@@ -386,7 +392,7 @@ impl<F: JoltField, R> ProveRounds<F> for AddressReductionKernel<F, R> {
         ))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         let total_rounds = self.num_rounds();
         self.tables
             .finish_rounds(self.reduction.address_phase_rounds(), total_rounds, bind);

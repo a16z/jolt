@@ -59,7 +59,31 @@
 //!
 //! - [`ROOT_SPAN`] carries `trace_length`,
 //! - `prove_batch` carries `num_rounds` and `members`,
-//! - `sumcheck_round` carries `round`.
+//! - `sumcheck_round` carries `round`,
+//! - `<Relation>::prepare` carries `kernel`, the type of the `SumcheckKernel`
+//!   it built; an absent optional member's span builds none and leaves the
+//!   field empty. `SpartanOuterUniskip::prepare` and
+//!   `SpartanProductUniskip::prepare` carry `kernel` too: the
+//!   `UniskipKernel::implementation` serving the front, which
+//!   `KernelContext::prepare_outer_uniskip` and
+//!   `KernelContext::prepare_product_uniskip` record for every backend.
+//!   `summary.json`'s `kernels` lists the `kernel` field of
+//!   every span whose tracing target starts with `jolt_`, so such a span uses
+//!   that field name for nothing else. A device slot, and both prepare spans
+//!   of a paired CUDA uni-skip front and remainder, also record
+//!   `gang_size`, then `plan_bytes` once there is a plan and `declined` on a
+//!   decline; `kernels` carries all three.
+//! - `RamInitialOpeningEvaluation::evaluate` ([`INITIAL_RAM_OPENING_SEAM_SPANS`])
+//!   carries `kernel`, the type of the `RamInitialOpeningEvaluation` that
+//!   served the batch. A device evaluator that admits or declines a batch
+//!   with advice also records the device slot fields.
+//!
+//! `summary.json`'s `devices` and `transfers` come from two events and one
+//! span's duration: a `cuda_device` event per worker carries its device
+//! descriptor as JSON in `cuda_device`, the `cuda_transfers` event carries
+//! `cuda_trace_bytes` and the `h2d_*` and `d2h_*` totals, and the
+//! `ResidentTrace::upload` span times the upload behind
+//! `transfers.trace_upload_gbps`.
 //!
 //! Everything else is label-only; fields are additive (adding one is not a
 //! schema change, removing or renaming one is).

@@ -3,6 +3,7 @@
 //! Used in sumcheck proofs to save one field element per round polynomial.
 //! The linear term is recoverable from the sumcheck claim `f(0) + f(1)`.
 
+use core::iter::once;
 use jolt_field::Field;
 use serde::{Deserialize, Serialize};
 
@@ -51,8 +52,8 @@ impl<F: Field> CompressedPoly<F> {
 
     /// Evaluates the polynomial at `point` using the hint `h = f(0) + f(1)`.
     ///
-    /// Recovers the linear term, then evaluates via ascending-power accumulation
-    /// in O(d) multiplications.
+    /// Recovers the linear term, then evaluates by Horner's rule in `d`
+    /// multiplications.
     ///
     /// # Panics
     /// Panics if the polynomial is empty ([`is_empty`](Self::is_empty)).
@@ -109,25 +110,25 @@ pub fn eval_round_wire<F: Field>(format: WireFormat<F>, wire: &[F], claim: F, po
     match format {
         WireFormat::Compressed => {
             let (constant, linear, higher) = recover_compressed_terms(wire, claim);
-            let mut power = point;
-            let mut sum = constant + point * linear;
-            for &coefficient in higher {
-                power *= point;
-                sum += coefficient * power;
-            }
-            sum
+            constant + horner_above_constant(once(linear).chain(higher.iter().copied()), point)
         }
         WireFormat::EqFactored { tau } => {
             let constant = claim - tau * wire.iter().copied().sum::<F>();
-            constant
-                + wire
-                    .iter()
-                    .rev()
-                    .copied()
-                    .fold(F::zero(), |acc, coefficient| acc * point + coefficient)
-                    * point
+            constant + horner_above_constant(wire.iter().copied(), point)
         }
     }
+}
+
+/// `sum_i c_i point^(i+1)` for `coefficients = [c_0, c_1, ...]` by Horner's
+/// rule, one product per coefficient.
+#[inline]
+pub(crate) fn horner_above_constant<F: Field>(
+    coefficients: impl DoubleEndedIterator<Item = F>,
+    point: F,
+) -> F {
+    coefficients
+        .rev()
+        .fold(F::zero(), |acc, coefficient| (acc + coefficient) * point)
 }
 
 #[inline]

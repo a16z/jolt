@@ -185,15 +185,22 @@ mod tests {
         let trace_dimensions = TraceDimensions::new(4);
         Stage5Sumchecks::<Fr> {
             instruction_read_raf: InstructionReadRaf::new(
-                InstructionReadRafDimensions::try_from((5, 128, 3)).unwrap(),
+                InstructionReadRafDimensions::try_from((trace_dimensions.log_t(), 128, 4)).unwrap(),
             ),
             ram_ra_claim_reduction: RamRaClaimReduction::new(trace_dimensions, 3),
             registers_val_evaluation: RegistersValEvaluation::new(trace_dimensions),
             #[cfg(feature = "field-inline")]
             field_registers_val_evaluation: FieldRegistersValEvaluation::new(
-                FieldRegistersTraceDimensions::new(4),
+                FieldRegistersTraceDimensions::new(trace_dimensions.log_t()),
             ),
         }
+    }
+
+    #[test]
+    fn degree_schedule_includes_all_stage_members() {
+        let schedule = sumchecks().degree_schedule().unwrap();
+        let expected = [vec![2; 128], vec![6; 4]].concat();
+        assert_eq!(schedule.degrees(), expected);
     }
 
     fn claims() -> Stage5OutputClaims<Fr> {

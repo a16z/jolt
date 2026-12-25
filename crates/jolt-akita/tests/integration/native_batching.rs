@@ -17,7 +17,7 @@ use jolt_akita::{
 };
 use jolt_openings::{
     BatchOpeningScheme, CommitmentScheme, EvaluationClaim, GroupBatchOpening, GroupOpeningClaim,
-    OpeningsError, VerifierOpeningClaim,
+    OpeningsError, VerifierCommitmentScheme, VerifierGroupBatchOpening, VerifierOpeningClaim,
 };
 use jolt_poly::{MultilinearPoly, OneHotPolynomial};
 use jolt_transcript::{protocol_tag, prover_transcript, verifier_transcript, Blake2b512, Keccak};
@@ -499,7 +499,7 @@ fn akita_native_batching_rejects_tampered_verifier_inputs() {
 }
 
 fn assert_native_verify_rejects(
-    setup: &<AkitaScheme as CommitmentScheme>::VerifierSetup,
+    setup: &<AkitaScheme as VerifierCommitmentScheme>::VerifierSetup,
     statement: jolt_akita::AkitaNativeBatchStatement,
     proof: &jolt_akita::AkitaBatchProof,
 ) {

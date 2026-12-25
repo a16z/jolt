@@ -1,0 +1,20 @@
+name: Spell check
+
+# No path filter: typos checks documentation as well as code, so it also runs
+# on the documentation-only changes that rust.yml's path filter skips.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  typos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+        with:
+          files: .

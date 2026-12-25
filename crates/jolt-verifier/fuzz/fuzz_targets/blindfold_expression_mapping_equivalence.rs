@@ -118,7 +118,6 @@ fuzz_target!(|data: &[u8]| {
     let derived_ids = [
         JoltDerivedId::from(RamReadWritePublic::EqCycle),
         JoltDerivedId::from(RamReadWritePublic::WriteProtectedEqCycle),
-        JoltDerivedId::from(RamReadWritePublic::UnmappedEqCycle),
         JoltDerivedId::from(RamValCheckPublic::LtCyclePlusGamma),
         JoltDerivedId::from(RamValCheckPublic::InitEval),
         JoltDerivedId::from(RamValCheckPublic::InitSelector(JoltAdviceKind::Trusted)),
@@ -138,6 +137,7 @@ fuzz_target!(|data: &[u8]| {
         JoltDerivedId::from(ProgramImageClaimReductionPublic::FinalScale),
         JoltDerivedId::from(SpartanShiftPublic::EqPlusOneProduct),
         JoltDerivedId::from(SpartanProductVirtualizationPublic::TauKernel),
+        JoltDerivedId::from(SpartanProductVirtualizationPublic::ClaimedPanic),
         JoltDerivedId::from(SpartanOuterPublic::AzWeight(0)),
         JoltDerivedId::from(SpartanOuterPublic::BzConstant),
         JoltDerivedId::from(RegistersReadWritePublic::EqCycle),

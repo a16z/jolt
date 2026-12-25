@@ -1,9 +1,10 @@
 use jolt_field::Ring;
 
-use crate::{derived, opening};
+use crate::{derived, opening, FactoredExpr};
 
 use super::super::{
-    BooleanityPublic, JoltExpr, JoltOpeningId, JoltRelationId, JoltVirtualPolynomial,
+    BooleanityPublic, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
+    JoltVirtualPolynomial,
 };
 use super::ra::JoltRaPolynomialLayout;
 
@@ -28,34 +29,32 @@ impl BooleanityDimensions {
     }
 }
 
-pub(crate) fn booleanity_cycle_output<F>(dimensions: BooleanityDimensions) -> JoltExpr<F>
-where
-    F: Ring,
-{
-    booleanity_output(booleanity_output_openings(dimensions.layout))
-}
-
-/// The booleanity fold `eq · Σ_i γ^{2i} (x_i² − x_i)` over any boolean-checked
-/// opening list; shared by the base and lattice-mode variants of the relation
-/// so the formula has one owner.
-pub(crate) fn booleanity_output<F>(openings: impl IntoIterator<Item = JoltOpeningId>) -> JoltExpr<F>
-where
-    F: Ring,
-{
+/// The booleanity fold `eq · Σ_i γ^{2i} x_i(x_i − 1)` over the RA openings.
+pub(crate) fn booleanity_cycle_output<F: Ring>(
+    dimensions: BooleanityDimensions,
+) -> JoltFactoredExpr<F> {
     let eq_address_cycle = derived(BooleanityPublic::EqAddressCycle);
-    let mut output = JoltExpr::zero();
+    let mut output = FactoredExpr::zero();
 
-    for (i, opening_id) in openings.into_iter().enumerate() {
+    for (i, opening_id) in booleanity_output_openings(dimensions.layout)
+        .into_iter()
+        .enumerate()
+    {
         let x = opening(opening_id);
         let weight = if i == 0 {
             JoltExpr::one()
         } else {
             derived(BooleanityPublic::GammaPow { exponent: 2 * i })
         };
-        output = output + weight * (x.clone() * x.clone() - x);
+        output = output
+            + FactoredExpr::product(vec![
+                eq_address_cycle.clone() * weight,
+                x.clone(),
+                x - JoltExpr::one(),
+            ]);
     }
 
-    eq_address_cycle * output
+    output
 }
 
 pub fn booleanity_output_openings(layout: JoltRaPolynomialLayout) -> Vec<JoltOpeningId> {

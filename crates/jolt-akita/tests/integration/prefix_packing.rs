@@ -7,7 +7,9 @@ use jolt_akita::{
     AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams,
 };
 use jolt_field::Ring;
-use jolt_openings::{CommitmentScheme, PrefixPackedClaims, PrefixPackedLayout};
+use jolt_openings::{
+    CommitmentScheme, PrefixPackedClaims, PrefixPackedLayout, VerifierCommitmentScheme,
+};
 use jolt_poly::Polynomial;
 use jolt_transcript::{prover_transcript, Blake2b512};
 

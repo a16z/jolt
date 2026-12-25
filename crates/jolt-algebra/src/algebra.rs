@@ -410,9 +410,8 @@ pub trait CanonicalEncoding:
     /// Bit length of the field order `|F|` (for prime fields, the modulus).
     const MODULUS_BITS: u32;
 
-    /// The field order, as little-endian 64-bit limbs: the size of the set
-    /// a challenge codec draws from. Proof-of-work difficulty is priced from
-    /// it.
+    /// The field order as little-endian 64-bit limbs, capped at `2^256 - 1`.
+    /// The cap exceeds every target used to price transcript proof of work.
     const CHALLENGE_SET_LIMBS: [u64; 4];
 
     /// Decodes little-endian bytes of any length by reducing into the field.

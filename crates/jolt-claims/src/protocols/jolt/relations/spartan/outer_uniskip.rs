@@ -1,3 +1,4 @@
+use crate::FactoredExpr;
 use core::marker::PhantomData;
 
 use jolt_field::{JoltField, Ring};
@@ -8,7 +9,7 @@ use crate::protocols::jolt::geometry::dimensions::{
 };
 use crate::protocols::jolt::geometry::spartan::{outer_uniskip_opening, SpartanOuterDimensions};
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
 use crate::{opening, InputClaims, OutputClaims, SumcheckDomain, SymbolicSumcheck};
 
@@ -90,7 +91,7 @@ impl SymbolicSumcheck for OuterUniskip {
         JoltExpr::zero()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        opening(outer_uniskip_opening())
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![opening(outer_uniskip_opening())])
     }
 }

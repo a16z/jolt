@@ -9,20 +9,17 @@
 //!
 //! Both `x` and `y` are in **big-endian** bit ordering (`point[0]` = MSB).
 
-use jolt_field::JoltField;
-
-use crate::EqPolynomial;
-use jolt_utils::unsafe_allocate_zero_vec;
+use crate::{EqPolynomial, PolyField};
 
 /// MLE evaluating to 1 iff `y = x + 1` (no wrap at `2^l − 1`).
 ///
 /// Stores a fixed point `x` in big-endian order. Call [`evaluate`](Self::evaluate)
 /// to compute `eq+1(x, y)` at any `y`.
-pub struct EqPlusOnePolynomial<F: JoltField> {
+pub struct EqPlusOnePolynomial<F: PolyField> {
     point: Vec<F>,
 }
 
-impl<F: JoltField> EqPlusOnePolynomial<F> {
+impl<F: PolyField> EqPlusOnePolynomial<F> {
     pub fn new(point: Vec<F>) -> Self {
         Self { point }
     }
@@ -64,55 +61,16 @@ impl<F: JoltField> EqPlusOnePolynomial<F> {
     /// Both tables are indexed in big-endian order: `j = 0` corresponds to
     /// the all-zeros vertex.
     ///
-    /// The `eq` table is built incrementally prefix-by-prefix. At each step
-    /// the `eq+1` contribution for the new bit position is derived from the
-    /// partial `eq` table and a product of the remaining `r` coordinates.
+    /// For Boolean `j > 0`, only `j - 1` has successor `j`. Multilinearity
+    /// in `r` therefore gives `eq+1(r, j) = eq(r, j - 1)` at every point.
+    /// No vertex has successor zero.
     pub fn evals(r: &[F], scaling_factor: Option<F>) -> (Vec<F>, Vec<F>) {
-        let ell = r.len();
-        jolt_utils::math::assert_shiftable_dim(ell);
-        let size = 1usize << ell;
-        let mut eq_evals: Vec<F> = unsafe_allocate_zero_vec(size);
-        eq_evals[0] = scaling_factor.unwrap_or(F::one());
-        let mut eq_plus_one_evals: Vec<F> = unsafe_allocate_zero_vec(size);
-
-        // Build tables incrementally. After processing bit i, the eq table
-        // encodes a prefix of length i+1, stored at strided positions.
-        //
-        // At each step:
-        // 1. Derive eq+1 contributions from the current eq prefix.
-        // 2. Extend the eq table by one more variable r[i].
-        for i in 0..ell {
-            let step = 1usize << (ell - i);
-            let half_step = step / 2;
-
-            let mut r_lower_product = F::one();
-            for &x in r.iter().skip(i + 1) {
-                r_lower_product *= x;
-            }
-            r_lower_product *= F::one() - r[i];
-
-            let mut idx = half_step;
-            while idx < size {
-                eq_plus_one_evals[idx] = eq_evals[idx - half_step] * r_lower_product;
-                idx += step;
-            }
-
-            // Extend eq table by variable r[i].
-            // The eq table after i steps has 2^i nonzero entries at stride 2^(ell-i).
-            // After extension, it has 2^(i+1) entries at stride 2^(ell-i-1).
-            // Selected indices: 0, eq_step, 2·eq_step, ... where eq_step = 2^(ell-i-1).
-            // Pairs: (k, k+eq_step) → eq[k+eq_step] = eq[k]·r[i]; eq[k] -= eq[k+eq_step].
-            let eq_step = 1usize << (ell - i - 1);
-            let mut k = 0;
-            while k < size {
-                let val = eq_evals[k] * r[i];
-                eq_evals[k + eq_step] = val;
-                eq_evals[k] -= val;
-                k += eq_step * 2;
-            }
-        }
-
-        (eq_evals, eq_plus_one_evals)
+        jolt_utils::math::assert_shiftable_dim(r.len());
+        let eq = EqPolynomial::evals(r, scaling_factor);
+        let mut successor = Vec::with_capacity(eq.len());
+        successor.push(F::zero());
+        successor.extend_from_slice(&eq[..eq.len() - 1]);
+        (eq, successor)
     }
 }
 
@@ -128,7 +86,7 @@ impl<F: JoltField> EqPlusOnePolynomial<F> {
 /// half of the shift sumcheck to operate on √N-sized buffers rather than N.
 ///
 /// See <https://eprint.iacr.org/2025/611.pdf> (Appendix A).
-pub struct EqPlusOnePrefixSuffix<F: JoltField> {
+pub struct EqPlusOnePrefixSuffix<F: PolyField> {
     /// Evals of `eq+1(r_lo, j)` for `j ∈ {0,1}^{n/2}`.
     pub prefix_0: Vec<F>,
     /// Evals of `eq(r_hi, j)` for `j ∈ {0,1}^{n/2}`.
@@ -139,7 +97,7 @@ pub struct EqPlusOnePrefixSuffix<F: JoltField> {
     pub suffix_1: Vec<F>,
 }
 
-impl<F: JoltField> EqPlusOnePrefixSuffix<F> {
+impl<F: PolyField> EqPlusOnePrefixSuffix<F> {
     /// Variables of `r_hi`, the suffix half of a `num_vars`-variable point;
     /// `r_lo`, the prefix half, takes the rest.
     pub const fn suffix_vars(num_vars: usize) -> usize {
@@ -157,7 +115,7 @@ impl<F: JoltField> EqPlusOnePrefixSuffix<F> {
         let ones: Vec<F> = vec![F::one(); r_lo.len()];
         let is_max_eval = EqPolynomial::<F>::mle(&ones, r_lo);
 
-        let mut prefix_1 = jolt_utils::unsafe_allocate_zero_vec(1 << r_lo.len());
+        let mut prefix_1 = F::zeroed_vec(1 << r_lo.len());
         prefix_1[0] = is_max_eval;
 
         let (suffix_0, suffix_1) = EqPlusOnePolynomial::evals(r_hi, None);
@@ -243,10 +201,14 @@ mod tests {
         let r: Vec<Fr> = (0..l).map(|_| Fr::random(&mut rng)).collect();
         let scale = Fr::from_u64(5);
 
-        let (eq_unscaled, _) = EqPlusOnePolynomial::evals(&r, None);
-        let (eq_scaled, _) = EqPlusOnePolynomial::evals(&r, Some(scale));
+        let (eq_unscaled, successor) = EqPlusOnePolynomial::evals(&r, None);
+        let (eq_scaled, scaled_successor) = EqPlusOnePolynomial::evals(&r, Some(scale));
 
-        for (u, s) in eq_unscaled.iter().zip(eq_scaled.iter()) {
+        for (u, s) in eq_unscaled
+            .iter()
+            .chain(&successor)
+            .zip(eq_scaled.iter().chain(&scaled_successor))
+        {
             assert_eq!(*u * scale, *s);
         }
     }

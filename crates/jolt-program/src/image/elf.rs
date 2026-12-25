@@ -250,9 +250,9 @@ fn decode_text_section(
 )]
 mod tests {
     use super::{decode_elf, merge_ranges};
-    use crate::{preprocess::PreprocessingError, ProgramError, RV64I};
+    use crate::{preprocess::PreprocessingError, ProgramError};
     use common::constants::RAM_START_ADDRESS;
-    use jolt_riscv::{SourceInstructionKind, RV64IMAC_JOLT, RV64IM_JOLT};
+    use jolt_riscv::{SourceInstructionKind, RV64I, RV64IMAC_JOLT, RV64IM_JOLT};
 
     const SHSTRTAB: &[u8] = b"\0.text\0.data\0.shstrtab\0";
     const TEXT_NAME: u32 = 1;

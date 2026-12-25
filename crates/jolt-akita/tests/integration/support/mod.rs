@@ -5,7 +5,9 @@ use jolt_akita::{
     AkitaNativeBatchStatement, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams,
 };
 use jolt_field::Ring;
-use jolt_openings::{CommitmentScheme, EvaluationClaim, VerifierOpeningClaim};
+use jolt_openings::{
+    CommitmentScheme, EvaluationClaim, VerifierCommitmentScheme, VerifierOpeningClaim,
+};
 use jolt_poly::{MultilinearPoly, Polynomial};
 
 pub fn f(value: u64) -> AkitaField {
@@ -31,7 +33,7 @@ pub fn setup_for(
     layout_digest: [u8; 32],
 ) -> (
     <AkitaScheme as CommitmentScheme>::ProverSetup,
-    <AkitaScheme as CommitmentScheme>::VerifierSetup,
+    <AkitaScheme as VerifierCommitmentScheme>::VerifierSetup,
 ) {
     AkitaScheme::setup(AkitaSetupParams::new(
         num_vars,
@@ -44,7 +46,7 @@ pub fn setup_for(
 
 pub fn native_setup() -> (
     <AkitaScheme as CommitmentScheme>::ProverSetup,
-    <AkitaScheme as CommitmentScheme>::VerifierSetup,
+    <AkitaScheme as VerifierCommitmentScheme>::VerifierSetup,
 ) {
     setup_for(16, 2, layout(7))
 }

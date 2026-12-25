@@ -4,16 +4,16 @@ use serde::{Deserialize, Serialize};
 use super::BytecodeReductionAddressPhaseOutputClaims;
 use crate::protocols::jolt::geometry::claim_reductions::bytecode::{
     bytecode_val_stage_opening, cycle_phase_intermediate_opening, final_output_expr,
-    NUM_BYTECODE_VAL_STAGES,
+    COMMITTED_BYTECODE_VALUES,
 };
 use crate::protocols::jolt::geometry::claim_reductions::precommitted::TWO_PHASE_DEGREE_BOUND;
 use crate::protocols::jolt::{
-    BytecodeClaimReductionChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId,
-    JoltRelationId, PrecommittedReductionDimensions,
+    BytecodeClaimReductionChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr,
+    JoltOpeningId, JoltRelationId, PrecommittedReductionDimensions,
 };
 use crate::{
-    challenge, opening, InputClaims, MissingOpeningValue, OutputClaims, SumcheckChallenges,
-    SymbolicSumcheck,
+    challenge, opening, InputClaims, MapCells, MissingOpeningValue, OutputClaims,
+    SumcheckChallenges, SymbolicSumcheck,
 };
 
 #[cfg_attr(feature = "allocative", derive(::allocative::Allocative))]
@@ -82,6 +82,20 @@ impl<F: JoltField> OutputClaims<F> for BytecodeReductionCyclePhaseOutputClaims<F
     }
 }
 
+impl<A, B> MapCells<A, B> for BytecodeReductionCyclePhaseOutputClaims<A> {
+    type Mapped = BytecodeReductionCyclePhaseOutputClaims<B>;
+
+    fn try_map_cells<E>(
+        &self,
+        f: &mut impl FnMut(&JoltOpeningId, &A) -> Result<B, E>,
+    ) -> Result<Self::Mapped, E> {
+        Ok(match self {
+            Self::Intermediate(claims) => Self::Mapped::Intermediate(claims.try_map_cells(f)?),
+            Self::Final(claims) => Self::Mapped::Final(claims.try_map_cells(f)?),
+        })
+    }
+}
+
 /// The consumed staged `BytecodeValClaim` openings from the bytecode read-RAF
 /// address phase.
 #[derive(Clone, Debug, Default, PartialEq, Eq, InputClaims)]
@@ -132,20 +146,25 @@ impl SymbolicSumcheck for CyclePhase {
         TWO_PHASE_DEGREE_BOUND
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        self.shape.cycle_round_degree(round)
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         let eta = challenge(BytecodeClaimReductionChallenge::Eta);
         let mut input = JoltExpr::zero();
-        for stage in 0..NUM_BYTECODE_VAL_STAGES {
+        for stage in 0..COMMITTED_BYTECODE_VALUES {
             input = input + eta.clone().pow(stage) * opening(bytecode_val_stage_opening(stage));
         }
         input
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        if self.shape.has_address_phase() {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        let output = if self.shape.has_address_phase() {
             opening(cycle_phase_intermediate_opening())
         } else {
             final_output_expr()
-        }
+        };
+        output.into()
     }
 }

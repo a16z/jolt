@@ -1,7 +1,8 @@
 //! Identity polynomial evaluating to the integer index on the Boolean hypercube.
 
-use jolt_field::JoltField;
 use serde::{Deserialize, Serialize};
+
+use crate::{MultilinearEvaluation, PolyField};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperandSide {
@@ -25,7 +26,7 @@ impl OperandPolynomial {
     }
 }
 
-impl<F: JoltField> crate::MultilinearEvaluation<F> for OperandPolynomial {
+impl<F: PolyField> MultilinearEvaluation<F> for OperandPolynomial {
     fn num_vars(&self) -> usize {
         self.num_vars
     }
@@ -77,7 +78,7 @@ impl IdentityPolynomial {
     }
 }
 
-impl<F: JoltField> crate::MultilinearEvaluation<F> for IdentityPolynomial {
+impl<F: PolyField> MultilinearEvaluation<F> for IdentityPolynomial {
     fn num_vars(&self) -> usize {
         self.num_vars
     }

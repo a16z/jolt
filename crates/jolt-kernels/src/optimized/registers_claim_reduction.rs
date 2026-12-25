@@ -1,34 +1,19 @@
-//! The optimized registers claim-reduction (stage 3) kernel.
+//! Registers claim reduction (stage 3), using the prefix–suffix decomposition
+//! of ePrint 2025/611, Appendix A. The scanner builds Q by summing over high
+//! indices. Once the low bits are bound it folds the raw register values
+//! again, this time over the low indices, to recover three separate columns.
 //!
-//! Byte-parity contract: identical round polynomials and output claims to the
-//! reference kernel (`reference/registers_claim_reduction.rs`), which binds
-//! four dense `T`-sized tables (`eq(τ_low)` plus the three value columns)
-//! every round.
-//!
-//! Carries forward the former registers claim-reduction optimizations:
-//!
-//! - **Prefix–suffix P·Q decomposition** (eprint 2025/611, Appendix A) for
-//!   the first half of the rounds: `Σ_j eq(τ, j)·V(j)` becomes
-//!   `Σ_{x_lo} P(x_lo)·Q(x_lo)` with `P = eq(τ_lo)` and
-//!   `Q(x_lo) = Σ_{x_hi} eq(τ_hi)[x_hi]·V(x_hi‖x_lo)` — two √T-sized tables
-//!   per round instead of four T-sized ones. Since `eq` factors across the
-//!   variable split and suffix-summing commutes with prefix partial
-//!   evaluation, every P·Q round polynomial equals the dense summand's
-//!   exactly.
-//! - **Phase-2 regeneration**: once the prefix is bound, the three value
-//!   columns are folded by `eq(r_prefix)` straight from the raw `u64` trace
-//!   values into `2^(remaining)`-sized tables, and the eq table is the
-//!   suffix table scaled by the bound-prefix eq factor — the exact partial
-//!   binds of the dense tables, recomputed instead of carried.
-//! - **Raw `u64` trace values with small-scalar deferred-reduction
-//!   accumulation** (`fmadd_u64`) for the Q build and the phase-2 folds.
+//! The low-to-high Gruen split coincides with this decomposition. Its outer
+//! table supplies the scanner's suffix weights. The inner tables weight the
+//! Q rounds, then the outer tables weight the three-column rounds. Both
+//! phases share the running equality scalar.
 
 use jolt_claims::protocols::jolt::{
     JoltDerivedId, JoltPolynomialId, RegistersClaimReductionPublic,
 };
 use jolt_field::{Accumulator, JoltField};
-use jolt_poly::{EqPolynomial, UnivariatePoly};
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial};
+use jolt_sumcheck::SumcheckError;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints,
     SumcheckOutputPoints,
@@ -42,9 +27,8 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::support::{
-    bind_pairs, fmadd_u64_split, pin_derived_term, pool_workers, BundleStore, RoundChallenges,
-};
+use super::claim_reduction::{suffix_vars, ClaimReductionKernel, ClaimReductionScanner};
+use super::support::{fmadd_u64_split, pin_derived_term, pool_workers, BundleStore};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
@@ -78,36 +62,27 @@ pub struct OptimizedRegistersClaimReduction;
 /// Prefix entries per Q-build block.
 const BLOCK: usize = 32;
 
-/// Variables of `tau_hi`, the suffix half of the `log_t`-variable point;
-/// `tau_lo`, the prefix half, takes the rest.
-const fn suffix_vars(log_t: usize) -> usize {
-    log_t / 2
-}
-
 impl OptimizedRegistersClaimReduction {
-    /// Peak bytes of the kernel over `2^log_t` cycles, or `None` past
-    /// `usize::MAX`, with `P` prefix and `S` suffix entries ([`suffix_vars`]).
-    /// Preparation holds the `P`-entry prefix eq table, the `S`-entry suffix
-    /// eq table and the `P`-entry Q table while the pool's Q blocks fold. The
-    /// dense transition holds the prefix and Q tables at their `2P` capacity,
-    /// the `2P` prefix eq tables and the `3S` folds beside the four `S`-entry
-    /// dense tables. Not counted: transients inside `jolt-poly` evaluations
-    /// and the parallel collect's partial buffers.
+    /// Peak table bytes, excluding transient allocations in polynomial evaluation
+    /// and parallel collection. Q and the split equality state survive until
+    /// the scanner returns the three folded columns.
     pub fn peak_bytes<F: JoltField>(log_t: usize) -> Option<usize> {
-        let (p, s) = (
-            1usize << (log_t - suffix_vars(log_t)),
-            1usize << suffix_vars(log_t),
-        );
+        let hi = suffix_vars(log_t);
+        let lo = log_t - hi;
+        let p = 1usize.checked_shl(u32::try_from(lo).ok()?)?;
+        let s = 1usize.checked_shl(u32::try_from(hi).ok()?)?;
         let blocks = pool_workers().min(p.div_ceil(BLOCK));
         let scratch = blocks
             .checked_mul(BLOCK.min(p))?
             .checked_mul(3 * size_of::<F::SmallScalarAccumulator>())?;
-        let bytes = |p_tables: usize, s_tables: usize| {
-            p.checked_mul(p_tables)?
-                .checked_add(s.checked_mul(s_tables)?)?
-                .checked_mul(size_of::<F>())
-        };
-        Some(bytes(2, 1)?.checked_add(scratch)?.max(bytes(4, 7)?))
+        // Reversed challenges, prefix weights, shifted weights and fold rows.
+        let transition = lo
+            .checked_add(p.checked_mul(2)?)?
+            .checked_add(s.checked_mul(3)?)?
+            .checked_mul(size_of::<F>())?;
+        GruenSplitEqPolynomial::<F>::low_to_high_bytes(log_t)?
+            .checked_add(p.checked_add(log_t)?.checked_mul(size_of::<F>())?)?
+            .checked_add(scratch.max(transition))
     }
 }
 
@@ -121,36 +96,56 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
         inputs: ProverInputs<'_, F, RegistersClaimReduction<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>
     {
-        let relation = inputs.relation;
-        let log_t = relation.rounds();
-        if log_t == 0 {
-            return Err(KernelError::Unsupported {
-                reason: "optimized registers claim reduction requires at least one cycle round",
-            });
-        }
-        let tau: &[F] = relation.product_uniskip_tau_low();
-        if tau.len() != log_t {
+        Self::with_scanner(inputs, |cycles| CpuRegistersScanner::new(witness, cycles))
+    }
+}
+
+#[doc(hidden)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub struct CpuRegistersScanner {
+    values: BundleStore<RegisterValuesRow>,
+    cycles: usize,
+    prefix_cycles: usize,
+}
+
+impl CpuRegistersScanner {
+    pub fn new<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<Self, KernelError<F>> {
+        if !cycles.is_power_of_two() {
             return Err(KernelError::InvariantViolation {
-                reason: "registers claim-reduction tau point has the wrong variable count",
+                reason: "registers cycle domain must be a power of two",
             });
         }
-        let cycles = 1usize << log_t;
         let values = BundleStore::<RegisterValuesRow>::resolve(witness, cycles)?;
         let access = values.access();
         let prefix_cycles = access.constant_suffix_start(cycles)?;
+        Ok(Self {
+            values,
+            cycles,
+            prefix_cycles,
+        })
+    }
+}
+
+impl<F: JoltField> ClaimReductionScanner<F, 3> for CpuRegistersScanner {
+    fn build_q(&self, eq_suffix: &[F], gamma: F, gamma_sq: F) -> Result<Vec<F>, KernelError<F>> {
+        let access = self.values.access();
+        let prefix_cycles = self.prefix_cycles;
+        let cycles = self.cycles;
+        if !eq_suffix.len().is_power_of_two() || eq_suffix.len() > cycles {
+            return Err(KernelError::InvariantViolation {
+                reason: "invalid registers suffix length",
+            });
+        }
+        let width = cycles / eq_suffix.len();
+        let prefix_vars = width.ilog2() as usize;
         let tail = access
             .row(prefix_cycles.min(cycles - 1))?
             .0
             .map(F::from_u64);
 
-        let gamma = inputs.challenges.gamma;
-        let gamma_sq = gamma * gamma;
-
-        let (tau_hi, tau_lo) = tau.split_at(suffix_vars(log_t));
-        let prefix_vars = tau_lo.len();
-        let p = EqPolynomial::<F>::evals(tau_lo, None);
-        let eq_suffix = EqPolynomial::<F>::evals(tau_hi, None);
-        let width = 1usize << prefix_vars;
         let live_high = prefix_cycles.div_ceil(width);
         let partial = prefix_cycles % width;
         let tail_weight: F = eq_suffix[live_high..].iter().copied().sum();
@@ -200,60 +195,42 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
             .enumerate()
             .try_for_each(build_q_block)?;
 
-        Ok(Box::new(ClaimReductionKernel {
-            log_t,
-            prefix_cycles,
-            gamma,
-            gamma_sq,
-            tau: tau.to_vec(),
-            values,
-            phase: Phase::PrefixSuffix { p, q },
-            challenges: RoundChallenges::new(log_t),
-        }))
+        Ok(q)
+    }
+
+    fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; 3]>, SumcheckKernelError<F>> {
+        if !eq_prefix.len().is_power_of_two()
+            || eq_prefix.len() > self.cycles
+            || eq_prefix.len().ilog2() as usize != r_prefix.len()
+        {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "invalid registers prefix length",
+            });
+        }
+        self.fold_rows(r_prefix, eq_prefix).map_err(|_| {
+            SumcheckError::MissingEvaluationSource {
+                kind: "register values row",
+            }
+            .into()
+        })
     }
 }
 
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum Phase<F> {
-    /// First half of the rounds: the P·Q buffers over the prefix variables.
-    PrefixSuffix { p: Vec<F>, q: Vec<F> },
-    /// Remaining rounds: the eq table and the three value columns, dense.
-    Dense {
-        eq: Vec<F>,
-        rd_write_value: Vec<F>,
-        rs1_value: Vec<F>,
-        rs2_value: Vec<F>,
-    },
-}
-
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ClaimReductionKernel<F: JoltField> {
-    log_t: usize,
-    prefix_cycles: usize,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma: F,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma_sq: F,
-    tau: Vec<F>,
-    values: BundleStore<RegisterValuesRow>,
-    phase: Phase<F>,
-    challenges: RoundChallenges<F>,
-}
-
-impl<F: JoltField> ClaimReductionKernel<F> {
-    fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
-        let bound = self.challenges.bound();
-        let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
-        let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
+impl CpuRegistersScanner {
+    fn fold_rows<F: JoltField>(
+        &self,
+        r_prefix: &[F],
+        eq_prefix: &[F],
+    ) -> Result<Vec<[F; 3]>, WitnessError> {
         let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
         let chunk = eq_prefix.len();
-        let remaining = 1usize << (self.log_t - bound);
+        let remaining = self.cycles / chunk;
         let access = self.values.access();
         let tail = access
-            .row(self.prefix_cycles.min((1usize << self.log_t) - 1))?
+            .row(self.prefix_cycles.min(self.cycles - 1))?
             .0
             .map(F::from_u64);
-        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
+        let boundary_mass = EqPolynomial::<F>::suffix_sum(r_prefix, self.prefix_cycles % chunk);
 
         let fold_chunk = |chunk_index: usize| -> Result<[F; 3], WitnessError> {
             let base = chunk_index * chunk;
@@ -288,137 +265,43 @@ impl<F: JoltField> ClaimReductionKernel<F> {
         #[cfg(not(feature = "parallel"))]
         let folds: Vec<[F; 3]> = (0..remaining).map(fold_chunk).collect::<Result<_, _>>()?;
 
-        self.values = BundleStore::Retained(Vec::new());
-
-        let (tau_hi, tau_lo) = self.tau.split_at(suffix_vars(self.log_t));
-        let eq_prefix_eval = EqPolynomial::<F>::mle(&r_prefix, tau_lo);
-        self.phase = Phase::Dense {
-            eq: EqPolynomial::<F>::evals(tau_hi, Some(eq_prefix_eval)),
-            rd_write_value: folds.iter().map(|fold| fold[0]).collect(),
-            rs1_value: folds.iter().map(|fold| fold[1]).collect(),
-            rs2_value: folds.iter().map(|fold| fold[2]).collect(),
-        };
-        Ok(())
-    }
-
-    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
-        self.challenges.push(r);
-        if matches!(&self.phase, Phase::PrefixSuffix { p, .. } if p.len() == 2) {
-            return self.transition_to_dense().map_err(|_| {
-                SumcheckError::MissingEvaluationSource {
-                    kind: "register values row",
-                }
-            });
-        }
-        match &mut self.phase {
-            Phase::PrefixSuffix { p, q } => {
-                for table in [p, q] {
-                    bind_pairs(table, r);
-                }
-            }
-            Phase::Dense {
-                eq,
-                rd_write_value,
-                rs1_value,
-                rs2_value,
-            } => {
-                for table in [eq, rd_write_value, rs1_value, rs2_value] {
-                    bind_pairs(table, r);
-                }
-            }
-        }
-        Ok(())
+        Ok(folds)
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for ClaimReductionKernel<F> {
-    fn num_rounds(&self) -> usize {
-        self.log_t
-    }
-
-    fn prove_round(
-        &mut self,
-        bind: Option<F>,
-        _round: usize,
-        previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        if let Some(challenge) = bind {
-            self.bind(challenge)?;
-        }
-
-        // Degree-2 member: evals at t = 0 and t = 2; s(1) from the hint.
-        let evals: [F; 2] = match &self.phase {
-            Phase::PrefixSuffix { p, q } => {
-                let mut acc = [F::Accumulator::default(); 2];
-                for y in 0..p.len() / 2 {
-                    let (p_0, p_1) = (p[2 * y], p[2 * y + 1]);
-                    let (q_0, q_1) = (q[2 * y], q[2 * y + 1]);
-                    acc[0].fmadd(p_0, q_0);
-                    acc[1].fmadd(p_1 + p_1 - p_0, q_1 + q_1 - q_0);
-                }
-                acc.map(F::Accumulator::reduce)
-            }
-            Phase::Dense {
-                eq,
-                rd_write_value,
-                rs1_value,
-                rs2_value,
-            } => {
-                let mut acc = [F::Accumulator::default(); 2];
-                for y in 0..eq.len() / 2 {
-                    let pair = |table: &[F]| (table[2 * y], table[2 * y + 1]);
-                    let (eq_0, eq_1) = pair(eq);
-                    let (rd_0, rd_1) = pair(rd_write_value);
-                    let (rs1_0, rs1_1) = pair(rs1_value);
-                    let (rs2_0, rs2_1) = pair(rs2_value);
-                    acc[0].fmadd(eq_0, rd_0 + self.gamma * rs1_0 + self.gamma_sq * rs2_0);
-                    acc[1].fmadd(
-                        eq_1 + eq_1 - eq_0,
-                        (rd_1 + rd_1 - rd_0)
-                            + self.gamma * (rs1_1 + rs1_1 - rs1_0)
-                            + self.gamma_sq * (rs2_1 + rs2_1 - rs2_0),
-                    );
-                }
-                acc.map(F::Accumulator::reduce)
-            }
-        };
-
-        Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
-    }
-
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+impl OptimizedRegistersClaimReduction {
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: ClaimReductionScanner<F, 3>>(
+        inputs: ProverInputs<'_, F, RegistersClaimReduction<F>>,
+        scanner: impl FnOnce(usize) -> Result<S, KernelError<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>
+    {
+        Ok(Box::new(ClaimReductionKernel::<F, S, 3>::new(
+            inputs.relation.rounds(),
+            inputs.relation.product_uniskip_tau_low(),
+            inputs.challenges.gamma,
+            scanner,
+        )?))
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for ClaimReductionKernel<F> {
+impl<F: JoltField, S: ClaimReductionScanner<F, 3>> SumcheckKernel<F>
+    for ClaimReductionKernel<F, S, 3>
+{
     type Relation = RegistersClaimReduction<F>;
 
     fn output_claims(
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RegistersClaimReductionOutputClaims<F>, SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
-        let Phase::Dense {
+        let [rd_write_value, rs1_value, rs2_value] = self.bound_values()?;
+        Ok(RegistersClaimReductionOutputClaims {
             rd_write_value,
             rs1_value,
             rs2_value,
-            ..
-        } = &self.phase
-        else {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "claim reduction must finish in the dense phase",
-            });
-        };
-        Ok(RegistersClaimReductionOutputClaims {
-            rd_write_value: rd_write_value[0],
-            rs1_value: rs1_value[0],
-            rs2_value: rs2_value[0],
         })
     }
 
-    /// Pin the regenerated eq table to the verifier's scalar path: its fully
-    /// bound value must equal `derive_output_term(EqSpartan)`.
     fn validate_derived_tables(
         &self,
         relation: &Self::Relation,
@@ -426,14 +309,15 @@ impl<F: JoltField> SumcheckKernel<F> for ClaimReductionKernel<F> {
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
-        let Phase::Dense { eq, .. } = &self.phase else {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "claim reduction must finish in the dense phase",
-            });
-        };
         let id = JoltDerivedId::from(RegistersClaimReductionPublic::EqSpartan);
-        pin_derived_term(relation, id, input_points, output_points, challenges, eq[0])
+        pin_derived_term(
+            relation,
+            id,
+            input_points,
+            output_points,
+            challenges,
+            self.bound_eq()?,
+        )
     }
 }
 

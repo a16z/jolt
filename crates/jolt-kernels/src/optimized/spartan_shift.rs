@@ -31,7 +31,7 @@
 
 use jolt_claims::protocols::jolt::{JoltDerivedId, SpartanShiftPublic};
 use jolt_field::{Accumulator, JoltField};
-use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial, Polynomial, UnivariatePoly};
+use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial, UnivariatePoly};
 use jolt_riscv::{CircuitFlags, InstructionFlags};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_verifier::stages::relations::{
@@ -45,11 +45,12 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 use rayon::prelude::*;
 
 use super::support::{
-    bind_pairs, fmadd_u64_split, gamma_powers_array, pin_derived_term, pool_workers, BundleStore,
+    fmadd_u64_split, gamma_powers_array, pin_derived_term, pool_workers, BundleStore,
     RoundChallenges,
 };
 use crate::{
-    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
+    KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
+    SumcheckKernelError,
 };
 
 /// Per-cycle shift columns as native small scalars: the two PCs plus the
@@ -77,15 +78,12 @@ const BLOCK: usize = 32;
 impl OptimizedSpartanShift {
     /// Peak bytes of the kernel over `2^log_t` cycles, or `None` past
     /// `usize::MAX`, with `P` prefix and `S` suffix entries
-    /// ([`EqPlusOnePrefixSuffix::suffix_vars`]). Preparation holds both `eq+1`
-    /// decompositions (`2P + 2S` each), the `4S` suffix rows and the `4P` Q
-    /// rows while the pool's Q blocks fold, then adds the four Q tables
-    /// (`4P`). The dense transition holds the eight prefix–suffix tables at
-    /// their `8P` capacity, the `2P` prefix eq tables and the `5S` folds beside
-    /// one recombined decomposition and the tables recombined so far, then the
-    /// seven `S`-entry dense tables. Not counted: transients inside `jolt-poly`
-    /// constructors and evaluations, and the parallel collect's partial
-    /// buffers.
+    /// ([`EqPlusOnePrefixSuffix::suffix_vars`]). Preparation holds two
+    /// decompositions (`4P + 4S`), `4S` suffix entries and `4P` Q entries,
+    /// first alongside the Q blocks and then beside the `6P` prefix rows.
+    /// The dense transition holds `6P` prefix capacity, `4S` suffix entries,
+    /// up to `2P` prefix equality weights, `5S` folds and `7S` dense entries.
+    /// Excludes temporaries in polynomial builders and parallel collects.
     pub fn peak_bytes<F: JoltField>(log_t: usize) -> Option<usize> {
         let suffix_vars = EqPlusOnePrefixSuffix::<F>::suffix_vars(log_t);
         let (p, s) = (1usize << (log_t - suffix_vars), 1usize << suffix_vars);
@@ -98,8 +96,8 @@ impl OptimizedSpartanShift {
                 .checked_mul(size_of::<F>())
         };
         Some(
-            bytes(12, 8)?
-                .max(bytes(10, 12)?)
+            bytes(14, 8)?
+                .max(bytes(8, 16)?)
                 .max(bytes(8, 8)?.checked_add(scratch)?),
         )
     }
@@ -112,32 +110,69 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, SpartanShift<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
-        let relation = inputs.relation;
-        let log_t = relation.rounds();
-        if log_t == 0 {
-            return Err(KernelError::Unsupported {
-                reason: "optimized Spartan shift requires at least one cycle round",
-            });
-        }
-        let r_outer: &[F] = relation.product_uniskip_tau_low();
-        let r_product: &[F] = relation.product_remainder_opening_point();
-        if r_outer.len() != log_t || r_product.len() != log_t {
+        Self::with_scanner(inputs, |cycles| CpuShiftScanner::new(witness, cycles))
+    }
+}
+
+#[doc(hidden)]
+pub trait ShiftScanner<F: JoltField>: Send + MaybeAllocative + 'static {
+    /// One row of outer and product Q pairs per low index.
+    fn build_q(
+        &self,
+        suffix_rows: &[[F; 4]],
+        gamma_powers: [F; 5],
+    ) -> Result<Vec<[F; 4]>, KernelError<F>>;
+
+    /// One `[unexpanded PC, PC, virtual, first, noop]` row per high index.
+    /// The kernel supplies the equality table of `r_prefix` in `eq_prefix`.
+    fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; 5]>, SumcheckKernelError<F>>;
+}
+
+#[doc(hidden)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub struct CpuShiftScanner {
+    rows: BundleStore<SpartanShiftRow>,
+    cycles: usize,
+    prefix_cycles: usize,
+}
+
+impl CpuShiftScanner {
+    pub fn new<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<Self, KernelError<F>> {
+        if !cycles.is_power_of_two() {
             return Err(KernelError::InvariantViolation {
-                reason: "Spartan shift eq+1 point has the wrong variable count",
+                reason: "Spartan shift cycle domain must be a power of two",
             });
         }
-        let cycles = 1usize << log_t;
         let rows = BundleStore::<SpartanShiftRow>::resolve(witness, cycles)?;
         let access = rows.access();
         let prefix_cycles = access.constant_suffix_start(cycles)?;
-        let tail = access.row(prefix_cycles.min(cycles - 1))?;
+        Ok(Self {
+            rows,
+            cycles,
+            prefix_cycles,
+        })
+    }
+}
 
-        let gamma_powers: [F; 5] = gamma_powers_array(inputs.challenges.gamma);
-
-        let outer = EqPlusOnePrefixSuffix::new(r_outer);
-        let product = EqPlusOnePrefixSuffix::new(r_product);
-        let prefix_vars = outer.prefix_0.len().trailing_zeros() as usize;
-        let width = 1usize << prefix_vars;
+impl<F: JoltField> ShiftScanner<F> for CpuShiftScanner {
+    fn build_q(
+        &self,
+        suffix_rows: &[[F; 4]],
+        gamma_powers: [F; 5],
+    ) -> Result<Vec<[F; 4]>, KernelError<F>> {
+        if !suffix_rows.len().is_power_of_two() || suffix_rows.len() > self.cycles {
+            return Err(KernelError::InvariantViolation {
+                reason: "invalid Spartan shift suffix length",
+            });
+        }
+        let access = self.rows.access();
+        let prefix_cycles = self.prefix_cycles;
+        let tail = access.row(prefix_cycles.min(self.cycles - 1))?;
+        let width = self.cycles / suffix_rows.len();
+        let prefix_vars = width.ilog2() as usize;
         let live_high = prefix_cycles.div_ceil(width);
         let partial = prefix_cycles % width;
         let tail_outer = F::from_u64(tail.unexpanded_pc.0)
@@ -153,16 +188,6 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
                 F::zero()
             };
 
-        let suffix_rows: Vec<[F; 4]> = (0..outer.suffix_0.len())
-            .map(|x_hi| {
-                [
-                    outer.suffix_0[x_hi],
-                    outer.suffix_1[x_hi],
-                    product.suffix_0[x_hi],
-                    product.suffix_1[x_hi],
-                ]
-            })
-            .collect();
         // A live prefix cuts each strided Q column at one of two high indices.
         let tail_weights: [F; 4] =
             core::array::from_fn(|i| suffix_rows[live_high..].iter().map(|row| row[i]).sum());
@@ -246,68 +271,38 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
             .enumerate()
             .try_for_each(build_q_block)?;
 
-        let [q_0, q_1, q_2, q_3]: [Vec<F>; 4] =
-            core::array::from_fn(|pair| q_rows.iter().map(|q| q[pair]).collect());
-        let pairs = [
-            (outer.prefix_0, q_0),
-            (outer.prefix_1, q_1),
-            (product.prefix_0, q_2),
-            (product.prefix_1, q_3),
-        ];
+        Ok(q_rows)
+    }
 
-        Ok(Box::new(ShiftKernel {
-            log_t,
-            prefix_cycles,
-            gamma_powers,
-            r_outer: r_outer.to_vec(),
-            r_product: r_product.to_vec(),
-            rows,
-            phase: Phase::PrefixSuffix { pairs },
-            challenges: RoundChallenges::new(log_t),
-        }))
+    fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; 5]>, SumcheckKernelError<F>> {
+        if !eq_prefix.len().is_power_of_two()
+            || eq_prefix.len() > self.cycles
+            || eq_prefix.len().ilog2() as usize != r_prefix.len()
+        {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "invalid Spartan shift prefix length",
+            });
+        }
+        self.fold_rows(r_prefix, eq_prefix).map_err(|_| {
+            SumcheckError::MissingEvaluationSource {
+                kind: "spartan shift row",
+            }
+            .into()
+        })
     }
 }
 
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum Phase<F> {
-    /// First half of the rounds: the four `(P, Q)` pairs over the prefix
-    /// variables (outer 0/1, product 0/1 — product Qs carry the γ⁴ scale).
-    PrefixSuffix { pairs: [(Vec<F>, Vec<F>); 4] },
-    /// Remaining rounds: the two `eq+1` tables and the five columns, dense.
-    Dense {
-        eq_plus_one_outer: Vec<F>,
-        eq_plus_one_product: Vec<F>,
-        unexpanded_pc: Vec<F>,
-        pc: Vec<F>,
-        is_virtual: Vec<F>,
-        is_first_in_sequence: Vec<F>,
-        is_noop: Vec<F>,
-    },
-}
-
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ShiftKernel<F: JoltField> {
-    log_t: usize,
-    prefix_cycles: usize,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma_powers: [F; 5],
-    r_outer: Vec<F>,
-    r_product: Vec<F>,
-    rows: BundleStore<SpartanShiftRow>,
-    phase: Phase<F>,
-    challenges: RoundChallenges<F>,
-}
-
-impl<F: JoltField> ShiftKernel<F> {
-    fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
-        let bound = self.challenges.bound();
-        let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
-        let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
+impl CpuShiftScanner {
+    fn fold_rows<F: JoltField>(
+        &self,
+        r_prefix: &[F],
+        eq_prefix: &[F],
+    ) -> Result<Vec<[F; 5]>, WitnessError> {
         let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
         let chunk = eq_prefix.len();
-        let remaining = 1usize << (self.log_t - bound);
+        let remaining = self.cycles / chunk;
         let access = self.rows.access();
-        let tail_row = access.row(self.prefix_cycles.min((1usize << self.log_t) - 1))?;
+        let tail_row = access.row(self.prefix_cycles.min(self.cycles - 1))?;
         let tail = [
             F::from_u64(tail_row.unexpanded_pc.0),
             F::from_u64(tail_row.pc.0),
@@ -315,7 +310,7 @@ impl<F: JoltField> ShiftKernel<F> {
             F::from_u64(u64::from(tail_row.is_first_in_sequence.0)),
             F::from_u64(u64::from(tail_row.is_noop.0)),
         ];
-        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
+        let boundary_mass = EqPolynomial::<F>::suffix_sum(r_prefix, self.prefix_cycles % chunk);
 
         let fold_chunk = |chunk_index: usize| -> Result<[F; 5], WitnessError> {
             let base = chunk_index * chunk;
@@ -365,75 +360,248 @@ impl<F: JoltField> ShiftKernel<F> {
         #[cfg(not(feature = "parallel"))]
         let folds: Vec<[F; 5]> = (0..remaining).map(fold_chunk).collect::<Result<_, _>>()?;
 
-        self.rows = BundleStore::Retained(Vec::new());
-
-        let recombine = |point: &[F]| -> Vec<F> {
-            let split = EqPlusOnePrefixSuffix::new(point);
-            let prefix_0_eval = Polynomial::new(split.prefix_0).evaluate(&r_prefix);
-            let prefix_1_eval = Polynomial::new(split.prefix_1).evaluate(&r_prefix);
-            split
-                .suffix_0
-                .iter()
-                .zip(split.suffix_1.iter())
-                .map(|(&suffix_0, &suffix_1)| prefix_0_eval * suffix_0 + prefix_1_eval * suffix_1)
-                .collect()
-        };
-
-        self.phase = Phase::Dense {
-            eq_plus_one_outer: recombine(&self.r_outer),
-            eq_plus_one_product: recombine(&self.r_product),
-            unexpanded_pc: folds.iter().map(|fold| fold[0]).collect(),
-            pc: folds.iter().map(|fold| fold[1]).collect(),
-            is_virtual: folds.iter().map(|fold| fold[2]).collect(),
-            is_first_in_sequence: folds.iter().map(|fold| fold[3]).collect(),
-            is_noop: folds.iter().map(|fold| fold[4]).collect(),
-        };
-        Ok(())
-    }
-
-    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
-        self.challenges.push(r);
-        if matches!(&self.phase, Phase::PrefixSuffix { pairs } if pairs[0].0.len() == 2) {
-            return self.transition_to_dense().map_err(|_| {
-                SumcheckError::MissingEvaluationSource {
-                    kind: "spartan shift row",
-                }
-            });
-        }
-        match &mut self.phase {
-            Phase::PrefixSuffix { pairs } => {
-                for (p, q) in pairs {
-                    bind_pairs(p, r);
-                    bind_pairs(q, r);
-                }
-            }
-            Phase::Dense {
-                eq_plus_one_outer,
-                eq_plus_one_product,
-                unexpanded_pc,
-                pc,
-                is_virtual,
-                is_first_in_sequence,
-                is_noop,
-            } => {
-                for table in [
-                    eq_plus_one_outer,
-                    eq_plus_one_product,
-                    unexpanded_pc,
-                    pc,
-                    is_virtual,
-                    is_first_in_sequence,
-                    is_noop,
-                ] {
-                    bind_pairs(table, r);
-                }
-            }
-        }
-        Ok(())
+        Ok(folds)
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
+impl OptimizedSpartanShift {
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: ShiftScanner<F>>(
+        inputs: ProverInputs<'_, F, SpartanShift<F>>,
+        scanner: impl FnOnce(usize) -> Result<S, KernelError<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
+        let relation = inputs.relation;
+        let log_t = relation.rounds();
+        if log_t == 0 {
+            return Err(KernelError::Unsupported {
+                reason: "optimized Spartan shift requires at least one cycle round",
+            });
+        }
+        let r_outer: &[F] = relation.product_uniskip_tau_low();
+        let r_product: &[F] = relation.product_remainder_opening_point();
+        if r_outer.len() != log_t || r_product.len() != log_t {
+            return Err(KernelError::InvariantViolation {
+                reason: "Spartan shift eq+1 point has the wrong variable count",
+            });
+        }
+        let cycles = 1usize
+            .checked_shl(log_t as u32)
+            .ok_or(KernelError::InvalidGeometry {
+                reason: "Spartan shift cycle domain overflows usize".into(),
+            })?;
+        let scanner = scanner(cycles)?;
+        let gamma_powers: [F; 5] = gamma_powers_array(inputs.challenges.gamma);
+
+        #[cfg(feature = "parallel")]
+        let (outer, product) = rayon::join(
+            || EqPlusOnePrefixSuffix::new(r_outer),
+            || EqPlusOnePrefixSuffix::new(r_product),
+        );
+        #[cfg(not(feature = "parallel"))]
+        let (outer, product) = (
+            EqPlusOnePrefixSuffix::new(r_outer),
+            EqPlusOnePrefixSuffix::new(r_product),
+        );
+        let suffix: Vec<[F; 4]> = (0..outer.suffix_0.len())
+            .map(|i| {
+                [
+                    outer.suffix_0[i],
+                    outer.suffix_1[i],
+                    product.suffix_0[i],
+                    product.suffix_1[i],
+                ]
+            })
+            .collect();
+        let q = scanner.build_q(&suffix, gamma_powers)?;
+        if q.len() != outer.prefix_0.len() {
+            return Err(KernelError::InvariantViolation {
+                reason: "wrong Spartan shift Q length",
+            });
+        }
+        let carry = [outer.prefix_1[0], product.prefix_1[0]];
+        let rows = outer
+            .prefix_0
+            .into_iter()
+            .zip(product.prefix_0)
+            .zip(q)
+            .map(|((outer, product), values)| Row {
+                outer,
+                product,
+                values,
+            })
+            .collect();
+        Ok(Box::new(ShiftKernel {
+            log_t,
+            gamma_powers,
+            phase: Phase::PrefixSuffix {
+                rows,
+                carry,
+                suffix,
+                scanner,
+            },
+            challenges: RoundChallenges::new(log_t),
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct Row<F, const N: usize> {
+    outer: F,
+    product: F,
+    values: [F; N],
+}
+
+impl<F: JoltField, const N: usize> Row<F, N> {
+    #[inline]
+    fn bind(self, high: Self, r: F) -> Self {
+        Self {
+            outer: r.mul_add(high.outer - self.outer, self.outer),
+            product: r.mul_add(high.product - self.product, self.product),
+            values: std::array::from_fn(|i| {
+                r.mul_add(high.values[i] - self.values[i], self.values[i])
+            }),
+        }
+    }
+
+    /// The constant and quadratic coefficients of a product of two lines
+    /// are `p(0)q(0)` and `Δp·Δq`. Fuse a pending bind with that dot product.
+    fn coefficients<const K: usize>(
+        rows: &mut Vec<Self>,
+        bind: Option<F>,
+        terms: impl Fn(&Self) -> [(F, F); K] + Sync,
+    ) -> [[F; 2]; K] {
+        let chunk_sums = |chunk: &mut [Self]| {
+            let mut sums = [[F::Accumulator::default(); 2]; K];
+            let mut add = |lo: &Self, hi: &Self| {
+                for (sum, ((p, q), (u, v))) in
+                    sums.iter_mut().zip(terms(lo).into_iter().zip(terms(hi)))
+                {
+                    sum[0].fmadd(p, q);
+                    sum[1].fmadd(u - p, v - q);
+                }
+            };
+            if let Some(r) = bind {
+                for i in 0..chunk.len() / 4 {
+                    let [a, b, c, d] = chunk.as_chunks::<4>().0[i];
+                    let lo = a.bind(b, r);
+                    let hi = c.bind(d, r);
+                    add(&lo, &hi);
+                    chunk[2 * i] = lo;
+                    chunk[2 * i + 1] = hi;
+                }
+            } else {
+                for [lo, hi] in chunk.as_chunks::<2>().0 {
+                    add(lo, hi);
+                }
+            }
+            sums.map(|sum| sum.map(Accumulator::reduce))
+        };
+        #[cfg(feature = "parallel")]
+        let sums = if rows.len() >= 512 {
+            const CHUNK: usize = 128;
+            let sums = rows.par_chunks_exact_mut(CHUNK).map(chunk_sums).reduce(
+                || [[F::zero(); 2]; K],
+                |a, b| std::array::from_fn(|j| [a[j][0] + b[j][0], a[j][1] + b[j][1]]),
+            );
+            if bind.is_some() {
+                // Each power-of-two chunk holds bound rows in its first half.
+                for start in (CHUNK..rows.len()).step_by(CHUNK) {
+                    rows.copy_within(start..start + CHUNK / 2, start / 2);
+                }
+            }
+            sums
+        } else {
+            chunk_sums(rows)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let sums = chunk_sums(rows);
+        if bind.is_some() {
+            rows.truncate(rows.len() / 2);
+        }
+        sums
+    }
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum Phase<F, S> {
+    PrefixSuffix {
+        rows: Vec<Row<F, 4>>,
+        // P₁ is supported only at index zero even after partial binding.
+        carry: [F; 2],
+        suffix: Vec<[F; 4]>,
+        scanner: S,
+    },
+    Dense(Vec<Row<F, 5>>),
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct ShiftKernel<F: JoltField, S> {
+    log_t: usize,
+    gamma_powers: [F; 5],
+    phase: Phase<F, S>,
+    challenges: RoundChallenges<F>,
+}
+
+impl<F: JoltField, S: ShiftScanner<F>> ShiftKernel<F, S> {
+    fn advance(&mut self, r: F) -> Result<Option<F>, SumcheckKernelError<F>> {
+        self.challenges.push(r);
+        let Phase::PrefixSuffix {
+            rows,
+            carry,
+            suffix,
+            scanner,
+        } = &mut self.phase
+        else {
+            return Ok(Some(r));
+        };
+        for p in carry.iter_mut() {
+            *p *= F::one() - r;
+        }
+        if rows.len() != 2 {
+            return Ok(Some(r));
+        }
+        let prefix = rows[0].bind(rows[1], r);
+        let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
+        let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
+        let folds = scanner.fold(&r_prefix, &eq_prefix)?;
+        if folds.len() != suffix.len() {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "wrong Spartan shift fold length",
+            });
+        }
+        let recombine = |(&[s0, s1, t0, t1], &values): (&[F; 4], &[F; 5])| Row {
+            outer: prefix.outer.mul_add(s0, carry[0] * s1),
+            product: prefix.product.mul_add(t0, carry[1] * t1),
+            values,
+        };
+        #[cfg(feature = "parallel")]
+        let rows = suffix
+            .par_iter()
+            .zip_eq(&folds)
+            .with_min_len(128)
+            .map(recombine)
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let rows = suffix.iter().zip(&folds).map(recombine).collect();
+        self.phase = Phase::Dense(rows);
+        Ok(None)
+    }
+
+    fn final_row(&self) -> Result<&Row<F, 5>, SumcheckKernelError<F>> {
+        self.challenges.require_complete()?;
+        let Phase::Dense(rows) = &self.phase else {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "Spartan shift must finish in the dense phase",
+            });
+        };
+        Ok(&rows[0])
+    }
+}
+
+impl<F: JoltField, S: ShiftScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for ShiftKernel<F, S>
+{
     fn num_rounds(&self) -> usize {
         self.log_t
     }
@@ -443,104 +611,76 @@ impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        if let Some(challenge) = bind {
-            self.bind(challenge)?;
-        }
-
-        // Degree-2 member: evals at t = 0 and t = 2; s(1) from the hint.
-        let evals: [F; 2] = match &self.phase {
-            Phase::PrefixSuffix { pairs } => {
-                let mut acc = [F::Accumulator::default(); 2];
-                for (p, q) in pairs {
-                    for y in 0..p.len() / 2 {
-                        let (p_0, p_1) = (p[2 * y], p[2 * y + 1]);
-                        let (q_0, q_1) = (q[2 * y], q[2 * y + 1]);
-                        acc[0].fmadd(p_0, q_0);
-                        acc[1].fmadd(p_1 + p_1 - p_0, q_1 + q_1 - q_0);
-                    }
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        let bind = match bind {
+            Some(r) => self.advance(r)?,
+            None => None,
+        };
+        let [a, c] = match &mut self.phase {
+            Phase::PrefixSuffix { rows, carry, .. } => {
+                let [outer, product] = Row::coefficients(rows, bind, |row| {
+                    [(row.outer, row.values[0]), (row.product, row.values[2])]
+                });
+                let mut a = outer[0] + product[0];
+                let mut c = outer[1] + product[1];
+                for (p, j) in carry.iter().zip([1, 3]) {
+                    let q = rows[0].values[j];
+                    a += *p * q;
+                    c += *p * (q - rows[1].values[j]);
                 }
-                acc.map(F::Accumulator::reduce)
+                [a, c]
             }
-            Phase::Dense {
-                eq_plus_one_outer,
-                eq_plus_one_product,
-                unexpanded_pc,
-                pc,
-                is_virtual,
-                is_first_in_sequence,
-                is_noop,
-            } => {
-                let mut acc = [F::Accumulator::default(); 2];
-                let pair = |table: &[F], y: usize| (table[2 * y], table[2 * y + 1]);
-                let extend = |(lo, hi): (F, F)| hi + hi - lo;
-                for y in 0..eq_plus_one_outer.len() / 2 {
-                    let eq1o = pair(eq_plus_one_outer, y);
-                    let eq1p = pair(eq_plus_one_product, y);
-                    let upc = pair(unexpanded_pc, y);
-                    let pcs = pair(pc, y);
-                    let virt = pair(is_virtual, y);
-                    let first = pair(is_first_in_sequence, y);
-                    let noop = pair(is_noop, y);
-                    acc[0].fmadd(
-                        eq1o.0,
-                        upc.0
-                            + self.gamma_powers[1] * pcs.0
-                            + self.gamma_powers[2] * virt.0
-                            + self.gamma_powers[3] * first.0,
-                    );
-                    acc[0].fmadd(eq1p.0, self.gamma_powers[4] * (F::one() - noop.0));
-                    acc[1].fmadd(
-                        extend(eq1o),
-                        extend(upc)
-                            + self.gamma_powers[1] * extend(pcs)
-                            + self.gamma_powers[2] * extend(virt)
-                            + self.gamma_powers[3] * extend(first),
-                    );
-                    acc[1].fmadd(
-                        extend(eq1p),
-                        self.gamma_powers[4] * (F::one() - extend(noop)),
-                    );
+            Phase::Dense(rows) => {
+                let sums = Row::coefficients(rows, bind, |row| {
+                    let [upc, pc, virt, first, noop] = row.values;
+                    [
+                        (row.outer, upc),
+                        (row.outer, pc),
+                        (row.outer, virt),
+                        (row.outer, first),
+                        (row.product, F::one() - noop),
+                    ]
+                });
+                let mut total = sums[0];
+                for (power, sum) in self.gamma_powers.iter().zip(sums).skip(1) {
+                    total[0] += *power * sum[0];
+                    total[1] += *power * sum[1];
                 }
-                acc.map(F::Accumulator::reduce)
+                total
             }
         };
-
-        Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
+        Ok(UnivariatePoly::new(vec![a, previous_claim - a - a - c, c]))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        if let Some(r) = self.advance(bind)? {
+            let Phase::Dense(rows) = &mut self.phase else {
+                return Err(SumcheckKernelError::InvariantViolation {
+                    reason: "Spartan shift must finish in the dense phase",
+                });
+            };
+            rows[0] = rows[0].bind(rows[1], r);
+            rows.truncate(1);
+        }
+        Ok(())
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for ShiftKernel<F> {
+impl<F: JoltField, S: ShiftScanner<F>> SumcheckKernel<F> for ShiftKernel<F, S> {
     type Relation = SpartanShift<F>;
 
     fn output_claims(
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<SpartanShiftOutputClaims<F>, SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
-        let Phase::Dense {
+        let [unexpanded_pc, pc, is_virtual, is_first_in_sequence, is_noop] =
+            self.final_row()?.values;
+        Ok(SpartanShiftOutputClaims {
             unexpanded_pc,
             pc,
             is_virtual,
             is_first_in_sequence,
             is_noop,
-            ..
-        } = &self.phase
-        else {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "Spartan shift must finish in the dense phase",
-            });
-        };
-        Ok(SpartanShiftOutputClaims {
-            unexpanded_pc: unexpanded_pc[0],
-            pc: pc[0],
-            is_virtual: is_virtual[0],
-            is_first_in_sequence: is_first_in_sequence[0],
-            is_noop: is_noop[0],
         })
     }
 
@@ -553,20 +693,10 @@ impl<F: JoltField> SumcheckKernel<F> for ShiftKernel<F> {
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
-        let Phase::Dense {
-            eq_plus_one_outer,
-            eq_plus_one_product,
-            ..
-        } = &self.phase
-        else {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "Spartan shift must finish in the dense phase",
-            });
-        };
+        let row = self.final_row()?;
         for (public, got) in [
-            (SpartanShiftPublic::EqPlusOneOuter, eq_plus_one_outer[0]),
-            (SpartanShiftPublic::EqPlusOneProduct, eq_plus_one_product[0]),
+            (SpartanShiftPublic::EqPlusOneOuter, row.outer),
+            (SpartanShiftPublic::EqPlusOneProduct, row.product),
         ] {
             pin_derived_term(
                 relation,

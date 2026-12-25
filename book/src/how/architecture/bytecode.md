@@ -52,7 +52,7 @@ The bytecode read-checking sumcheck combines claims from five different sumcheck
 The five stages are:
 
 - **Stage 1**: Spartan outer sumcheck claims (program counter, immediate values, circuit flags)
-- **Stage 2**: Product virtualization claims (jump/branch flags, register write flags)
+- **Stage 2**: Product virtualization claims (no-op/branch flags, register write flags)
 - **Stage 3**: Shift sumcheck claims (instruction operand flags, virtual instruction metadata)
 - **Stage 4**: Register read-write checking claims (register addresses)
 - **Stage 5**: Register value evaluation and instruction lookup claims (register addresses, lookup table flags)
@@ -95,7 +95,7 @@ $$
 
 **Stage 2** (Product virtualization):
 $$
-\widetilde{\textsf{Val}}_2(k) = \texttt{jump\_flag}(k) + \beta_2 \cdot \texttt{branch\_flag}(k) + \beta_2^2 \cdot \texttt{is\_rd\_not\_zero}(k) + \beta_2^3 \cdot \texttt{write\_lookup\_to\_rd}(k)
+\widetilde{\textsf{Val}}_2(k) = \texttt{is\_noop}(k) + \beta_2 \cdot \texttt{branch\_flag}(k) + \beta_2^2 \cdot \texttt{write\_lookup\_output\_to\_rd}(k) + \beta_2^3 \cdot \texttt{virtual\_instruction}(k)
 $$
 
 **Stage 3** (Shift sumcheck):
@@ -177,6 +177,6 @@ These implementations follow the Twist and Shout paper closely, with no notable 
 
 ## Committed-program bytecode
 
-In committed-program mode, Dory and Akita each commit one whole-bytecode polynomial (`ProgramBytecode`), with nine lane variables and one variable per bit of the padded bytecode row index. Neither backend exposes a bytecode-table chunk count.
+In committed-program mode, Dory and Akita each commit one whole-bytecode polynomial (`ProgramBytecode`), with one variable per bit of the padded bytecode row index. The ordinary profile uses nine lane variables. Akita’s field-inline profile uses ten to include selectors for the two field sources and destination. Neither backend exposes a bytecode-table chunk count.
 
 Dory embeds the balanced bytecode matrix into the joint opening grid. If that matrix exceeds the trace grid, the bytecode enlarges the joint grid and the precommitted reduction schedule, potentially increasing proving time and memory. A trace smaller than the bytecode remains supported. Akita gives bytecode its own polynomial group and opening point, so its bytecode arity is independent of the trace group.

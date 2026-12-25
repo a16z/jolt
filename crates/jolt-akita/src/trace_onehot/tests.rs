@@ -7,7 +7,8 @@
 use super::*;
 use std::{ops::Range, sync::Arc};
 
-use akita_algebra::CyclotomicRing;
+use akita_algebra::tables::q128_primes;
+use akita_algebra::{CrtNttParamSet, CyclotomicRing};
 use akita_challenges::{Challenges, SparseChallenge};
 use akita_params::{BasisMode, SetupMatrixCapacity, SubringCoefficientPackingGeometry};
 use akita_pcs::custom_source::{
@@ -23,7 +24,7 @@ use rayon::ThreadPoolBuilder;
 
 use super::commit::commit_columns;
 use super::digit_windows::{flush_digit_accumulators, DigitWindows};
-use super::ntt_commit::{PreparedNttCommit, MAX_NTT_POSITIONS};
+use super::ntt_commit::{NttDispatch, PreparedNttCommit};
 use super::source::TraceOneHotColumnBatchView;
 use super::traversal::trace_block_task_schedule;
 use crate::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams};
@@ -390,17 +391,17 @@ fn assert_production_kernels_match_materialized<const D: usize>(
 }
 
 #[derive(Debug)]
-struct PrefixTestRows {
-    inner: TestRows,
+struct PrefixTestRows<R = TestRows> {
+    inner: R,
     prefix: usize,
 }
 
-impl TraceOneHotRows for PrefixTestRows {
+impl<R: TraceOneHotRows> TraceOneHotRows for PrefixTestRows<R> {
     fn num_rows(&self) -> usize {
-        self.inner.rows
+        self.inner.num_rows()
     }
     fn num_columns(&self) -> usize {
-        self.inner.columns
+        self.inner.num_columns()
     }
     fn nonzero_prefix_len(&self) -> usize {
         self.prefix
@@ -969,7 +970,17 @@ fn ntt_trace_commit_matches_materialized_convolution() {
             .map(AkitaWideRing::<D>::from_ring)
             .collect::<Vec<_>>();
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        for prefix in [0, 1, 31, 32, 33, rows - 5, rows] {
+        for prefix in [
+            0,
+            1,
+            31,
+            32,
+            33,
+            31 * (D / K),
+            31 * (D / K) + 1,
+            rows - 5,
+            rows,
+        ] {
             let columns = TraceOneHotColumn::new(
                 K,
                 D,
@@ -1034,23 +1045,29 @@ fn ntt_trace_commit_matches_materialized_convolution() {
 
 #[test]
 fn ntt_task_ranges_cover_every_ring_once() {
-    for positions in [1, 31, 32, 251, 252, 253, 1008, 4096, 65536] {
-        for live_blocks in [1, 8, 64] {
-            for tasks_per_worker in [1, 16, 512] {
-                let schedule =
-                    trace_block_task_schedule::<512>(16, positions, live_blocks, tasks_per_worker);
-                let original_parts = schedule.parts;
-                let schedule = schedule.with_ring_alignment(MAX_NTT_POSITIONS);
-                assert!(schedule.parts <= original_parts);
-                let mut covered = 0;
-                for part in 0..schedule.parts {
-                    let (start, end) = schedule.part_range(part);
-                    assert_eq!(start, covered);
-                    assert_eq!(start % MAX_NTT_POSITIONS, 0);
-                    assert!(end <= positions && end - start >= MAX_NTT_POSITIONS.min(positions));
-                    covered = end;
+    for alignment in [6, 252, 504, 4092] {
+        for positions in [1, 31, 32, 251, 252, 253, 1008, 4096, 65536] {
+            for live_blocks in [1, 8, 64] {
+                for tasks_per_worker in [1, 16, 512] {
+                    let schedule = trace_block_task_schedule::<512>(
+                        16,
+                        positions,
+                        live_blocks,
+                        tasks_per_worker,
+                    );
+                    let original_parts = schedule.parts;
+                    let schedule = schedule.with_ring_alignment(alignment);
+                    assert!(schedule.parts <= original_parts);
+                    let mut covered = 0;
+                    for part in 0..schedule.parts {
+                        let (start, end) = schedule.part_range(part);
+                        assert_eq!(start, covered);
+                        assert_eq!(start % alignment, 0);
+                        assert!(end <= positions && end - start >= alignment.min(positions));
+                        covered = end;
+                    }
+                    assert_eq!(covered, positions);
                 }
-                assert_eq!(covered, positions);
             }
         }
     }
@@ -1099,9 +1116,14 @@ fn limb_ntt_commit_preserves_signed_convolution_across_flushes() {
         AkitaField::from_u128(u128::MAX - (index as u128).wrapping_mul(0x0001_0001_0001_0001_0001))
     }));
     let matrix = vec![a; POSITIONS];
-    let Some(prepared) = PreparedNttCommit::new(&columns[0], plan, &matrix) else {
+    let a_rows = [matrix.as_slice()];
+    let prepared = PreparedNttCommit::new(&columns[0], plan, &a_rows, NttDispatch::AnyEligible);
+    let params = CrtNttParamSet::<i32, 1, D>::new([q128_primes()[0]]);
+    if params.pointwise_dot_batch_size() == 1 {
+        assert!(prepared.is_none());
         return;
-    };
+    }
+    let prepared = prepared.unwrap();
     let wide = AkitaWideRing::<D>::from_ring(&a);
     let mut dense = AkitaWideRing::<D>::zero();
     for row in 0..D / K {
@@ -1141,5 +1163,104 @@ fn limb_ntt_commit_preserves_signed_convolution_across_flushes() {
             let scale = AkitaField::from_u64(positions as u64);
             assert_eq!(actual.coeffs, expected.coeffs.map(|value| value * scale));
         }
+    }
+}
+
+#[test]
+fn ntt_commit_matches_digit_windows_across_shapes() {
+    check_ntt_commit::<256>(16, 1);
+    check_ntt_commit::<256>(16, 2);
+    check_ntt_commit::<512>(16, 1);
+    check_ntt_commit::<512>(16, 2);
+}
+
+fn check_ntt_commit<const D: usize>(k: usize, n_a: usize) {
+    const POSITIONS: usize = 64;
+    const COLUMNS: usize = 5;
+
+    struct MixedRows {
+        k: usize,
+        rows_per_ring: usize,
+    }
+
+    impl TraceOneHotRows for MixedRows {
+        fn num_rows(&self) -> usize {
+            POSITIONS * self.rows_per_ring
+        }
+        fn num_columns(&self) -> usize {
+            COLUMNS
+        }
+        fn fill_row(&self, row: usize, selected: &mut [u8]) {
+            selected[0] = (1 + row % (self.k - 1)) as u8;
+            selected[1] = u8::from(row.is_multiple_of(3 * self.rows_per_ring));
+            selected[2] = if (row / self.rows_per_ring / 12).is_multiple_of(2) {
+                selected[0]
+            } else {
+                selected[1]
+            };
+            selected[3] = 0;
+            selected[4] = selected[0];
+        }
+        fn committed_digit_zero_mask(&self, _row: usize) -> u64 {
+            1 << 3
+        }
+    }
+
+    let rows_per_ring = D / k;
+    let prefix = (POSITIONS - 3) * rows_per_ring - 1;
+    let columns = TraceOneHotColumn::new(
+        k,
+        D,
+        Arc::new(PrefixTestRows {
+            inner: MixedRows { k, rows_per_ring },
+            prefix,
+        }),
+    )
+    .unwrap();
+    let source = &columns[0];
+    let plan = CommitInnerPlan {
+        ring_dimension: D,
+        num_live_blocks: 1,
+        n_a,
+        num_positions_per_block: POSITIONS,
+        num_digits_inner: 1,
+        log_basis_inner: 1,
+    };
+    let matrix: Vec<Vec<CyclotomicRing<AkitaField, D>>> = (0..n_a)
+        .map(|a| {
+            (0..POSITIONS)
+                .map(|position| {
+                    CyclotomicRing::from_coefficients(std::array::from_fn(|j| {
+                        let i = ((a * POSITIONS + position) * D + j) as u128;
+                        AkitaField::from_u128(u128::MAX - i * 0x1234_5678_9abc_def0_1357_2468)
+                    }))
+                })
+                .collect()
+        })
+        .collect();
+    let a_rows = matrix.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let prepared = PreparedNttCommit::new(source, plan, &a_rows, NttDispatch::AnyEligible);
+    let params = CrtNttParamSet::<i32, 1, D>::new([q128_primes()[0]]);
+    if params.pointwise_dot_batch_size() == 1 {
+        assert!(prepared.is_none());
+        return;
+    }
+    let prepared = prepared.unwrap();
+    for rings in [0..POSITIONS, 3..prefix.div_ceil(rows_per_ring)] {
+        let actual = prepared.commit_part(source, 0, rings.clone()).unwrap();
+        let mut windows = DigitWindows::new();
+        let mut digits = vec![[Fp128x8i32([0; 8]); D]; COLUMNS * n_a];
+        visit_segment_ring_range::<D>(source, rings.start, rings.end, |ring, contributions| {
+            for (a, row) in a_rows.iter().enumerate() {
+                windows.load(&row[ring]);
+                for &(column, shift) in contributions {
+                    windows.accumulate(&mut digits[column * n_a + a], &[shift]);
+                }
+            }
+        })
+        .unwrap();
+        let mut expected = vec![CyclotomicRing::zero(); COLUMNS * n_a];
+        flush_digit_accumulators(&mut digits, &mut expected);
+        assert_eq!(actual, expected, "D={D}, K={k}, n_a={n_a}, rings={rings:?}");
     }
 }

@@ -6,8 +6,9 @@
 use std::{
     env, fs,
     io::{self, Cursor, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 #[cfg(unix)]
@@ -15,25 +16,29 @@ use std::{os::fd::AsRawFd, os::raw::c_int};
 
 use common::jolt_device::JoltDevice;
 use jolt_claims::protocols::jolt::TracePolynomialOrder;
-use jolt_crypto::{Bn254G1, Pedersen};
-use jolt_dory::DoryCommitment;
-use jolt_dory::DoryScheme;
-use jolt_field::Fr;
 use jolt_host::Program;
 use jolt_program::execution::{JoltProgram, TraceOutput};
-use jolt_prover::dory::DoryProverPreprocessing;
+use jolt_prover::dory::{
+    DoryCurveCommitment, DoryCurveScheme, DoryField, DoryProverPreprocessing, DoryVc,
+    DoryVerifierPreprocessing,
+};
 use jolt_prover::{JoltBackend, JoltSharedPreprocessing, ProverConfig};
 use jolt_transcript::{Keccak, ProverState, VerifierState};
-use jolt_verifier::{verify, JoltProof, JoltVerifierPreprocessing, VerifierError};
+use jolt_verifier::{verify, JoltProof, VerifierError};
 
 use super::guest_fixtures::{fixture_witness, prepare_guest, PreparedGuest};
 
 static VERIFIER_FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 // Bump whenever cached proofs stop verifying: cached ZK fixtures load without an
 // acceptance check.
-const FIXTURE_MAGIC: &[u8; 8] = b"JVCF0017";
+const FIXTURE_MAGIC: &[u8; 8] = b"JVCF0022";
+#[cfg(not(feature = "bls12-381"))]
+const FIXTURE_CURVE_SUFFIX: &str = "";
+#[cfg(feature = "bls12-381")]
+const FIXTURE_CURVE_SUFFIX: &str = "-bls12-381";
 const REGENERATE_ARTIFACTS_ENV: &str = "JOLT_VERIFIER_REGENERATE_VERIFIER_FIXTURES";
 const VERIFIER_FIXTURE_LOCK_FILE: &str = "jolt-verifier-fixtures.lock";
+const FINISHED_RUN_AGE: Duration = Duration::from_hours(24);
 
 #[cfg(unix)]
 const LOCK_EX: c_int = 2;
@@ -114,8 +119,8 @@ fn lock_exclusive(file: &fs::File) {
     }
 }
 
-pub type VerifierFixtureProof = JoltProof<DoryScheme, Pedersen<Bn254G1>>;
-type VerifierFixturePreprocessing = JoltVerifierPreprocessing<DoryScheme, Pedersen<Bn254G1>>;
+pub type VerifierFixtureProof = JoltProof<DoryCurveScheme, DoryVc>;
+type VerifierFixturePreprocessing = DoryVerifierPreprocessing;
 
 #[cfg(not(feature = "zk"))]
 #[derive(Clone)]
@@ -123,13 +128,13 @@ pub struct VerifierFixtureCase {
     pub preprocessing: VerifierFixturePreprocessing,
     pub public_io: JoltDevice,
     pub proof: VerifierFixtureProof,
-    pub trusted_advice_commitment: Option<DoryCommitment>,
+    pub trusted_advice_commitment: Option<DoryCurveCommitment>,
 }
 
 #[cfg(not(feature = "zk"))]
 impl VerifierFixtureCase {
     pub fn verify(&self) -> Result<(), VerifierError> {
-        verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+        verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
             &self.preprocessing,
             &self.public_io,
             &self.proof,
@@ -144,13 +149,13 @@ pub struct ZkVerifierFixtureCase {
     pub preprocessing: VerifierFixturePreprocessing,
     pub public_io: JoltDevice,
     pub proof: VerifierFixtureProof,
-    pub trusted_advice_commitment: Option<DoryCommitment>,
+    pub trusted_advice_commitment: Option<DoryCurveCommitment>,
 }
 
 #[cfg(feature = "zk")]
 impl ZkVerifierFixtureCase {
     pub fn verify(&self) -> Result<(), VerifierError> {
-        verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+        verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
             &self.preprocessing,
             &self.public_io,
             &self.proof,
@@ -329,7 +334,7 @@ struct GeneratedVerifierFixture {
     preprocessing: VerifierFixturePreprocessing,
     public_io: JoltDevice,
     proof: VerifierFixtureProof,
-    trusted_advice_commitment: Option<DoryCommitment>,
+    trusted_advice_commitment: Option<DoryCurveCommitment>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +404,10 @@ impl VerifierFixtureKind {
             Self::ZkAdviceConsumer => "zk-advice-consumer-word-aligned-sha3",
         }
     }
+
+    fn file_name(self) -> String {
+        format!("{}{FIXTURE_CURVE_SUFFIX}.jvcf", self.fixture_name())
+    }
 }
 
 fn load_or_generate_fixture(
@@ -413,15 +422,55 @@ fn load_or_generate_fixture(
         }
     }
 
-    let fixture = generate();
     if regenerate || cfg!(feature = "zk") {
+        let fixture = generate();
         write_fixture_file(&path, &fixture);
+        return fixture;
     }
+    generate_once_per_run(kind, generate)
+}
+
+/// Shares one generated fixture between the test processes of a nextest run,
+/// which executes every test in its own process. The first process to need a
+/// fixture stores it under the run's ID and the run's later processes load it.
+/// A later run never reads it: that run may be built from different prover
+/// code, and a proof kept across runs would keep these suites passing after
+/// that code breaks. Callers hold `verifier_fixture_lock`, so one process
+/// generates while the others wait and then load.
+fn generate_once_per_run(
+    kind: VerifierFixtureKind,
+    generate: impl FnOnce() -> GeneratedVerifierFixture,
+) -> GeneratedVerifierFixture {
+    let Some(run_id) = env::var_os("NEXTEST_RUN_ID") else {
+        return generate();
+    };
+    let runs = Path::new(env!("CARGO_TARGET_TMPDIR")).join("jolt-verifier-fixtures");
+    let run = runs.join(run_id);
+    let path = run.join(kind.file_name());
+    if path.exists() {
+        if let Some(fixture) = read_fixture_file(&path) {
+            return fixture;
+        }
+    }
+
+    let fixture = generate();
+    if !run.exists() {
+        // Nothing else deletes the directories of finished runs. A run lasts
+        // minutes, so a directory untouched for `FINISHED_RUN_AGE` belongs to
+        // no run that is still going.
+        for other in fs::read_dir(&runs).into_iter().flatten().flatten() {
+            let modified = other.metadata().and_then(|metadata| metadata.modified());
+            if modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > FINISHED_RUN_AGE)) {
+                let _ = fs::remove_dir_all(other.path());
+            }
+        }
+    }
+    write_fixture_file(&path, &fixture);
     fixture
 }
 
 fn fixture_path(kind: VerifierFixtureKind) -> PathBuf {
-    let filename = format!("{}.jvcf", kind.fixture_name());
+    let filename = kind.file_name();
     if cfg!(feature = "zk") {
         env::temp_dir()
             .join("jolt-verifier-fixtures")
@@ -530,7 +579,7 @@ fn assert_verifier_accepts(
     proof: VerifierFixtureProof,
     public_io: JoltDevice,
 ) {
-    let result = verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+    let result = verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
         &fixture.preprocessing,
         &public_io,
         &proof,
@@ -690,7 +739,7 @@ fn generate_verifier_fixture_with_order(
 }
 
 fn derive_config(run: &PreparedGuest) -> ProverConfig {
-    ProverConfig::derive_from_dimensions::<Fr>(
+    ProverConfig::derive_from_dimensions::<DoryField>(
         run.trace.dimensions,
         &run.program_preprocessing.memory_layout,
         run.program_preprocessing.ram.min_bytecode_address,
@@ -722,14 +771,15 @@ fn prove_prepared(
         jolt_prover::dory::commit_trusted_advice(&preprocessing, trusted_advice)
             .expect("trusted advice commitment")
     });
-    let proof = jolt_prover::dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
-        JoltBackend::optimized().with_witness(&witness),
-        &preprocessing,
-        &config,
-        trusted.as_ref(),
-        &public_io,
-    )
-    .expect("prove verifier fixture");
+    let proof =
+        jolt_prover::dory::prove::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
+            JoltBackend::optimized().with_witness(&witness),
+            &preprocessing,
+            &config,
+            trusted.as_ref(),
+            &public_io,
+        )
+        .expect("prove verifier fixture");
     GeneratedVerifierFixture {
         preprocessing: preprocessing.verifier,
         public_io,

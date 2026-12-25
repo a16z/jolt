@@ -37,7 +37,7 @@ The Pika App bot (`BOT_kgDOFAtqNQ`) or a maintainer must post this standalone PR
 This pull request #<number> has been reviewed at commit <40-character lowercase head SHA> using skill <skill name> and model <model name> with <effort> reasoning effort, and no issues were found.
 ```
 
-The model must be `GPT-6.2 Astra`, `Claude Opus 5.5` or `Claude Fable 5.2`; effort must be `max` or `xhigh`.
+The model must be `GPT-6.3 Astra`, `Claude Opus 5.5` or `Claude Fable 5.2`; effort must be `max` or `xhigh`.
 For edited comments, both the author and last editor must qualify. Review bodies and labels
 cannot replace the comment. A new head needs a new attestation.
 
@@ -82,15 +82,28 @@ Gate evaluation and draft cleanup never change `merge-conflict`.
 Each classifier attempt has a $50 model-spend cap and a five-hour wall-time cap;
 the classify job allows 305 minutes for setup, classification and artifact upload.
 The broker reserves the model's maximum output before each request and accounts for
-[standard and long-context token prices](https://developers.openai.com/api/docs/models/gpt-6.1-sol).
+[standard and long-context token prices](https://developers.openai.com/api/docs/models/gpt-6.2-sol#pricing).
 There are no cumulative input-token, output-token or request-count caps.
 
 Codex uses its own auto-compaction through the same budgeted Responses broker.
 The configured API context window is 1,050,000 tokens, with up to 128,000 output tokens;
 the broker reserves that output space, allowing up to 922,000 input tokens.
-Pinned Codex 0.162.0 [clamps the configured window to its model catalog's maximum](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/models-manager/src/model_info.rs),
-872,000 tokens for this model, and [auto-compacts at 90%](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/protocol/src/openai_models.rs)
-(784,800 tokens). Compaction requests use the same model checks and spend accounting.
+
+The gate pins Codex 0.162.0 to avoid upgrading the sandbox binaries alongside the model.
+Its [bundled catalog](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/models-manager/models.json)
+has no match for `gpt-6.2-sol`. Codex uses fallback metadata but still requests `gpt-6.2-sol`
+with `xhigh` reasoning effort.
+Codex [clamps its window to the fallback maximum of 272,000 tokens](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/models-manager/src/model_info.rs)
+and [auto-compacts at 90%](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/protocol/src/openai_models.rs)
+(244,800 tokens). Compaction requests use the same model checks and spend accounting.
+The fallback sets the command-output truncation budget to 10,000 bytes instead of 10,000 tokens,
+which may require more reads.
+
+Compared with `gpt-6.1-sol` on this pin, Codex uses [standard Responses rather than Responses Lite](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/core/src/client.rs).
+It exposes `exec_command` and `write_stdin` directly instead of running JavaScript through the
+code-mode host, and offers `request_user_input` and goal tools but no clock or collaboration tools.
+It enables `parallel_tool_calls`, adds `reasoning.summary` set to `auto` and leaves `verbosity`
+and `reasoning.context` unset instead of `low` and `all_turns`, respectively.
 
 The gate allows two paid attempts per head. Preparation reserves the attempt;
 publication consumes that reservation without counting it again. Failed attempts are not cached.

@@ -7,9 +7,7 @@
 //! a factor of `k` and enables ~254× faster commitment via generator lookup
 //! instead of full MSM.
 
-use jolt_field::JoltField;
-
-use crate::multilinear::MultilinearPoly;
+use crate::{EqPolynomial, MultilinearPoly, PolyField};
 
 /// Sparse multilinear polynomial where each row has at most one nonzero
 /// entry, and that entry is always `F::one()`.
@@ -138,7 +136,7 @@ impl OneHotPolynomial {
     }
 }
 
-impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
+impl<F: PolyField> MultilinearPoly<F> for OneHotPolynomial {
     #[inline]
     fn num_vars(&self) -> usize {
         self.num_vars
@@ -146,7 +144,7 @@ impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
 
     fn evaluate(&self, point: &[F]) -> F {
         assert_eq!(point.len(), self.num_vars);
-        let eq_evals = crate::EqPolynomial::new(point.to_vec()).evaluations();
+        let eq_evals = EqPolynomial::new(point.to_vec()).evaluations();
         let mut result = F::zero();
         for (row, &opt_col) in self.indices.iter().enumerate() {
             if let Some(col) = opt_col {
@@ -169,7 +167,7 @@ impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
             }
         }
 
-        let mut buf = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut buf = F::zeroed_vec(num_cols);
         for (row_idx, cols) in row_hot_cols.into_iter().enumerate() {
             buf.fill(F::zero());
             for c in cols {
@@ -183,7 +181,7 @@ impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
     /// nonzero positions, avoiding the O(T × K) dense iteration.
     fn fold_rows(&self, left: &[F], sigma: usize) -> Vec<F> {
         let num_cols = 1usize << sigma;
-        let mut result = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut result = F::zeroed_vec(num_cols);
         for (cycle, &opt_col) in self.indices.iter().enumerate() {
             if let Some(col) = opt_col {
                 let flat = self.flat_index(cycle, col);
@@ -235,7 +233,7 @@ mod tests {
         OneHotPolynomial::new(k, indices.to_vec())
     }
 
-    fn to_dense<F: JoltField>(oh: &OneHotPolynomial) -> Polynomial<F> {
+    fn to_dense<F: PolyField>(oh: &OneHotPolynomial) -> Polynomial<F> {
         let total = 1usize << oh.num_vars;
         let mut table = vec![F::zero(); total];
         for (row, &opt_col) in oh.indices.iter().enumerate() {

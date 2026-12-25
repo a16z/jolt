@@ -1,8 +1,7 @@
 use super::*;
-use crate::RV64I;
 #[cfg(feature = "field-inline")]
 use jolt_riscv::RV64IMAC_JOLT_FIELD_INLINE;
-use jolt_riscv::{uncompress_rv64_instruction, RV64IMAC_JOLT, RV64IM_JOLT};
+use jolt_riscv::{uncompress_rv64_instruction, RV64I, RV64IMAC_JOLT, RV64IM_JOLT};
 
 fn field_word(funct3: u32, rd: u8, rs1: u8, rs2_or_imm: u32) -> u32 {
     0x7b | (funct3 << 12) | (u32::from(rd) << 7) | (u32::from(rs1) << 15) | (rs2_or_imm << 20)

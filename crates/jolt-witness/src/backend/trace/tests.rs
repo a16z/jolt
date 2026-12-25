@@ -17,7 +17,7 @@ use std::sync::Arc;
 use jolt_claims::protocols::jolt::JoltPolynomialId;
 
 use super::*;
-use crate::witnesses::{Extract, NextIsNoop, NextPc, NextUnexpandedPc, ShouldJump, WitnessEnv};
+use crate::witnesses::{Extract, NextIsNoop, NextPc, NextUnexpandedPc, WitnessEnv};
 use crate::{JoltWitnessOracle, PolynomialEncoding, Shape};
 
 fn base_preprocessing() -> JoltProgramPreprocessing {
@@ -424,7 +424,7 @@ fn ram_read_write_virtual_views_materialize_address_major_state() -> Result<(), 
 
     let val = materialized_virtual_view(&witness, JoltVirtualPolynomial::RamVal)?;
     let ra = materialized_virtual_view(&witness, JoltVirtualPolynomial::RamRa)?;
-    let base = 10 * 4;
+    let base = 9 * 4;
     assert_eq!(val.len(), 64);
     assert_eq!(ra.len(), 64);
     assert_eq!(val[base], Fr::from_u64(3));
@@ -560,9 +560,15 @@ fn ram_val_final_virtual_view_materializes_final_memory_and_public_io() -> Resul
         max_untrusted_advice_size: 8,
         max_output_size: 8,
         stack_size: 0,
-        heap_size: 0,
+        heap_size: 8,
         program_size: Some(64),
     });
+    // The 264 bytes from the lowest address, RAM_START_ADDRESS - 64, to
+    // `heap_end` pad to a 64-word domain.
+    assert_eq!(
+        (memory_layout.io_end, memory_layout.heap_end),
+        (RAM_START_ADDRESS - 32, RAM_START_ADDRESS + 200)
+    );
     let preprocessing = preprocessing_with_memory_layout(memory_layout.clone());
     let device = JoltDevice {
         memory_layout,
@@ -573,41 +579,40 @@ fn ram_val_final_virtual_view_materializes_final_memory_and_public_io() -> Resul
         ..Default::default()
     };
     let final_memory = MemoryImage {
-        bytes: vec![(64, 0x66), (65, 0x77)],
+        bytes: vec![
+            (RAM_START_ADDRESS - 31, 0x88),
+            (RAM_START_ADDRESS + 64, 0x66),
+            (RAM_START_ADDRESS + 65, 0x77),
+            (RAM_START_ADDRESS + 200, 0x99),
+        ],
     };
     let inputs = JoltVmWitnessInputs::new(
         &program,
         &preprocessing,
         trace_output_with_device_and_final_memory(device, final_memory),
     );
-    let witness = TraceBackend::new(JoltVmWitnessConfig::new(2, 32, config().one_hot), inputs);
+    let witness = TraceBackend::new(JoltVmWitnessConfig::new(2, 64, config().one_hot), inputs);
 
     let val_final = materialized_virtual_view(&witness, JoltVirtualPolynomial::RamValFinal)?;
-    assert_eq!(val_final.len(), 32);
+    assert_eq!(val_final.len(), 64);
     assert_eq!(val_final[0], Fr::from_u64(0x11));
     assert_eq!(val_final[1], Fr::from_u64(0x22));
     assert_eq!(val_final[2], Fr::from_u64(0x33));
     assert_eq!(val_final[3], Fr::from_u64(0x5544));
-    assert_eq!(val_final[4], Fr::from_u64(0));
-    assert_eq!(val_final[5], Fr::from_u64(1));
+    // Words 4 to 7 are the I/O gap, from `io_end`.
+    assert_eq!(val_final[4], Fr::from_u64(0x8800));
+    assert_eq!(val_final[5], Fr::from_u64(0));
     assert_eq!(val_final[16], Fr::from_u64(0x7766));
+    // Word 33 is the first heap-padding word, at `heap_end`.
+    assert_eq!(val_final[33], Fr::from_u64(0x99));
     Ok(())
 }
 
 #[test]
 fn lookahead_witnesses_pad_the_final_cycle() {
     let instruction = instruction(0x8000_0000);
-    let jump = JoltInstructionRow {
-        instruction_kind: JoltInstructionKind::JAL,
-        address: 0x8000_0004,
-        operands: NormalizedOperands {
-            rd: Some(1),
-            ..NormalizedOperands::default()
-        },
-        ..instruction
-    };
     let bytecode = BytecodePreprocessing::preprocess(
-        vec![instruction, jump],
+        vec![instruction],
         instruction.address as u64,
         RV64IMAC_JOLT,
     )
@@ -617,12 +622,6 @@ fn lookahead_witnesses_pad_the_final_cycle() {
     let row = checked_row(
         &preprocessing,
         instruction,
-        RegisterState::default(),
-        RamAccess::NoOp,
-    );
-    let jump_row = checked_row(
-        &preprocessing,
-        jump,
         RegisterState::default(),
         RamAccess::NoOp,
     );
@@ -637,21 +636,6 @@ fn lookahead_witnesses_pad_the_final_cycle() {
     assert_eq!(
         NextUnexpandedPc::extract(&row, None, &env),
         Ok(NextUnexpandedPc(0))
-    );
-    // The shift boundary at `T - 1` gives a final jump with no padding row
-    // the successor values of a no-op. Constraint 21 then forces
-    // `ShouldJump = 0`.
-    assert_eq!(
-        ShouldJump::extract(&jump_row, None, &env),
-        Ok(ShouldJump(false))
-    );
-    assert_eq!(
-        ShouldJump::extract(&jump_row, Some(&noop_next), &env),
-        Ok(ShouldJump(false))
-    );
-    assert_eq!(
-        ShouldJump::extract(&jump_row, Some(&row), &env),
-        Ok(ShouldJump(true))
     );
 }
 
@@ -828,7 +812,7 @@ fn ram_ra_materializes_remapped_address_chunks_and_noop_padding() {
     let memory_layout = compact_memory_layout();
     let access_address = memory_layout.stack_end;
     let remapped = memory_layout.remap_word_address(access_address);
-    assert_eq!(remapped, Ok(Some(10)));
+    assert_eq!(remapped, Ok(Some(9)));
     let load = memory_instruction(JoltInstructionKind::LD, RAM_START_ADDRESS as usize);
     let bytecode =
         BytecodePreprocessing::preprocess(vec![load], RAM_START_ADDRESS, RV64IMAC_JOLT).unwrap();
@@ -869,7 +853,7 @@ fn ram_ra_materializes_remapped_address_chunks_and_noop_padding() {
     let witness = TraceBackend::new(config().with_log_t(2), inputs);
     let table = committed_table(&witness, JoltCommittedPolynomial::RamRa(1)).unwrap();
     assert_eq!(table.len(), 16 * 4);
-    assert_eq!(hot_addresses(&table, 4), vec![Some(10), None, None, None]);
+    assert_eq!(hot_addresses(&table, 4), vec![Some(9), None, None, None]);
 }
 
 #[test]

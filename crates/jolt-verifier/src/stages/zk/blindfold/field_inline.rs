@@ -15,7 +15,7 @@ use jolt_claims::protocols::field_inline::{
 use jolt_claims::protocols::jolt::relations::bytecode::BytecodeReadRafAddressPhaseChallenges;
 use jolt_claims::SymbolicSumcheck as _;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_riscv::JoltInstructionRow;
 use jolt_sumcheck::BatchedCommittedSumcheckConsistency;
 
@@ -177,7 +177,7 @@ pub(super) fn stage5_output_ids() -> impl Iterator<Item = ComposedOpeningId> {
 /// contributions onto the ordinary staged bytecode publics BEFORE they bake, so the same
 /// `StageValue(i)` publics the symbolic output expression references carry both families —
 /// exactly the clear composed relation's public composition.
-pub(super) fn extend_bytecode_stage_values<F: JoltField, PCS: CommitmentScheme>(
+pub(super) fn extend_bytecode_stage_values<F: JoltField, PCS: VerifierCommitmentScheme>(
     stage_values: &mut [F; 5],
     program: &ProgramPreprocessing<PCS>,
     r_address: &[F],

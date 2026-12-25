@@ -10,7 +10,7 @@ use jolt_hyperkzg::{
     HyperKZGError, HyperKZGProof, HyperKZGProverSetup, HyperKZGScheme, HyperKZGSetupParams,
     HyperKZGVerifierSetup,
 };
-use jolt_openings::CommitmentScheme;
+use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 use jolt_poly::Polynomial;
 use jolt_transcript::{prover_transcript, Blake2b512, ProverState, ScriptedTranscript};
 

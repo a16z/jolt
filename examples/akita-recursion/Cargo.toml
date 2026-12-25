@@ -10,7 +10,7 @@ ignored = ["jolt-inlines-blake2", "jolt-inlines-keccak256"]
 
 [features]
 akita = [
-  "dep:jolt-akita",
+  "dep:jolt-akita-verifier",
   "dep:jolt-verifier",
   "dep:akita-types",
   "dep:akita-params",
@@ -20,6 +20,7 @@ recursion-host = [
   "akita",
   "dep:akita-planner",
   "dep:jolt-host",
+  "dep:jolt-akita",
   "dep:jolt-prover",
   "dep:jolt-program",
   "dep:jolt-witness",
@@ -40,6 +41,7 @@ required-features = ["recursion-host"]
 
 [dependencies]
 jolt-akita = { workspace = true, optional = true }
+jolt-akita-verifier = { workspace = true, optional = true }
 jolt-verifier = { workspace = true, features = ["akita"], optional = true }
 jolt-crypto.workspace = true
 jolt-openings.workspace = true

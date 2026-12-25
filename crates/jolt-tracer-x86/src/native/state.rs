@@ -4,11 +4,12 @@
 //! hardcoded field offsets, so the layout is `repr(C)` and offsets are
 //! asserted at compile time.
 
-use common::constants::{RAM_START_ADDRESS, REGISTER_COUNT};
+use common::constants::{RAM_START_ADDRESS, REGISTER_COUNT, STACK_CANARY_SIZE};
 use common::jolt_device::{JoltDevice, MemoryLayout};
 use jolt_program::execution::TraceError;
 use jolt_program::expand::{expand_instruction_with_provider, ExpansionAllocator};
 use jolt_riscv::{JoltInstructionRow, RV64IMAC_JOLT_ALL_INLINES};
+use tracer::emulator::io_gap::IoGapMemory;
 use tracer::instruction::{uncompress_instruction, Instruction};
 use tracer::{HaltKind, TracerInlineExpansionProvider};
 
@@ -23,14 +24,15 @@ pub enum ExitReason {
     /// repeats (`JoltInstructionRow::self_jump_repeats`). Machine-level runs
     /// (`run_machine`) accept it; Jolt runs reject it.
     Stalled = 1,
-    /// Guest RAM access outside the memory plane.
+    /// Guest RAM access at or past the end of the RAM domain, where the
+    /// memory plane ends.
     FaultOutOfBounds = 2,
     /// Indirect jump to an address that is not a compiled group start.
     FaultBadJumpTarget = 3,
     /// A host helper reported an error (e.g. device access violation).
     FaultHelper = 4,
-    /// Record mode ran out of observation slots (the record pass emitted more
-    /// rows than the fast pass counted, i.e. the two diverged).
+    /// An observing body ran out of observation slots, which are sized from
+    /// a row count an earlier execution established, so the two diverged.
     FaultObservationOverflow = 5,
     /// Paused at a group boundary having reached `row_limit`; `pc` holds the
     /// resume point, so calling the body again continues the execution.
@@ -41,6 +43,8 @@ pub enum ExitReason {
     HaltedPanic = 8,
     /// Sequential execution reached `pc`, an address with no bytecode row.
     FaultMissingRow = 9,
+    /// Log overflow, underflow, or a replay that would need a host helper.
+    FaultSeedLog = 10,
 }
 
 /// Where a run stopped.
@@ -79,6 +83,11 @@ pub struct GuestState {
     pub mem_base: u64,
     /// Size in bytes of the RAM plane.
     pub mem_size: u64,
+    /// Plane offset below which generated loads and stores access the plane
+    /// directly; the slow helpers serve and raise it. It is doubleword
+    /// aligned and at most `mem_size`, and every plane byte at or past it is
+    /// zero, so snapshots and the final image read only the prefix below it.
+    pub high_water: u64,
     pub host: *mut HostContext,
     /// Runtime advice values for the group being executed, filled by the
     /// group's advice helper and read by its `VirtualAdvice` rows in order.
@@ -86,24 +95,57 @@ pub struct GuestState {
     /// Per-program advice-job table (borrowed from the compiled artifact);
     /// generated code passes a job index, helpers dereference it.
     pub advice_jobs: *const AdviceJob,
-    /// Pause once `trace_len` reaches this, at the next group boundary (the
-    /// only place a resumable PC is statically known). `u64::MAX` disables
-    /// pausing, which is what the eager paths use.
+    /// Pausable bodies read this on entry and pause once `trace_len` reaches
+    /// it, at the next group boundary (the only place a resumable PC is
+    /// statically known). The non-pausable fast body ignores it.
     pub row_limit: u64,
-    /// Record mode: next observation slot, bumped per emitted row.
+    /// Record and replay bodies: next observation slot, bumped per emitted row.
     pub obs_cursor: *mut Observation,
-    /// Record mode: one past the last writable slot.
+    /// Record and replay bodies: one past the last writable slot.
     pub obs_end: *mut Observation,
     /// Offset of the stack canary from the start of the RAM plane. Generated
     /// stores preserve every doubleword overlapping the canary byte range.
     pub canary_offset: u64,
+    /// Seed and replay bodies: the next seed-log entry. Generated code keeps
+    /// it in a pinned register while it runs and publishes it here on exit.
+    /// Null for the other bodies, which never read it.
+    pub seed_cursor: *mut u64,
+    /// Seed and replay bodies: one past the last usable seed-log entry.
+    pub seed_end: *mut u64,
 }
+
+/// Granularity of a raise of [`GuestState::high_water`]: a guest reaching
+/// fresh RAM takes one slow-path call per granule.
+const HIGH_WATER_GRANULE: u64 = 1 << 16;
 
 impl GuestState {
     pub fn canary_offset(layout: &MemoryLayout) -> u64 {
         layout.stack_end - RAM_START_ADDRESS
     }
 
+    /// The high-water mark a run starts from: past the canary, the code
+    /// region ending at plane offset `code_end`, and every byte `plane` was
+    /// initialized with. Generated stores guard the canary and the code
+    /// region on the fast path only, so neither may lie at or past the mark.
+    pub fn initial_high_water(layout: &MemoryLayout, code_end: u64, plane: &MemoryPlane) -> u64 {
+        let canary_end = Self::canary_offset(layout) + STACK_CANARY_SIZE;
+        canary_end
+            .max(code_end)
+            .max(plane.image_end())
+            .next_multiple_of(8)
+            .min(plane.size() as u64)
+    }
+
+    /// Raises `high_water` past plane offset `end`, in whole granules, up to
+    /// the end of the plane.
+    pub(crate) fn raise_high_water(&mut self, end: u64) {
+        if end > self.high_water {
+            self.high_water = end.next_multiple_of(HIGH_WATER_GRANULE).min(self.mem_size);
+        }
+    }
+
+    /// Classifies the exit. A halt also sets the device's public panic bit,
+    /// which claims a failure halt (EBREAK); no guest memory backs it.
     #[expect(clippy::print_stderr)]
     pub(crate) fn check_exit(
         &self,
@@ -112,9 +154,13 @@ impl GuestState {
     ) -> Result<MachineExit, TraceError> {
         match self.exit {
             e if e == ExitReason::HaltedSuccess as u64 => {
+                host.device.panic = false;
                 Ok(MachineExit::Halted(HaltKind::Success))
             }
-            e if e == ExitReason::HaltedPanic as u64 => Ok(MachineExit::Halted(HaltKind::Panic)),
+            e if e == ExitReason::HaltedPanic as u64 => {
+                host.device.panic = true;
+                Ok(MachineExit::Halted(HaltKind::Panic))
+            }
             e if e == ExitReason::Stalled as u64 => Ok(MachineExit::Stalled { pc: self.pc }),
             e if e == ExitReason::FaultOutOfBounds as u64 => {
                 Err(TraceError::Backend("guest RAM access out of bounds"))
@@ -130,6 +176,9 @@ impl GuestState {
             }),
             e if e == ExitReason::FaultObservationOverflow as u64 => Err(TraceError::Backend(
                 "record pass overflowed the observation buffer (row-count divergence)",
+            )),
+            e if e == ExitReason::FaultSeedLog as u64 => Err(TraceError::Backend(
+                "seed pass overflowed its log window (row-count divergence)",
             )),
             _ => {
                 if let Some(message) = host.helper_error.take() {
@@ -167,7 +216,7 @@ fn first_row_sequence_position(word: u32, address: u64) -> Option<u16> {
     JoltInstructionRow::from(*rows.first()?).virtual_sequence_remaining
 }
 
-/// One row's dynamic values, written by generated code in record mode.
+/// One row's dynamic values, written by the record and replay bodies.
 /// Rust adds static bytecode fields and validates the final `JoltTraceRow`.
 /// The 64-byte size keeps cursor bumps cheap.
 #[derive(Debug, Clone, Copy, Default)]
@@ -240,13 +289,16 @@ pub const OFF_EXIT: i32 = OFF_TRACE_LEN + 8;
 pub const OFF_FAULT_ADDR: i32 = OFF_EXIT + 8;
 pub const OFF_MEM_BASE: i32 = OFF_FAULT_ADDR + 8;
 pub const OFF_MEM_SIZE: i32 = OFF_MEM_BASE + 8;
-pub const OFF_HOST: i32 = OFF_MEM_SIZE + 8;
+pub const OFF_HIGH_WATER: i32 = OFF_MEM_SIZE + 8;
+pub const OFF_HOST: i32 = OFF_HIGH_WATER + 8;
 pub const OFF_ADVICE_SLOTS: i32 = OFF_HOST + 8;
 pub const OFF_ADVICE_JOBS: i32 = OFF_ADVICE_SLOTS + (ADVICE_SLOTS as i32) * 8;
 pub const OFF_ROW_LIMIT: i32 = OFF_ADVICE_JOBS + 8;
 pub const OFF_OBS_CURSOR: i32 = OFF_ROW_LIMIT + 8;
 pub const OFF_OBS_END: i32 = OFF_OBS_CURSOR + 8;
 pub const OFF_CANARY_OFFSET: i32 = OFF_OBS_END + 8;
+pub const OFF_SEED_CURSOR: i32 = OFF_CANARY_OFFSET + 8;
+pub const OFF_SEED_END: i32 = OFF_SEED_CURSOR + 8;
 
 const _: () = {
     assert!(core::mem::offset_of!(GuestState, x) == OFF_X as usize);
@@ -256,6 +308,7 @@ const _: () = {
     assert!(core::mem::offset_of!(GuestState, fault_addr) == OFF_FAULT_ADDR as usize);
     assert!(core::mem::offset_of!(GuestState, mem_base) == OFF_MEM_BASE as usize);
     assert!(core::mem::offset_of!(GuestState, mem_size) == OFF_MEM_SIZE as usize);
+    assert!(core::mem::offset_of!(GuestState, high_water) == OFF_HIGH_WATER as usize);
     assert!(core::mem::offset_of!(GuestState, host) == OFF_HOST as usize);
     assert!(core::mem::offset_of!(GuestState, advice_slots) == OFF_ADVICE_SLOTS as usize);
     assert!(core::mem::offset_of!(GuestState, advice_jobs) == OFF_ADVICE_JOBS as usize);
@@ -263,6 +316,8 @@ const _: () = {
     assert!(core::mem::offset_of!(GuestState, obs_cursor) == OFF_OBS_CURSOR as usize);
     assert!(core::mem::offset_of!(GuestState, obs_end) == OFF_OBS_END as usize);
     assert!(core::mem::offset_of!(GuestState, canary_offset) == OFF_CANARY_OFFSET as usize);
+    assert!(core::mem::offset_of!(GuestState, seed_cursor) == OFF_SEED_CURSOR as usize);
+    assert!(core::mem::offset_of!(GuestState, seed_end) == OFF_SEED_END as usize);
 };
 
 #[inline]
@@ -279,6 +334,9 @@ pub const fn reg_offset(register: u8) -> i32 {
 /// code directly (only through `extern "C"` helpers), so layout is free.
 pub struct HostContext {
     pub device: JoltDevice,
+    /// The I/O gap `[io_end, RAM_START_ADDRESS)` between the device's I/O
+    /// segments and RAM.
+    pub io_gap: IoGapMemory,
     /// Runtime advice tape bytes (append-only; reads go through the cursor).
     pub advice_tape: Vec<u8>,
     /// Read cursor into `advice_tape` (advice-load kinds).

@@ -38,8 +38,8 @@ use std::marker::PhantomData;
 
 use jolt_claims::protocols::jolt::geometry::claim_reductions::advice::ram_val_check_advice_opening;
 use jolt_claims::protocols::jolt::{
-    AdviceClaimReductionLayout, JoltAdviceKind, JoltChallengeId, PrecommittedReductionLayout,
-    ProgramImageClaimReductionLayout,
+    AdviceClaimReductionLayout, JoltAdviceKind, JoltChallengeId, PrecommittedClaimReduction,
+    PrecommittedReductionLayout, ProgramImageClaimReductionLayout,
 };
 use jolt_claims::{InputClaims, OutputClaims, SumcheckChallenges};
 use jolt_field::JoltField;
@@ -119,6 +119,32 @@ where
     }
 }
 
+#[doc(hidden)]
+pub enum InitialValue<'a, F> {
+    Image(F),
+    Advice { table: Vec<F>, point: &'a [F] },
+}
+
+impl<'a, F: JoltField> RamInitialOpening<'a, F> {
+    /// Keep the sparse program-image evaluation and advice shape checks
+    /// identical for host and device evaluators.
+    #[doc(hidden)]
+    pub fn resolve(
+        &self,
+        witness: &dyn JoltWitnessPlane<F>,
+    ) -> Result<InitialValue<'a, F>, KernelError<F>> {
+        match self {
+            Self::ProgramImage { layout, point } => Ok(InitialValue::Image(
+                evaluate_program_image(layout, point, witness),
+            )),
+            Self::Advice { kind, point } => Ok(InitialValue::Advice {
+                table: advice_table(witness, *kind, point.len())?,
+                point,
+            }),
+        }
+    }
+}
+
 impl<F: JoltField> RamInitialOpeningEvaluation<F> for OptimizedPrecommittedCycle {
     #[tracing::instrument(skip_all, name = "OptimizedRamInitialOpeningEvaluation::evaluate")]
     fn evaluate(
@@ -129,12 +155,9 @@ impl<F: JoltField> RamInitialOpeningEvaluation<F> for OptimizedPrecommittedCycle
     ) -> Result<Vec<F>, KernelError<F>> {
         openings
             .iter()
-            .map(|opening| match opening {
-                RamInitialOpening::ProgramImage { layout, point } => {
-                    Ok(evaluate_program_image(layout, point, witness))
-                }
-                RamInitialOpening::Advice { kind, point } => {
-                    let table = advice_table(witness, *kind, point.len())?;
+            .map(|opening| match opening.resolve(witness)? {
+                InitialValue::Image(value) => Ok(value),
+                InitialValue::Advice { table, point } => {
                     let eq = eq_table(point);
                     #[cfg(feature = "parallel")]
                     if table.len() >= PAR_THRESHOLD {
@@ -155,57 +178,65 @@ impl<F: JoltField> RamInitialOpeningEvaluation<F> for OptimizedPrecommittedCycle
     }
 }
 
-impl<F: JoltField> PrepareKernel<F, TrustedAdviceCyclePhase<F>> for OptimizedPrecommittedCycle {
+#[doc(hidden)]
+pub trait PrecommittedCycle<F: JoltField>: ConcreteSumcheck<F> {
+    fn schedule(&self) -> &PrecommittedClaimReduction;
+
+    fn build(
+        &self,
+        witness: &dyn JoltWitnessPlane<F>,
+    ) -> Result<CycleReductionKernel<F, Self>, KernelError<F>>;
+}
+
+impl<F, R> PrepareKernel<F, R> for OptimizedPrecommittedCycle
+where
+    F: JoltField,
+    R: PrecommittedCycle<F> + 'static,
+    CycleReductionKernel<F, R>: SumcheckKernel<F, Relation = R>,
+{
     fn prepare(
         &self,
         _session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
-        inputs: ProverInputs<'_, F, TrustedAdviceCyclePhase<F>>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = TrustedAdviceCyclePhase<F>>>, KernelError<F>>
-    {
-        let r_val =
-            inputs
-                .relation
-                .reference_opening_point()
-                .ok_or(KernelError::InvariantViolation {
-                    reason: "trusted-advice cycle phase carries no reference opening point",
-                })?;
-        Ok(Box::new(advice_reduction_kernel::<
-            F,
-            TrustedAdviceCyclePhase<F>,
-        >(
-            JoltAdviceKind::Trusted,
-            inputs.relation.layout(),
-            r_val,
-            witness,
-        )?))
+        inputs: ProverInputs<'_, F, R>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = R>>, KernelError<F>> {
+        Ok(Box::new(inputs.relation.build(witness)?))
     }
 }
 
-impl<F: JoltField> PrepareKernel<F, UntrustedAdviceCyclePhase<F>> for OptimizedPrecommittedCycle {
-    fn prepare(
+impl<F: JoltField> PrecommittedCycle<F> for TrustedAdviceCyclePhase<F> {
+    fn schedule(&self) -> &PrecommittedClaimReduction {
+        self.layout().precommitted()
+    }
+
+    fn build(
         &self,
-        _session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
-        inputs: ProverInputs<'_, F, UntrustedAdviceCyclePhase<F>>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = UntrustedAdviceCyclePhase<F>>>, KernelError<F>>
-    {
-        let r_val =
-            inputs
-                .relation
-                .reference_opening_point()
-                .ok_or(KernelError::InvariantViolation {
-                    reason: "untrusted-advice cycle phase carries no reference opening point",
-                })?;
-        Ok(Box::new(advice_reduction_kernel::<
-            F,
-            UntrustedAdviceCyclePhase<F>,
-        >(
-            JoltAdviceKind::Untrusted,
-            inputs.relation.layout(),
-            r_val,
-            witness,
-        )?))
+    ) -> Result<CycleReductionKernel<F, Self>, KernelError<F>> {
+        let r_val = self
+            .reference_opening_point()
+            .ok_or(KernelError::InvariantViolation {
+                reason: "trusted-advice cycle phase carries no reference opening point",
+            })?;
+        advice_reduction_kernel(JoltAdviceKind::Trusted, self.layout(), r_val, witness)
+    }
+}
+
+impl<F: JoltField> PrecommittedCycle<F> for UntrustedAdviceCyclePhase<F> {
+    fn schedule(&self) -> &PrecommittedClaimReduction {
+        self.layout().precommitted()
+    }
+
+    fn build(
+        &self,
+        witness: &dyn JoltWitnessPlane<F>,
+    ) -> Result<CycleReductionKernel<F, Self>, KernelError<F>> {
+        let r_val = self
+            .reference_opening_point()
+            .ok_or(KernelError::InvariantViolation {
+                reason: "untrusted-advice cycle phase carries no reference opening point",
+            })?;
+        advice_reduction_kernel(JoltAdviceKind::Untrusted, self.layout(), r_val, witness)
     }
 }
 
@@ -248,37 +279,40 @@ fn advice_table<F: JoltField>(
     kind: JoltAdviceKind,
     expected_vars: usize,
 ) -> Result<Vec<F>, KernelError<F>> {
+    if expected_vars >= usize::BITS as usize {
+        return Err(KernelError::InvariantViolation {
+            reason: "advice address domain overflows usize",
+        });
+    }
+    let expected = 1usize << expected_vars;
     let table = witness.oracle_table(ram_val_check_advice_opening(kind).polynomial_id())?;
-    if table.len() != 1usize << expected_vars {
+    if table.len() != expected {
         return Err(KernelError::TableSizeMismatch {
             table: format!("{kind:?} advice"),
-            expected: 1usize << expected_vars,
+            expected,
             got: table.len(),
         });
     }
     Ok(table)
 }
 
-impl<F: JoltField> PrepareKernel<F, ProgramImageReductionCyclePhase<F>>
-    for OptimizedPrecommittedCycle
-{
-    fn prepare(
+impl<F: JoltField> PrecommittedCycle<F> for ProgramImageReductionCyclePhase<F> {
+    fn schedule(&self) -> &PrecommittedClaimReduction {
+        self.layout().precommitted()
+    }
+
+    fn build(
         &self,
-        _session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
-        inputs: ProverInputs<'_, F, ProgramImageReductionCyclePhase<F>>,
-    ) -> Result<
-        Box<dyn SumcheckKernel<F, Relation = ProgramImageReductionCyclePhase<F>>>,
-        KernelError<F>,
-    > {
-        let layout = inputs.relation.layout();
+    ) -> Result<CycleReductionKernel<F, Self>, KernelError<F>> {
+        let layout = self.layout();
         let program = witness.program_preprocessing();
-        Ok(Box::new(program_image_reduction_kernel(
+        program_image_reduction_kernel(
             layout,
-            inputs.relation.r_addr_rw(),
+            self.r_addr_rw(),
             layout.start_index(),
             &program.ram.bytecode_words,
-        )?))
+        )
     }
 }
 
@@ -352,20 +386,17 @@ fn convert_words<F: JoltField>(words: &[u64]) -> Vec<F> {
     words.iter().map(|&word| F::from_u64(word)).collect()
 }
 
-impl<F: JoltField> PrepareKernel<F, BytecodeReductionCyclePhase<F>> for OptimizedPrecommittedCycle {
-    fn prepare(
+impl<F: JoltField> PrecommittedCycle<F> for BytecodeReductionCyclePhase<F> {
+    fn schedule(&self) -> &PrecommittedClaimReduction {
+        self.layout().precommitted()
+    }
+
+    fn build(
         &self,
-        _session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
-        inputs: ProverInputs<'_, F, BytecodeReductionCyclePhase<F>>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = BytecodeReductionCyclePhase<F>>>, KernelError<F>>
-    {
+    ) -> Result<CycleReductionKernel<F, Self>, KernelError<F>> {
         let program = witness.program_preprocessing();
-        Ok(Box::new(bytecode_reduction_kernel(
-            inputs.relation.layout(),
-            inputs.relation.weights(),
-            &program.bytecode.bytecode,
-        )?))
+        bytecode_reduction_kernel(self.layout(), self.weights(), &program.bytecode.bytecode)
     }
 }
 

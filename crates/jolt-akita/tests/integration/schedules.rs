@@ -569,11 +569,11 @@ mod field_inc {
     use akita_planner::emit::{bounded_parallel_filter_map, offline_planning_worker_count};
     use jolt_akita::configs::AkitaChunkProfile;
     use jolt_akita::configs::JoltOneHotK16;
-    use jolt_akita::schedule_registry::GroupedScheduleParams;
     use jolt_akita::schedule_registry::{
         dense_group_profile, extend_catalog, provision_groups_for_k, FIXTURE_K16_FINAL_NUM_VARS,
         FIXTURE_TRUSTED_ADVICE_GROUP,
     };
+    use jolt_akita::schedule_registry::{GroupedScheduleParams, GroupedSchedulePlanner};
     use jolt_akita::schedules::emit::one_hot_keys;
     use jolt_akita::{DenseGroupLayout, AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256};
     use jolt_claims::protocols::field_inline::lattice::FieldIncLayout;
@@ -690,7 +690,7 @@ mod field_inc {
     }
 
     #[test]
-    fn full_width_replanning_is_limited_to_one_full_and_three_bounded_groups() {
+    fn full_width_replanning_rejects_an_unsupported_producer_order() {
         let full = DenseGroupLayout::FullWidth { num_vars: 30 };
         let dense = dense_catalog();
         let full_dense = full_dense_catalog();
@@ -720,9 +720,9 @@ mod field_inc {
             .expect_err(
                 "unsupported full-width batch shapes must be rejected before planner search",
             );
-            assert!(error.to_string().contains(
-                "full-width batches support one field increment and at most three bounded groups"
-            ));
+            assert!(error
+                .to_string()
+                .contains("unsupported group order or count for a full-width field increment"));
         }
     }
 

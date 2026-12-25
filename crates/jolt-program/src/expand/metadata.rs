@@ -55,8 +55,7 @@ fn stamp_sequence_metadata(
 
 #[cfg(test)]
 mod tests {
-    use crate::RV64I;
-    use jolt_riscv::{JoltInstructionKind, JoltInstructionRow, NormalizedOperands};
+    use jolt_riscv::{JoltInstructionKind, JoltInstructionRow, NormalizedOperands, RV64I};
 
     use super::*;
 

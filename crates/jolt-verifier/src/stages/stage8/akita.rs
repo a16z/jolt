@@ -20,8 +20,8 @@ use jolt_claims::protocols::jolt::{JoltAdviceKind, JoltCommittedPolynomial, Jolt
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_openings::{
-    CommitmentScheme, EvaluationClaim, GroupBatchOpening, GroupOpeningClaim,
-    TaggedGroupOpeningClaim,
+    EvaluationClaim, GroupOpeningClaim, TaggedGroupOpeningClaim, VerifierCommitmentScheme,
+    VerifierGroupBatchOpening,
 };
 use jolt_poly::Point;
 use jolt_transcript::{Encoding, FieldTranscript, VerifierState};
@@ -142,7 +142,7 @@ where
     )
 }
 
-struct ResolvedObject<'a, PCS: CommitmentScheme> {
+struct ResolvedObject<'a, PCS: VerifierCommitmentScheme> {
     plan: PrefixPackedObjectPlan,
     commitment: &'a PCS::Output,
 }
@@ -153,7 +153,7 @@ fn reduce_object<PCS, T>(
     transcript: &mut T,
 ) -> Result<EvaluationClaim<PCS::Field>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     T: FieldTranscript<PCS::Field>,
 {
     let claims = object_leaf_claims(&object.plan, leaves)?;
@@ -173,7 +173,7 @@ pub fn has_selectors<'a>(plans: impl IntoIterator<Item = &'a PrefixPackedObjectP
         .any(|plan| plan.packing().selector_num_vars() > 0)
 }
 
-fn advice_object<'a, PCS: CommitmentScheme>(
+fn advice_object<'a, PCS: VerifierCommitmentScheme>(
     leaf: Option<&EvaluationClaim<PCS::Field>>,
     commitment: Option<&'a PCS::Output>,
     kind: JoltAdviceKind,
@@ -266,7 +266,7 @@ pub fn verify<'a, PCS, VC, T>(
     context: &mut PCS::VerificationContext<'_>,
 ) -> Result<PCS::PendingEof, VerifierError>
 where
-    PCS: CommitmentScheme + GroupBatchOpening,
+    PCS: VerifierGroupBatchOpening,
     PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
     PCS::VerifierSetup: OneHotTraceSetupMetadata,
     VC: VectorCommitment<Field = PCS::Field>,

@@ -10,7 +10,7 @@ use jolt::jolt_verifier::VerifierPreprocessingWire;
 #[cfg(feature = "akita")]
 use jolt::jolt_verifier::{JoltProof, JoltVerifierPreprocessing as GenericVerifierPreprocessing};
 #[cfg(feature = "akita")]
-use jolt_akita::TrustedBytes;
+use jolt_akita_verifier::TrustedBytes;
 #[cfg(feature = "akita")]
 use jolt_crypto::NoVectorCommitment;
 
@@ -18,15 +18,15 @@ use jolt::JoltDevice;
 #[cfg(not(feature = "akita"))]
 use jolt::{JoltVerifierPreprocessing, RV64IMACProof};
 #[cfg(feature = "akita")]
-use jolt_akita::{AkitaField, AkitaScheme, AkitaVerifierTranscript};
+use jolt_akita_verifier::{AkitaField, AkitaVerifierScheme, AkitaVerifierTranscript};
 #[cfg(feature = "akita")]
 type AkitaVc = NoVectorCommitment<AkitaField>;
 #[cfg(feature = "akita")]
-type RV64IMACProof = JoltProof<AkitaScheme, AkitaVc>;
+type RV64IMACProof = JoltProof<AkitaVerifierScheme, AkitaVc>;
 #[cfg(feature = "akita")]
-type JoltVerifierPreprocessing = GenericVerifierPreprocessing<AkitaScheme, AkitaVc>;
+type JoltVerifierPreprocessing = GenericVerifierPreprocessing<AkitaVerifierScheme, AkitaVc>;
 #[cfg(feature = "akita")]
-type PreprocessingWire = VerifierPreprocessingWire<AkitaScheme, AkitaVc>;
+type PreprocessingWire = VerifierPreprocessingWire<AkitaVerifierScheme, AkitaVc>;
 #[cfg(not(feature = "akita"))]
 type PreprocessingWire = VerifierPreprocessingWire<jolt::VerifierPCS, jolt::VerifierVC>;
 
@@ -99,7 +99,7 @@ unsafe fn assume_static(bytes: &[u8]) -> &'static [u8] {
 }
 
 provable_with_config! {
-fn verify(bytes: &[u8]) -> u32 {
+pub fn verify(bytes: &[u8]) -> u32 {
     verify_records(bytes).unwrap_or(0)
 }
 }
@@ -190,7 +190,7 @@ fn verify_records(bytes: &[u8]) -> Result<u32, RecordError> {
         #[cfg(feature = "akita")]
         let is_valid = jolt::jolt_verifier::verify::<
             AkitaField,
-            AkitaScheme,
+            AkitaVerifierScheme,
             AkitaVc,
             AkitaVerifierTranscript<'_>,
         >(&verifier_preprocessing, &device, &proof, None)
@@ -203,5 +203,5 @@ fn verify_records(bytes: &[u8]) -> Result<u32, RecordError> {
     Ok(all_valid as u32)
 }
 
-#[cfg(feature = "kernel-tests")]
+#[cfg(all(feature = "guest", feature = "kernel-tests"))]
 mod kernel_tests;

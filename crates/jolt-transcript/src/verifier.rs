@@ -1,21 +1,40 @@
 //! Verifier-only operations on `spongefish::VerifierState`.
 
+use crate::codec::{read_values, FieldValues};
 use crate::pow::{nonce_word, SpongePow, CHECK_BYTES};
-use crate::{verifier_transcript, Transcript, TAG_BYTES};
+use crate::transcript::sealed::Sealed;
+use crate::{verifier_transcript, CheckedTranscript, TAG_BYTES};
+use jolt_field::CanonicalEncoding;
 use spongefish::{
     DuplexSpongeInit, DuplexSpongeInterface, Encoding, FromNarg, Transcript as _,
     VerificationError, VerifierState,
 };
 
-/// The verifier's side of a [`Transcript`]: messages read from the NARG
-/// string, and its end.
-pub trait VerifierTranscript: Transcript {
+/// The verifier's side of a [`Transcript`](crate::Transcript): messages read
+/// from the NARG string, and its end.
+pub trait VerifierTranscript: CheckedTranscript {
     /// Reads a prover message from the NARG, absorbing it into the sponge.
     ///
     /// # Errors
     /// `VerificationError` on a truncated or malformed message; the state is
     /// poisoned then.
     fn prover_message<T: Encoding + FromNarg>(&mut self) -> Result<T, VerificationError>;
+
+    /// Reads `len` canonical field elements sent by
+    /// [`ProverTranscript::send_values`](crate::ProverTranscript::send_values)
+    /// and absorbs them in the same word-padded form.
+    ///
+    /// `len` must come from bound data. For `len == 0` nothing is read or
+    /// absorbed, though a poisoned state is still rejected.
+    ///
+    /// # Errors
+    /// `VerificationError` on a truncated or non-canonical message, on a
+    /// `len * F::NUM_BYTES` overflow, or on a poisoned state (also for
+    /// `len == 0`). The state is poisoned then and nothing is absorbed.
+    fn receive_values<F: CanonicalEncoding>(
+        &mut self,
+        len: usize,
+    ) -> Result<Vec<F>, VerificationError>;
 
     /// Checks a proof of work of `bits` bits whose nonce is in the NARG string.
     ///
@@ -97,6 +116,20 @@ where
         VerifierState::prover_message::<T>(self)
     }
 
+    fn receive_values<F: CanonicalEncoding>(
+        &mut self,
+        len: usize,
+    ) -> Result<Vec<F>, VerificationError> {
+        if len == 0 {
+            return self.require(true).map(|()| Vec::new());
+        }
+        VerifierState::prover_message_with(
+            self,
+            |reader| read_values::<F>(reader, len),
+            |values| FieldValues(values).encode().as_ref().to_vec(),
+        )
+    }
+
     fn check_grind(&mut self, bits: u32) -> Result<(), VerificationError> {
         if bits == 0 {
             return Ok(());
@@ -115,8 +148,7 @@ where
             },
             |&nonce| nonce_word(nonce),
         )?;
-        let passes =
-            VerifierState::verifier_message_as(self, CHECK_BYTES, |check| pow.accepts(check));
+        let passes = pow.accepts(&self.squeeze_array::<CHECK_BYTES>());
         self.check(|| passes)
     }
 

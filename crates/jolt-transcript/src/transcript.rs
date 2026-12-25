@@ -1,11 +1,18 @@
 //! The operations the prover's and verifier's spongefish states share.
 //!
 //! [`Transcript`] absorbs public messages and checks proof-of-work nonces;
-//! [`FieldTranscript`] draws field challenges. Both are implemented on
-//! spongefish's [`ProverState`] and [`VerifierState`] from three sealed
-//! sponge operations, so every method has one implementation that the two
-//! sides run alike. The traits are sealed: a transcript that drew challenges
-//! some other way would void the codecs' bounds.
+//! [`FieldTranscript`] draws field challenges. Both are implemented from sealed
+//! sponge operations on spongefish's [`ProverState`] and [`VerifierState`] (so
+//! every method has one implementation that the two sides run alike), on the
+//! production layout-replay [`ShapeTranscript`](crate::ShapeTranscript) (whose
+//! `require` always succeeds and whose [`FieldTranscript::CHALLENGE_SET`] is
+//! saturated to `2^256`), and on the test-only `ScriptedTranscript`.
+//! [`CheckedTranscript`] is the sealed marker that carries the "checks
+//! enforced" guarantee: `ShapeTranscript` does not implement it, so checked
+//! verifiers require `CheckedTranscript` (directly or through
+//! [`VerifierTranscript`](crate::VerifierTranscript) /
+//! [`VerifierInit`](crate::VerifierInit)). The traits are sealed: a transcript
+//! that drew challenges some other way would void the codecs' bounds.
 //!
 //! A public message is absorbed by both sides and writes no proof bytes. A
 //! protocol whose proof is a serialized structure absorbs each field it reads
@@ -34,7 +41,7 @@ use spongefish::{
 };
 
 use crate::challenge::message_bytes;
-use crate::codec::{word_padding, BytesMsg, WORD_BYTES};
+use crate::codec::{encode_values, AlignedBytes, BytesMsg, WORD_BYTES};
 use crate::pow::{nonce_word, SpongePow, CHECK_BYTES};
 use crate::{ChallengeCodec, ChallengeSetSize, UniformBytes};
 use sealed::Sealed;
@@ -42,13 +49,22 @@ use sealed::Sealed;
 pub(crate) mod sealed {
     use spongefish::{Encoding, VerificationError};
 
-    /// The three sponge operations every transcript method is built from.
+    /// The sponge operations every transcript method is built from.
     pub trait Sealed {
         /// Absorbs `message` as a public message.
         fn absorb<M: Encoding + ?Sized>(&mut self, message: &M);
 
         /// Squeezes `len` bytes and decodes them with `decode`.
         fn squeeze<T>(&mut self, len: usize, decode: impl FnOnce(&[u8]) -> T) -> T;
+
+        /// Squeezes a fixed-size tape, preserving the wrapper's squeeze hooks.
+        fn squeeze_array<const N: usize>(&mut self) -> [u8; N] {
+            self.squeeze(N, |bytes| {
+                let mut tape = [0; N];
+                tape.copy_from_slice(bytes);
+                tape
+            })
+        }
 
         /// `Ok` when `ok` holds. On failure the verifier also poisons its
         /// state, so later reads and `check_eof` fail.
@@ -97,12 +113,7 @@ pub trait Transcript: Sealed {
         if values.is_empty() {
             return;
         }
-        let mut bytes = Vec::new();
-        for value in values {
-            bytes.extend_from_slice(value.encode().as_ref());
-        }
-        bytes.resize(bytes.len() + word_padding(bytes.len()), 0);
-        self.absorb(&WordAligned(bytes));
+        self.absorb(&encode_values(values));
     }
 
     /// Absorbs `bytes` as a [`BytesMsg`]: a `u64` length, the bytes, and zero
@@ -131,6 +142,8 @@ pub trait Transcript: Sealed {
     /// `VerificationError` if `bits > MAX_POW_BITS`, if a nonce is missing,
     /// present at `bits == 0` or out of range, or if it fails the check. The
     /// verifier's state is poisoned then, so `check_eof` fails too.
+    /// On a [`ShapeTranscript`](crate::ShapeTranscript) this always returns
+    /// `Ok(())`.
     fn check_public_grind(
         &mut self,
         bits: u32,
@@ -143,27 +156,37 @@ pub trait Transcript: Sealed {
             return self.require(false);
         };
         self.absorb(&nonce_word(nonce));
-        let passes = self.squeeze(CHECK_BYTES, |check| pow.accepts(check));
+        let passes = pow.accepts(&self.squeeze_array::<CHECK_BYTES>());
         self.require(passes)
     }
 }
 
 impl<T: Sealed + ?Sized> Transcript for T {}
 
-/// Bytes already padded to a whole number of words, absorbed as they are.
-struct WordAligned(Vec<u8>);
-
-impl Encoding for WordAligned {
-    fn encode(&self) -> impl AsRef<[u8]> {
-        self.0.as_slice()
-    }
-}
+/// Marks the Fiat-Shamir transcripts accepted by checked proof verifiers:
+/// spongefish's `ProverState` and `VerifierState`, and the test-only
+/// `ScriptedTranscript` wrapper when its inner transcript implements
+/// `CheckedTranscript` (note that `ScriptedTranscript` saturates challenge
+/// pricing under its default script; see its own test-only contract).
+///
+/// Sealed. [`ShapeTranscript`](crate::ShapeTranscript) does not implement it
+/// because shape replay bypasses `require` checks. The
+/// [`VerifierInit`](crate::VerifierInit)-bound Jolt verifiers,
+/// `SpartanKey::verify`, `BlindFoldProtocol::verify`, and `ZkBackend::verify` /
+/// `ZkBackend::verify_residual` require `CheckedTranscript` (directly or
+/// through [`VerifierTranscript`](crate::VerifierTranscript) /
+/// [`VerifierInit`](crate::VerifierInit)) and reject `ShapeTranscript` at
+/// compile time.
+pub trait CheckedTranscript: Transcript {}
 
 /// A transcript that draws challenges in `F`.
 pub trait FieldTranscript<F>: Transcript {
-    /// Size of the set every challenge is drawn from: the codec's
-    /// [`CHALLENGE_SET_SIZE`](ChallengeCodec::CHALLENGE_SET_SIZE). Prices the
-    /// proof of work before a challenge ([`grind_bits_for_loss`]).
+    /// Size of the challenge set declared for proof-of-work pricing
+    /// ([`grind_bits_for_loss`]): the codec's
+    /// [`CHALLENGE_SET_SIZE`](ChallengeCodec::CHALLENGE_SET_SIZE) on production
+    /// transcripts, or a saturated value on
+    /// [`ShapeTranscript`](crate::ShapeTranscript) so shape replays request no
+    /// proof of work while still drawing challenges from the field codec.
     ///
     /// [`grind_bits_for_loss`]: crate::grind_bits_for_loss
     const CHALLENGE_SET: ChallengeSetSize;
@@ -206,25 +229,31 @@ pub trait FieldTranscript<F>: Transcript {
     }
 }
 
-/// One codec message of `len` challenges: the single implementation behind
-/// every [`FieldTranscript`].
-pub(crate) fn draw_challenges<T, F>(
-    transcript: &mut T,
+/// Squeezes one codec message of `len` challenges in `F` and decodes it.
+pub(crate) fn draw<F, U>(
+    transcript: &mut (impl Sealed + ?Sized),
     len: usize,
-) -> Result<Vec<F>, VerificationError>
+    decode: impl FnOnce(&[u8]) -> Option<U>,
+) -> Result<U, VerificationError>
 where
-    T: Sealed + ?Sized,
     F: ChallengeCodec,
 {
-    // A length the codec rejects poisons the verifier too, so a caller that
-    // drops the error still fails `check_eof`.
+    // A rejected length or tape poisons the verifier even if the caller
+    // discards the error and continues to check_eof.
     let bytes = message_bytes::<F>(len);
     transcript.require(bytes.is_ok())?;
-    let bytes = bytes?;
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let challenges = transcript.squeeze(bytes, |tape| F::decode_challenges(tape, len));
+    // These small fixed widths use stack buffers. Other nonempty lengths
+    // take spongefish's boxed squeeze.
+    let challenges = match bytes? {
+        0 => decode(&[]),
+        8 => decode(&transcript.squeeze_array::<8>()),
+        16 => decode(&transcript.squeeze_array::<16>()),
+        24 => decode(&transcript.squeeze_array::<24>()),
+        32 => decode(&transcript.squeeze_array::<32>()),
+        56 => decode(&transcript.squeeze_array::<56>()),
+        72 => decode(&transcript.squeeze_array::<72>()),
+        bytes => transcript.squeeze(bytes, decode),
+    };
     transcript.require(challenges.is_some())?;
     challenges.ok_or(VerificationError)
 }
@@ -240,6 +269,10 @@ where
 
     fn squeeze<T>(&mut self, len: usize, decode: impl FnOnce(&[u8]) -> T) -> T {
         ProverState::verifier_message_as(self, len, decode)
+    }
+
+    fn squeeze_array<const N: usize>(&mut self) -> [u8; N] {
+        self.verifier_message::<AlignedBytes<N>>().0
     }
 
     fn require(&mut self, ok: bool) -> Result<(), VerificationError> {
@@ -263,10 +296,23 @@ where
         VerifierState::verifier_message_as(self, len, decode)
     }
 
+    fn squeeze_array<const N: usize>(&mut self) -> [u8; N] {
+        self.verifier_message::<AlignedBytes<N>>().0
+    }
+
     fn require(&mut self, ok: bool) -> Result<(), VerificationError> {
         self.check(|| ok)
     }
 }
+
+impl<H, R> CheckedTranscript for ProverState<H, R>
+where
+    H: DuplexSpongeInterface<U = u8>,
+    R: DuplexSpongeInit<U = u8>,
+{
+}
+
+impl<H> CheckedTranscript for VerifierState<'_, H> where H: DuplexSpongeInterface<U = u8> {}
 
 impl<H, R, F> FieldTranscript<F> for ProverState<H, R>
 where
@@ -277,7 +323,11 @@ where
     const CHALLENGE_SET: ChallengeSetSize = F::CHALLENGE_SET_SIZE;
 
     fn challenge_vector(&mut self, len: usize) -> Result<Vec<F>, VerificationError> {
-        draw_challenges(self, len)
+        draw::<F, _>(self, len, |tape| F::decode_challenges(tape, len))
+    }
+
+    fn challenge(&mut self) -> Result<F, VerificationError> {
+        draw::<F, _>(self, 1, F::decode_challenge)
     }
 }
 
@@ -289,6 +339,10 @@ where
     const CHALLENGE_SET: ChallengeSetSize = F::CHALLENGE_SET_SIZE;
 
     fn challenge_vector(&mut self, len: usize) -> Result<Vec<F>, VerificationError> {
-        draw_challenges(self, len)
+        draw::<F, _>(self, len, |tape| F::decode_challenges(tape, len))
+    }
+
+    fn challenge(&mut self) -> Result<F, VerificationError> {
+        draw::<F, _>(self, 1, F::decode_challenge)
     }
 }

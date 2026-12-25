@@ -1,5 +1,5 @@
 //! The booleanity (stage 6a) address-phase kernel — a hand kernel: the
-//! relation's output `Expr` is the bare staged `BooleanityAddrClaim`
+//! relation's output `FactoredExpr` is the bare staged `BooleanityAddrClaim`
 //! intermediate, hiding the true summand
 //!
 //! `0 = Σ_{k,j} eq(r_ref_addr, k) · eq(r_ref_cycle, j) · Σ_i γ^{2i} · (ra_i(k,j)² − ra_i(k,j))`
@@ -162,7 +162,7 @@ impl<F: JoltField> BooleanityAddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for BooleanityAddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.rounds
     }
@@ -172,7 +172,7 @@ impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -212,12 +212,13 @@ impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
                 round,
                 expected: previous_claim,
                 actual: round_sum,
-            });
+            }
+            .into());
         }
         Ok(UnivariatePoly::from_evals(&evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -271,19 +272,17 @@ impl<F: JoltField> PrepareKernel<F, Booleanity<F>> for ReferenceBackend {
             );
         }
         let mut derived_tables = BTreeMap::new();
-        for term in &relation.symbolic().output_expression::<F>().terms {
-            for factor in &term.factors {
-                if let Source::Derived(
-                    id @ JoltDerivedId::Booleanity(BooleanityPublic::GammaPow { exponent }),
-                ) = factor
-                {
-                    let _ = derived_tables.entry(*id).or_insert_with(|| {
-                        Polynomial::new(vec![
-                            gamma_pow(inputs.challenges.gamma, *exponent);
-                            1 << dimensions.log_t
-                        ])
-                    });
-                }
+        for factor in relation.symbolic().output_expression::<F>().sources() {
+            if let Source::Derived(
+                id @ JoltDerivedId::Booleanity(BooleanityPublic::GammaPow { exponent }),
+            ) = factor
+            {
+                let _ = derived_tables.entry(*id).or_insert_with(|| {
+                    Polynomial::new(vec![
+                        gamma_pow(inputs.challenges.gamma, *exponent);
+                        1 << dimensions.log_t
+                    ])
+                });
             }
         }
 

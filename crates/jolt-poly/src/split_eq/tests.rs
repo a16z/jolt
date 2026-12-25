@@ -35,7 +35,9 @@ fn gruen_prefix_and_suffix_cover_the_remaining_equality_domain() {
 }
 
 use super::*;
-use crate::{eq_index, Endianness, PointRef, TensorEqTable, LOW_TO_HIGH};
+use crate::{
+    eq_index, split_eq_vars, Endianness, PointRef, SplitEqVars, TensorEqTable, LOW_TO_HIGH,
+};
 
 fn random_point(len: usize, seed: u64) -> Vec<Fr> {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
@@ -69,6 +71,32 @@ fn tensor_eq_table_factors_full_eq_table() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn split_eq_vars_sizes_each_constructor_factor() {
+    for vars in 0..=9 {
+        let point = random_point(vars, 700 + vars as u64);
+        let SplitEqVars { high, low } = split_eq_vars(vars);
+        let tensor = TensorEqTable::new(&point);
+        assert_eq!(
+            (tensor.e_out().len(), tensor.e_in().len()),
+            (1 << high, 1 << low)
+        );
+        if vars == 0 {
+            continue;
+        }
+        let gruen = GruenSplitEqPolynomial::new(&point, BindingOrder::LowToHigh);
+        assert_eq!(
+            (gruen.e_out_current_len(), gruen.e_in_current_len()),
+            (1 << high, 1 << (low - 1))
+        );
+        let gruen = GruenSplitEqPolynomial::new(&point, BindingOrder::HighToLow);
+        assert_eq!(
+            (gruen.e_out_current_len(), gruen.e_in_current_len()),
+            (1 << (low - 1), 1 << high)
+        );
     }
 }
 
@@ -723,3 +751,6 @@ mod recovery_tests;
 
 #[path = "field_only_tests.rs"]
 mod field_only_tests;
+
+#[path = "characteristic_free_tests.rs"]
+mod characteristic_free_tests;

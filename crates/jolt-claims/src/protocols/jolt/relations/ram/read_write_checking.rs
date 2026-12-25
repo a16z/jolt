@@ -3,7 +3,7 @@ use jolt_riscv::CircuitFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::{
-    JoltCommittedPolynomial, JoltExpr, JoltRelationId, JoltVirtualPolynomial,
+    JoltCommittedPolynomial, JoltExpr, JoltFactoredExpr, JoltRelationId, JoltVirtualPolynomial,
     RamReadWriteChallenge, RamReadWritePublic, ReadWriteDimensions, UnbatchedClaim,
     UnbatchedClaimExpr, UnbatchedRelation,
 };
@@ -53,11 +53,10 @@ pub struct RamReadWriteChallenges<F> {
 }
 
 /// RAM read-write checking batches value consistency, write-protected value
-/// preservation, address selection and unmapped-word exclusion. Its public
-/// weights are cycle equality and that equality times the write-protected-word
-/// mask C or the unmapped-word mask N; all five identities share `ra`, `val` and
-/// `inc`. The last claim, `Σ eq·N·ra = 0`, forces every cycle's zero-or-one-hot
-/// `ra` (pinned by the fourth claim and Booleanity) off the unmapped words.
+/// preservation and address selection. Its public weights are cycle equality
+/// and that equality times the write-protected-word mask C; all four identities
+/// share `ra`, `val` and `inc`. No claim excludes a word of the domain: RAF
+/// evaluation confines every access to the `ram_K` words from `lowest_address`.
 #[derive(Clone)]
 pub struct ReadWriteChecking {
     shape: ReadWriteDimensions,
@@ -106,13 +105,6 @@ impl ReadWriteChecking {
                     output_weight: RamReadWritePublic::EqCycle.into(),
                     offset: false,
                 },
-                UnbatchedClaim {
-                    input_relation: JoltRelationId::SpartanOuter,
-                    input: UnbatchedClaimExpr::constant(0),
-                    output: v(JoltVirtualPolynomial::RamRa),
-                    output_weight: RamReadWritePublic::UnmappedEqCycle.into(),
-                    offset: false,
-                },
             ],
         }
     }
@@ -144,11 +136,60 @@ impl SymbolicSumcheck for ReadWriteChecking {
         3
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        self.shape.read_write_round_degree(round)
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         Self::unbatched_relation().folded_input()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         Self::unbatched_relation().folded_output()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocols::jolt::geometry::ram::{ram_inc, ram_ra, ram_val};
+    use jolt_field::Fr;
+
+    #[test]
+    fn ram_write_identity_shares_ra_across_val_and_inc() {
+        let relation = ReadWriteChecking::new(ReadWriteDimensions::new(2, 2, 0, 0));
+        let output = relation.output_expression::<Fr>();
+        assert_eq!(output.terms.len(), 4);
+        assert!(output.terms[1]
+            .factors
+            .iter()
+            .any(|factor| factor.terms.len() == 2));
+
+        let fr = Fr::from_u64;
+        let result = output.expand().evaluate(
+            |id| {
+                if *id == ram_ra() {
+                    fr(2)
+                } else if *id == ram_val() {
+                    fr(3)
+                } else {
+                    assert_eq!(*id, ram_inc());
+                    fr(5)
+                }
+            },
+            |id| {
+                assert_eq!(*id, RamReadWriteChallenge::Gamma.into());
+                fr(7)
+            },
+            |id| {
+                if *id == RamReadWritePublic::WriteProtectedEqCycle.into() {
+                    fr(13)
+                } else {
+                    assert_eq!(*id, RamReadWritePublic::EqCycle.into());
+                    fr(11)
+                }
+            },
+        );
+        assert_eq!(result, fr(15214));
     }
 }

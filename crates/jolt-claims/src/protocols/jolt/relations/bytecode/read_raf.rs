@@ -5,8 +5,8 @@ use crate::protocols::jolt::geometry::bytecode::{
 };
 use crate::protocols::jolt::geometry::claim_reductions::bytecode::NUM_BYTECODE_VAL_STAGES;
 use crate::protocols::jolt::{
-    BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId,
-    JoltRelationId,
+    BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr,
+    JoltOpeningId, JoltRelationId,
 };
 use crate::{SumcheckChallenges, SymbolicSumcheck};
 
@@ -59,14 +59,27 @@ impl SymbolicSumcheck for ReadRaf {
     }
 
     fn degree(&self) -> usize {
-        self.shape.num_committed_ra_polys() + 1
+        let cycle_degree = self.shape.num_committed_ra_polys() + 1;
+        match (self.shape.log_k(), self.shape.log_t()) {
+            (0, _) => cycle_degree,
+            (_, 0) => 2,
+            _ => 2.max(cycle_degree),
+        }
+    }
+
+    fn round_degree(&self, round: usize) -> usize {
+        if round < self.shape.log_k() {
+            2
+        } else {
+            self.shape.num_committed_ra_polys() + 1
+        }
     }
 
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         read_raf_address_input_fold(Vec::new())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output(self.shape, NUM_BYTECODE_VAL_STAGES)
     }
 }

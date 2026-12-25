@@ -128,7 +128,7 @@ fn streaming_rejects_a_memory_budget_or_reference_backend() {
     assert!(run(&args)
         .unwrap_err()
         .to_string()
-        .contains("requires --backend optimized"));
+        .contains("cannot be combined with --backend reference"));
 }
 
 /// A program, its preprocessing and a trace output whose buffers reserve more
@@ -331,6 +331,21 @@ fn streaming_profiles_have_distinct_artifact_and_csv_names() {
     }
 }
 
+#[cfg(feature = "bls12-381")]
+#[test]
+fn bls12_381_runs_have_distinct_artifact_and_csv_names() {
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: ProfileArgs,
+    }
+    let args = Cli::try_parse_from(["jolt-prover", "--name", "fibonacci"])
+        .unwrap()
+        .args;
+    assert_eq!(args.benchmark_name(), "fibonacci_bls12_381");
+    assert_eq!(args.trace_name(20), "modular_fibonacci_bls12_381_20");
+}
+
 #[cfg(feature = "akita")]
 #[test]
 fn chunk_profiles_have_distinct_artifact_and_csv_names() {
@@ -375,6 +390,8 @@ fn chunk_profiles_have_distinct_artifact_and_csv_names() {
             scale: Some(20),
             format: OutputFormat::None,
             backend: BackendKind::Optimized,
+            #[cfg(feature = "cuda")]
+            cuda: Default::default(),
             streaming: None,
             guest_elf: None,
             input_file: None,
