@@ -121,7 +121,8 @@ fn to_bytes(state: [u64; 25]) -> [u8; HASH_LEN] {
 ///
 /// Blocks are split off by subtraction because `as_chunks` divides the length
 /// by 136, which LLVM lowers to a `mulhu`.
-#[inline(always)]
+#[cfg_attr(feature = "single-site", inline(never))]
+#[cfg_attr(not(feature = "single-site"), inline(always))]
 fn absorb_full_blocks<'a>(state: &mut [u64; 25], mut input: &'a [u8]) -> &'a [u8] {
     if (input.as_ptr() as usize).is_multiple_of(8) {
         while input.len() >= RATE_IN_BYTES {
@@ -170,7 +171,8 @@ fn absorb_final(state: &mut [u64; 25], input: &[u8]) {
 /// On RISC-V guests this is the bare permutation inline; with the `host`
 /// feature it is the reference implementation. [`crate::Shake`] builds its
 /// sponge on it.
-#[inline]
+#[cfg_attr(feature = "single-site", inline(never))]
+#[cfg_attr(not(feature = "single-site"), inline)]
 pub(crate) fn keccak_f1600(state: &mut [u64; 25]) {
     #[cfg(all(
         not(feature = "host"),
@@ -212,6 +214,7 @@ pub(crate) fn keccak_f1600(state: &mut [u64; 25]) {
 /// - `state` must point to 25 writable `u64` words and be 8-byte aligned.
 /// - `block` must point to 136 readable bytes and be 8-byte aligned.
 /// - The two memory regions must not overlap.
+#[cfg_attr(feature = "single-site", inline(never))]
 pub unsafe fn keccak256_absorb_permute(state: *mut u64, block: *const u8) {
     #[cfg(all(
         not(feature = "host"),

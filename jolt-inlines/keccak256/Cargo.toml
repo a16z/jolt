@@ -10,6 +10,9 @@ repository = "https://github.com/a16z/jolt"
 [features]
 default = []
 host = ["jolt-inlines-sdk/host"]
+# Emit each Keccak inline from one out-of-line function. Every inlined copy
+# otherwise adds a full expansion (about 3,000 rows) to the guest's bytecode.
+single-site = []
 
 [dependencies]
 jolt-inlines-sdk = { workspace = true, optional = true }
