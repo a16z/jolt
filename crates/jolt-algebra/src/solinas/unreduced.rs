@@ -613,7 +613,15 @@ impl<const P: u64, C: Ext2Config<Fp64<P>>> Unreduced for FpExt2<Fp64<P>, C> {
     }
 }
 
-impl<const P: u64, C: Ext2Config<Fp64<P>>> MulBaseUnreduced<Fp64<P>> for FpExt2<Fp64<P>, C> {}
+impl<const P: u64, C: Ext2Config<Fp64<P>>> MulBaseUnreduced<Fp64<P>> for FpExt2<Fp64<P>, C> {
+    #[inline]
+    fn mul_base_unreduced(self, x: Fp64<P>) -> FpExt2Fp64ProductAccum {
+        let [a, b] = self.coeffs;
+        let Fp64ProductAccum([c0_lo, c0_hi]) = a.mul_unreduced(x);
+        let Fp64ProductAccum([c1_lo, c1_hi]) = b.mul_unreduced(x);
+        FpExt2Fp64ProductAccum([c0_lo, c0_hi, c1_lo, c1_hi])
+    }
+}
 
 /// Identity-shape [`Unreduced`] for extension variants without a dedicated
 /// accumulator: every "unreduced" op reduces immediately (`Product = Self`),
