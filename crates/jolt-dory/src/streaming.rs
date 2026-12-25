@@ -1,9 +1,11 @@
 use ark_ec::scalar_mul::variable_base::{msm_i128, msm_u64};
 use ark_ec::CurveGroup;
+use ark_std::{cfg_chunks_mut, cfg_into_iter, cfg_iter};
 use dory::mode::{Transparent, ZK};
 use dory::primitives::arithmetic::DoryRoutines;
 use dory::Mode;
 use jolt_openings::{StreamingCommitment, ZkStreamingCommitment};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::curve::DoryCurve;
@@ -146,12 +148,13 @@ impl<C: DoryCurve> StreamingCommitment for DorySchemeOf<C> {
             .push(C::ark_to_g1(C::ark_g1_from_projective(row_commitment)));
     }
 
-    /// The parallel batch counterpart of [`feed_i128`](Self::feed_i128):
-    /// windows materialize their own `row_width` values on the worker (a
-    /// transient hundreds of KiB each) and commit in parallel (each MSM
-    /// serial to avoid nested-pool oversubscription), appended in window
-    /// order — the same row-commitment sequence as serial feeding, without
-    /// ever staging the batch.
+    /// The batch counterpart of [`feed_i128`](Self::feed_i128). With the
+    /// `parallel` feature, windows materialize their own `row_width` values
+    /// on the worker (a transient hundreds of KiB each) and commit in
+    /// parallel (each MSM serial to avoid nested-pool oversubscription);
+    /// without it they run one after another. Either way they are appended
+    /// in window order — the same row-commitment sequence as serial feeding,
+    /// without ever staging the batch.
     #[tracing::instrument(
         skip_all,
         name = "DoryScheme::stream_feed_i128_rows_with",
@@ -180,8 +183,7 @@ impl<C: DoryCurve> StreamingCommitment for DorySchemeOf<C> {
         );
 
         let bases = scalar_affine_bases(&mut partial.scalar_affine_bases, row_width, setup);
-        let commitments: Vec<C::G1> = (0..count / row_width)
-            .into_par_iter()
+        let commitments: Vec<C::G1> = cfg_into_iter!(0..count / row_width)
             .map(|window| {
                 let base = window * row_width;
                 let chunk: Vec<i128> = (base..base + row_width).map(&value).collect();
@@ -207,8 +209,7 @@ impl<C: DoryCurve> StreamingCommitment for DorySchemeOf<C> {
             row_width,
             setup.0.g1_vec.len(),
         );
-        srs_prefix(&setup.0.g1_vec, row_width)
-            .par_iter()
+        cfg_iter!(srs_prefix(&setup.0.g1_vec, row_width))
             .map(|base| C::ark_g1_to_projective(base).into_affine())
             .collect()
     }
@@ -223,12 +224,13 @@ impl<C: DoryCurve> StreamingCommitment for DorySchemeOf<C> {
         one_hot_chunk_commitments(context, setup, one_hot_k, chunk)
     }
 
-    /// The parallel batch counterpart of
-    /// [`process_one_hot_chunk`](Self::process_one_hot_chunk): windows
-    /// materialize their own `chunk_width` hot addresses on the worker,
-    /// share the cached affine bases read-only, and commit in parallel,
-    /// collected in window order — the same chunk-commitment sequence as
-    /// serial calls, without ever staging the batch.
+    /// The batch counterpart of
+    /// [`process_one_hot_chunk`](Self::process_one_hot_chunk). With the
+    /// `parallel` feature, windows materialize their own `chunk_width` hot
+    /// addresses on the worker, share the cached affine bases read-only, and
+    /// commit in parallel; without it they run one after another. Either way
+    /// they are collected in window order — the same chunk-commitment
+    /// sequence as serial calls, without ever staging the batch.
     #[tracing::instrument(
         skip_all,
         name = "DoryScheme::stream_process_one_hot_chunks_with",
@@ -247,8 +249,7 @@ impl<C: DoryCurve> StreamingCommitment for DorySchemeOf<C> {
             "streaming one-hot: chunk width must be nonzero",
         );
         let context: &Self::OneHotStreamContext = context;
-        (0..count.div_ceil(chunk_width))
-            .into_par_iter()
+        cfg_into_iter!(0..count.div_ceil(chunk_width))
             .map(|window| {
                 let base = window * chunk_width;
                 let top = (base + chunk_width).min(count);
@@ -320,14 +321,13 @@ fn finish_one_hot_column_major_chunks<C: DoryCurve, M: Mode>(
 
     let chunk_count = chunks.len();
     let mut row_commitments = vec![C::G1::default(); chunk_count * one_hot_k];
-    row_commitments
-        .par_chunks_mut(chunk_count)
+    cfg_chunks_mut!(row_commitments, chunk_count)
         .enumerate()
         .for_each(|(row, row_commitments)| {
             for (row_commitment, chunk) in row_commitments.iter_mut().zip(chunks) {
                 #[expect(
                     clippy::indexing_slicing,
-                    reason = "every chunk is asserted to have one_hot_k rows and par_chunks_mut(chunk_count) yields one_hot_k row slices"
+                    reason = "every chunk is asserted to have one_hot_k rows and chunking by chunk_count yields one_hot_k row slices"
                 )]
                 let value = chunk[row];
                 *row_commitment = value;

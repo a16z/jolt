@@ -324,7 +324,6 @@ spongefish = { version = "=0.8.0", default-features = false }
 jolt-optimizations = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 dory = { package = "dory-pcs", version = "0.6.0", features = [
   "disk-persistence",
-  "prepared-cache",
   "zk",
 ] }
 akita-algebra = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
@@ -478,7 +477,7 @@ jolt-claims-derive = { path = "./crates/jolt-claims-derive" }
 jolt-crypto = { path = "./crates/jolt-crypto", default-features = false }
 jolt-cuda = { path = "./crates/jolt-cuda" }
 jolt-cuda-build = { path = "./crates/jolt-cuda-build" }
-jolt-dory = { path = "./crates/jolt-dory" }
+jolt-dory = { path = "./crates/jolt-dory", default-features = false }
 jolt-hyperkzg = { path = "./crates/jolt-hyperkzg" }
 jolt-spartan-verifier = { path = "./crates/jolt-spartan-verifier" }
 jolt-spartan-prover = { path = "./crates/jolt-spartan-prover" }

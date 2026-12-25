@@ -109,6 +109,8 @@ jobs:
         run: scripts/check-metal-isolation.sh
       - name: Keep CUDA out of the verifier
         run: scripts/check-gpu-isolation.sh
+      - name: Keep rayon's parallel features out of guest verifiers
+        run: scripts/check-guest-rayon-isolation.sh
       - name: Check no backend
         run: cargo check -p jolt-algebra --no-default-features
       - name: Check BN254 backend
@@ -150,6 +152,14 @@ jobs:
         run: |
           cargo clippy -p jolt-dory --all-targets --features bls12-381
           cargo clippy -p jolt-dory --all-targets --no-default-features --features bls12-381,parallel
+      # Every workspace consumer of jolt-dory's prover enables `parallel`, so
+      # lint its sequential arms on their own. Its dev-dependencies turn the
+      # feature back on in jolt-crypto and jolt-poly, so the library is also
+      # linted alone, as a guest verifier builds it.
+      - name: cargo clippy -p jolt-dory without parallel
+        run: |
+          cargo clippy -p jolt-dory --all-targets --no-default-features --features bn254
+          cargo clippy -p jolt-dory --lib --no-default-features --features bn254
       # --all-features also selects Keccak-256 digests and every sponge; lint the
       # default sponge with the nonce search on its own.
       - name: cargo clippy -p jolt-transcript --features bn254,solinas,binary,prover-grinding
@@ -1201,9 +1211,11 @@ jobs:
           cargo nextest run -p jolt-crypto --features bls12-381 --cargo-quiet
           cargo nextest run -p jolt-crypto --no-default-features --features bls12-381 --cargo-quiet
           cargo nextest run -p jolt-crypto --no-default-features --features bls12-381,parallel --cargo-quiet
-      - name: Test jolt-dory with bls12-381
+      - name: Test jolt-dory with bls12-381 and without parallel
         if: matrix.shard == 1
-        run: cargo nextest run -p jolt-dory --features bls12-381 --cargo-quiet
+        run: |
+          cargo nextest run -p jolt-dory --features bls12-381 --cargo-quiet
+          cargo nextest run -p jolt-dory --no-default-features --features bn254,bls12-381 --cargo-quiet
       - name: Test jolt-sumcheck with committed proofs
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-sumcheck --features committed,prover --cargo-quiet
