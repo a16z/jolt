@@ -27,7 +27,9 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::claim_reduction::{suffix_vars, ClaimReductionKernel, ClaimReductionScanner};
+use super::claim_reduction::{
+    cycle_domain, suffix_vars, ClaimReductionKernel, ClaimReductionScanner,
+};
 use super::support::{fmadd_u64_split, pin_derived_term, pool_workers, BundleStore};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -37,7 +39,7 @@ use crate::{
 /// the eq folds run on small-scalar fused multiply-adds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct RegisterValuesRow([u64; 3]);
+pub(crate) struct RegisterValuesRow(pub(crate) [u64; 3]);
 
 impl WitnessBundle for RegisterValuesRow {
     fn from_row(
@@ -129,8 +131,17 @@ impl CpuRegistersScanner {
     }
 }
 
-impl<F: JoltField> ClaimReductionScanner<F, 3> for CpuRegistersScanner {
-    fn build_q(&self, eq_suffix: &[F], gamma: F, gamma_sq: F) -> Result<Vec<F>, KernelError<F>> {
+impl CpuRegistersScanner {
+    /// `suffix_folds`, when supplied, holds per low index the three columns'
+    /// `eq_suffix`-weighted sums over the cycles before the constant suffix,
+    /// and replaces the scan of the register values.
+    pub(crate) fn q_table<F: JoltField>(
+        &self,
+        eq_suffix: &[F],
+        gamma: F,
+        gamma_sq: F,
+        suffix_folds: Option<&[[F; 3]]>,
+    ) -> Result<Vec<F>, KernelError<F>> {
         let access = self.values.access();
         let prefix_cycles = self.prefix_cycles;
         let cycles = self.cycles;
@@ -154,6 +165,24 @@ impl<F: JoltField> ClaimReductionScanner<F, 3> for CpuRegistersScanner {
             .copied()
             .unwrap_or(F::zero());
         let tail_value = tail[0] + gamma * tail[1] + gamma_sq * tail[2];
+        let tail_term = |x_lo: usize| {
+            let weight = tail_weight
+                + if partial != 0 && x_lo >= partial {
+                    partial_weight
+                } else {
+                    F::zero()
+                };
+            weight * tail_value
+        };
+        if let Some(folds) = suffix_folds {
+            return Ok(folds
+                .iter()
+                .enumerate()
+                .map(|(x_lo, fold)| {
+                    fold[0] + gamma * fold[1] + gamma_sq * fold[2] + tail_term(x_lo)
+                })
+                .collect());
+        }
 
         let build_q_block =
             |(block_index, q_block): (usize, &mut [F])| -> Result<(), WitnessError> {
@@ -171,17 +200,10 @@ impl<F: JoltField> ClaimReductionScanner<F, 3> for CpuRegistersScanner {
                     }
                 }
                 for (i, (q, fold)) in q_block.iter_mut().zip(folds).enumerate() {
-                    let x_lo = block_index * BLOCK + i;
-                    let weight = tail_weight
-                        + if partial != 0 && x_lo >= partial {
-                            partial_weight
-                        } else {
-                            F::zero()
-                        };
                     *q = fold[0].reduce()
                         + gamma * fold[1].reduce()
                         + gamma_sq * fold[2].reduce()
-                        + weight * tail_value;
+                        + tail_term(block_index * BLOCK + i);
                 }
                 Ok(())
             };
@@ -196,6 +218,12 @@ impl<F: JoltField> ClaimReductionScanner<F, 3> for CpuRegistersScanner {
             .try_for_each(build_q_block)?;
 
         Ok(q)
+    }
+}
+
+impl<F: JoltField> ClaimReductionScanner<F, 3> for CpuRegistersScanner {
+    fn build_q(&self, eq_suffix: &[F], gamma: F, gamma_sq: F) -> Result<Vec<F>, KernelError<F>> {
+        self.q_table(eq_suffix, gamma, gamma_sq, None)
     }
 
     fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; 3]>, SumcheckKernelError<F>> {
@@ -276,11 +304,30 @@ impl OptimizedRegistersClaimReduction {
         scanner: impl FnOnce(usize) -> Result<S, KernelError<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>
     {
+        let (tau, cycles) = Self::domain(&inputs)?;
+        Self::kernel(tau, inputs.challenges.gamma, scanner(cycles)?)
+    }
+
+    /// The relation's tau and the size of its cycle domain.
+    pub(crate) fn domain<'a, F: JoltField>(
+        inputs: &ProverInputs<'a, F, RegistersClaimReduction<F>>,
+    ) -> Result<(&'a [F], usize), KernelError<F>> {
+        let tau: &[F] = inputs.relation.product_uniskip_tau_low();
+        Ok((tau, cycle_domain(inputs.relation.rounds(), tau)?))
+    }
+
+    /// `tau` and `scanner` cover one [`Self::domain`]-checked cycle domain.
+    pub(crate) fn kernel<F: JoltField, S: ClaimReductionScanner<F, 3>>(
+        tau: &[F],
+        gamma: F,
+        scanner: S,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>
+    {
         Ok(Box::new(ClaimReductionKernel::<F, S, 3>::new(
-            inputs.relation.rounds(),
-            inputs.relation.product_uniskip_tau_low(),
-            inputs.challenges.gamma,
-            scanner,
+            tau.len(),
+            tau,
+            gamma,
+            |_| Ok(scanner),
         )?))
     }
 }

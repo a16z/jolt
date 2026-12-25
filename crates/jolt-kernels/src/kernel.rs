@@ -173,6 +173,18 @@ where
     pub challenges: &'a ConcreteSumcheckChallenges<F, R>,
 }
 
+#[expect(
+    clippy::expl_impl_clone_on_copy,
+    reason = "a derive would require `R: Copy`; the bundle holds only shared references"
+)]
+impl<F: JoltField, R: ConcreteSumcheck<F>> Clone for ProverInputs<'_, F, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F: JoltField, R: ConcreteSumcheck<F>> Copy for ProverInputs<'_, F, R> {}
+
 impl<F: Field, O: Debug + Into<ComposedOpeningId>> From<MissingOpeningValue<O>>
     for SumcheckKernelError<F>
 {

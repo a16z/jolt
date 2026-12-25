@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Lane, Violation};
-use jolt_kernels::__device::{PrecommittedCycle, PrecommittedScanner, PrecommittedStep};
+use jolt_kernels::__device::{Decline, PrecommittedCycle, PrecommittedScanner, PrecommittedStep};
 use jolt_kernels::precommitted_reduction::CycleReductionKernel;
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError};
 use jolt_witness::JoltWitnessPlane;
@@ -12,9 +12,7 @@ use crate::abi::BytecodeKernels;
 use crate::bytecode::ProductTables;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{Buffer, HOST_PAIRS};
-use crate::slot::{
-    device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse,
-};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext, TraceUse};
 use crate::Scalar;
 
 type Device = <Scalar as AbiType>::Device;

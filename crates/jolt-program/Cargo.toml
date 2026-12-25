@@ -18,6 +18,7 @@ std = ["common/std"]
 parallel = ["dep:rayon"]
 image = ["dep:object"]
 field-inline = ["jolt-riscv/field-inline"]
+page-aligned-trace = ["std"]
 
 [dependencies]
 ark-serialize = { workspace = true, optional = true }

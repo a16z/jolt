@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Stream, Violation};
 use jolt_field::{One, Zero};
-use jolt_kernels::__device::{BytecodeCycleInput, BytecodeCycleScanner, BytecodeCycleStep};
+use jolt_kernels::__device::{
+    BytecodeCycleInput, BytecodeCycleScanner, BytecodeCycleStep, Decline,
+};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage6b::bytecode_read_raf::BytecodeReadRafCycle;
@@ -17,7 +19,7 @@ use crate::one_hot::{
 use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{dense_rows, download, upload, Buffer, THREADS};
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct BytecodeCycle;

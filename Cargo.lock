@@ -93,7 +93,7 @@ dependencies = [
 [[package]]
 name = "akita-algebra"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-error",
  "akita-serialization",
@@ -108,11 +108,12 @@ dependencies = [
 [[package]]
 name = "akita-challenges"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-error",
  "akita-transcript",
  "jolt-field",
+ "keccak",
  "serde",
  "smallvec",
 ]
@@ -120,7 +121,7 @@ dependencies = [
 [[package]]
 name = "akita-config"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-challenges",
  "akita-error",
@@ -135,7 +136,7 @@ dependencies = [
 [[package]]
 name = "akita-cpu-backend"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -156,7 +157,7 @@ dependencies = [
 [[package]]
 name = "akita-error"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -164,7 +165,7 @@ dependencies = [
 [[package]]
 name = "akita-params"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -181,7 +182,7 @@ dependencies = [
 [[package]]
 name = "akita-pcs"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -203,7 +204,7 @@ dependencies = [
 [[package]]
 name = "akita-planner"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-challenges",
  "akita-error",
@@ -215,7 +216,7 @@ dependencies = [
 [[package]]
 name = "akita-prover"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -234,7 +235,7 @@ dependencies = [
 [[package]]
 name = "akita-schedules"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-challenges",
  "akita-error",
@@ -248,7 +249,7 @@ dependencies = [
 [[package]]
 name = "akita-serialization"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "jolt-field",
  "jolt-poly",
@@ -258,7 +259,7 @@ dependencies = [
 [[package]]
 name = "akita-setup"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-config",
  "akita-cpu-backend",
@@ -273,7 +274,7 @@ dependencies = [
 [[package]]
 name = "akita-sumcheck"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-algebra",
  "akita-error",
@@ -286,7 +287,7 @@ dependencies = [
 [[package]]
 name = "akita-transcript"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-error",
  "jolt-field",
@@ -298,7 +299,7 @@ dependencies = [
 [[package]]
 name = "akita-types"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -317,7 +318,7 @@ dependencies = [
 [[package]]
 name = "akita-verifier"
 version = "0.1.0"
-source = "git+https://github.com/LayerZero-Labs/akita.git?rev=d50f700fb1a292395a717cef0e6f437c7ce2cdb1#d50f700fb1a292395a717cef0e6f437c7ce2cdb1"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=46b2c9aca98049bf44de3aa30d523f62183c1300#46b2c9aca98049bf44de3aa30d523f62183c1300"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -1416,6 +1417,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "block"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1864,10 +1871,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-foundation"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+
+[[package]]
+name = "core-graphics-types"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d44a101f213f6c4cdc1853d4b78aef6db6bdfa3468798cc1d9912f4735013eb"
+dependencies = [
+ "bitflags 2.11.0",
+ "core-foundation",
+ "libc",
+]
 
 [[package]]
 name = "cpp_demangle"
@@ -2798,6 +2826,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "foreign-types"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d737d9aa519fb7b749cbc3b962edcf310a8dd1f4b67c91c4f83975dbdd17d965"
+dependencies = [
+ "foreign-types-macros",
+ "foreign-types-shared",
+]
+
+[[package]]
+name = "foreign-types-macros"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "foreign-types-shared"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
+
+[[package]]
 name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3356,13 +3411,16 @@ dependencies = [
  "akita-transcript",
  "akita-types",
  "bincode 2.0.1",
+ "bytemuck",
  "jolt-akita-verifier",
  "jolt-claims",
  "jolt-crypto",
  "jolt-field",
+ "jolt-metal",
  "jolt-openings",
  "jolt-poly",
  "jolt-transcript",
+ "libc",
  "rayon",
  "serde",
  "serde_json",
@@ -3859,6 +3917,7 @@ name = "jolt-kernels"
 version = "0.1.0"
 dependencies = [
  "allocative 0.4.0",
+ "block",
  "common",
  "jolt-akita",
  "jolt-claims",
@@ -3877,6 +3936,7 @@ dependencies = [
  "jolt-verifier",
  "jolt-witness",
  "libc",
+ "metal",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "rayon",
@@ -4083,6 +4143,8 @@ dependencies = [
  "jolt-verifier",
  "jolt-witness",
  "jolt-zk",
+ "libmimalloc-sys",
+ "mimalloc",
  "postcard",
  "rand_core 0.6.4",
  "rayon",
@@ -4379,9 +4441,9 @@ dependencies = [
 
 [[package]]
 name = "keccak"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e24a010dd405bd7ed803e5253182815b41bf2e6a80cc3bfc066658e03a198aa"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -4442,6 +4504,15 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "libredox"
@@ -4531,6 +4602,15 @@ version = "0.1.0"
 dependencies = [
  "jolt-sdk",
  "malloc-guest",
+]
+
+[[package]]
+name = "malloc_buf"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -4629,6 +4709,30 @@ dependencies = [
  "merkle-tree-guest",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "metal"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7047791b5bc903b8cd963014b355f71dc9864a9a0b727057676c1dcae5cbc15"
+dependencies = [
+ "bitflags 2.11.0",
+ "block",
+ "core-graphics-types",
+ "foreign-types",
+ "log",
+ "objc",
+ "paste",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -4935,6 +5039,15 @@ dependencies = [
  "ruint",
  "serde",
  "smallvec",
+]
+
+[[package]]
+name = "objc"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "915b1b472bc21c53464d6c8461c9d3af805ba1ef837e1cac254428f4a77177b1"
+dependencies = [
+ "malloc_buf",
 ]
 
 [[package]]

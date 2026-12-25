@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
 use jolt_field::{One, Zero};
-use jolt_kernels::__device::InitialValue;
+use jolt_kernels::__device::{Decline, InitialValue};
 use jolt_kernels::opening::{RamInitialOpening, RamInitialOpeningEvaluation};
 use jolt_kernels::{KernelError, ProofSession};
 use jolt_poly::{split_eq_vars, TensorEqTable};
@@ -13,7 +13,7 @@ use crate::abi::InitialKernels;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{download, Buffer, THREADS};
-use crate::slot::{device_error, Decline, Plan, PlanContext, TracePlan, TraceUse};
+use crate::slot::{device_error, Plan, PlanContext, TracePlan, TraceUse};
 use crate::{CudaBackend, CudaConfig, Scalar};
 
 type Evaluator = Box<dyn RamInitialOpeningEvaluation<Scalar>>;

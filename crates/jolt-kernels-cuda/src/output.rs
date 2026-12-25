@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
-use jolt_kernels::__device::{RamOutputColumns, RamOutputScanner};
+use jolt_kernels::__device::{Decline, RamOutputColumns, RamOutputScanner};
 use jolt_kernels::{OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::split_eq_vars;
 use jolt_verifier::stages::stage2::ram_output_check::RamOutputCheck;
@@ -13,9 +13,7 @@ use crate::prefix::dimension;
 use crate::ram::RamFinal;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{download, upload, Buffer, THREADS};
-use crate::slot::{
-    device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse,
-};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext, TraceUse};
 use crate::Scalar;
 
 type Relation = RamOutputCheck<Scalar>;

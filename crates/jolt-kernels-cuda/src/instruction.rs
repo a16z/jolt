@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jolt_kernels::__device::{ClaimReductionScanner, OptimizedInstructionClaimReduction};
+use jolt_kernels::__device::{ClaimReductionScanner, Decline, OptimizedInstructionClaimReduction};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage2::instruction_claim_reduction::InstructionClaimReduction;
@@ -10,7 +10,7 @@ use crate::claim_reduction::Reduction;
 #[cfg(not(feature = "field-inline"))]
 use crate::product::Stage2Fold;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::slot::{Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct Instruction;

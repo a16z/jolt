@@ -33,6 +33,25 @@ pub trait ClaimReductionScanner<F: JoltField, const N: usize>:
     fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; N]>, SumcheckKernelError<F>>;
 }
 
+/// The size of the cycle domain of a `log_t`-round reduction at `tau`.
+pub(super) fn cycle_domain<F: JoltField>(log_t: usize, tau: &[F]) -> Result<usize, KernelError<F>> {
+    if log_t == 0 {
+        return Err(KernelError::Unsupported {
+            reason: "optimized claim reduction requires at least one cycle round",
+        });
+    }
+    if tau.len() != log_t {
+        return Err(KernelError::InvariantViolation {
+            reason: "claim-reduction tau point has the wrong variable count",
+        });
+    }
+    1usize
+        .checked_shl(log_t as u32)
+        .ok_or(KernelError::InvalidGeometry {
+            reason: "cycle domain overflows usize".into(),
+        })
+}
+
 impl<F: JoltField, S: ClaimReductionScanner<F, N>, const N: usize> ClaimReductionKernel<F, S, N> {
     pub(super) fn new(
         log_t: usize,
@@ -40,21 +59,7 @@ impl<F: JoltField, S: ClaimReductionScanner<F, N>, const N: usize> ClaimReductio
         gamma: F,
         scanner: impl FnOnce(usize) -> Result<S, KernelError<F>>,
     ) -> Result<Self, KernelError<F>> {
-        if log_t == 0 {
-            return Err(KernelError::Unsupported {
-                reason: "optimized claim reduction requires at least one cycle round",
-            });
-        }
-        if tau.len() != log_t {
-            return Err(KernelError::InvariantViolation {
-                reason: "claim-reduction tau point has the wrong variable count",
-            });
-        }
-        let cycles = 1usize
-            .checked_shl(log_t as u32)
-            .ok_or(KernelError::InvalidGeometry {
-                reason: "cycle domain overflows usize".into(),
-            })?;
+        let cycles = cycle_domain(log_t, tau)?;
         let scanner = scanner(cycles)?;
         let gamma_sq = gamma * gamma;
 

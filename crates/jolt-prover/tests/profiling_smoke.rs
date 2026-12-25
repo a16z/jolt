@@ -47,6 +47,10 @@ fn fibonacci() -> ProfileArgs {
         guest_elf: None,
         input_file: None,
         result_json: None,
+        proof_out: None,
+        warmup: None,
+        warmup_guest_elf: None,
+        warmup_input_file: None,
         #[cfg(feature = "akita")]
         akita_chunk_profile: AkitaChunkProfile::new(1, 0),
         memory_budget: None,
