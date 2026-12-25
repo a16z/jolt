@@ -7,7 +7,10 @@
 mod ext;
 mod fp128;
 mod packed;
-pub mod parallel;
+/// Compatibility re-export of [`crate::parallel`].
+pub mod parallel {
+    pub use crate::parallel::*;
+}
 mod unreduced;
 mod word;
 
