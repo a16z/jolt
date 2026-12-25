@@ -38,6 +38,8 @@ pub use jolt_claims::protocols::jolt::relations::claim_reductions::bytecode::{
 pub use jolt_claims::protocols::jolt::relations::claim_reductions::program_image::{
     ProgramImageReductionCyclePhaseInputClaims, ProgramImageReductionCyclePhaseOutputClaims,
 };
+#[cfg(all(feature = "akita", feature = "zk"))]
+use jolt_claims::protocols::jolt::JoltDerivedId;
 use jolt_claims::protocols::jolt::{
     AdviceClaimReductionLayout, BytecodeClaimReductionLayout, JoltAdviceKind, JoltRelationId,
     PrecommittedReductionLayout, ProgramImageClaimReductionLayout,
@@ -46,6 +48,8 @@ use jolt_claims::{NoChallenges, SymbolicSumcheck};
 use jolt_field::JoltField;
 
 use super::outputs::BytecodeReductionWeights;
+#[cfg(all(feature = "akita", feature = "zk"))]
+use crate::stages::relations::ComposedOpeningId;
 use crate::stages::relations::ConcreteSumcheck;
 use crate::stages::stage4::RamValCheckInitialEvaluation;
 use crate::VerifierError;
@@ -356,6 +360,36 @@ impl<F: JoltField> ConcreteSumcheck<F> for ProgramImageReductionCyclePhase<F> {
         })
     }
 
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    fn masked_opening_ids(&self) -> Result<Vec<ComposedOpeningId>, VerifierError> {
+        use jolt_claims::protocols::jolt::geometry::claim_reductions::program_image;
+        let id = if self.layout.dimensions().has_address_phase() {
+            program_image::cycle_phase_program_image_opening()
+        } else {
+            program_image::final_program_image_opening()
+        };
+        Ok(vec![id.into()])
+    }
+
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    fn derive_output_term(
+        &self,
+        id: &JoltDerivedId,
+        _inputs: &ProgramImageReductionCyclePhaseInputClaims<Vec<F>>,
+        points: &ProgramImageReductionCyclePhaseOutputClaims<Vec<F>>,
+        _challenges: &NoChallenges<F>,
+    ) -> Result<F, VerifierError> {
+        use jolt_claims::protocols::jolt::ProgramImageClaimReductionPublic;
+        if *id
+            != JoltDerivedId::ProgramImageClaimReduction(
+                ProgramImageClaimReductionPublic::FinalScale,
+            )
+        {
+            return Err(VerifierError::MissingStageClaimDerived { id: (*id).into() });
+        }
+        self.final_scale(points)
+    }
+
     fn expected_output(
         &self,
         _input_points: &ProgramImageReductionCyclePhaseInputClaims<Vec<F>>,
@@ -363,16 +397,22 @@ impl<F: JoltField> ConcreteSumcheck<F> for ProgramImageReductionCyclePhase<F> {
         output_points: &ProgramImageReductionCyclePhaseOutputClaims<Vec<F>>,
         _challenges: &NoChallenges<F>,
     ) -> Result<F, VerifierError> {
-        let value = output_values.program_image;
         if self.layout.dimensions().has_address_phase() {
-            Ok(value)
+            Ok(output_values.program_image)
         } else {
-            let scale = self
-                .layout
-                .cycle_phase_scale_at_opening_point(&self.r_addr_rw, output_points.program_image())
-                .map_err(program_image_public_failed)?;
-            Ok(scale * value)
+            Ok(self.final_scale(output_points)? * output_values.program_image)
         }
+    }
+}
+
+impl<F: JoltField> ProgramImageReductionCyclePhase<F> {
+    fn final_scale(
+        &self,
+        points: &ProgramImageReductionCyclePhaseOutputClaims<Vec<F>>,
+    ) -> Result<F, VerifierError> {
+        self.layout
+            .cycle_phase_scale_at_opening_point(&self.r_addr_rw, points.program_image())
+            .map_err(program_image_public_failed)
     }
 }
 
@@ -480,6 +520,22 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReductionCyclePhase<F> {
         })
     }
 
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    fn derive_output_term(
+        &self,
+        id: &JoltDerivedId,
+        _inputs: &BytecodeReductionCyclePhaseInputClaims<Vec<F>>,
+        points: &BytecodeReductionCyclePhaseOutputClaims<Vec<F>>,
+        _challenges: &BytecodeReductionCyclePhaseChallenges<F>,
+    ) -> Result<F, VerifierError> {
+        use jolt_claims::protocols::jolt::BytecodeClaimReductionPublic;
+        if *id != JoltDerivedId::BytecodeClaimReduction(BytecodeClaimReductionPublic::OutputWeight)
+        {
+            return Err(VerifierError::MissingStageClaimDerived { id: (*id).into() });
+        }
+        self.final_weight(points)
+    }
+
     fn expected_output(
         &self,
         _input_points: &BytecodeReductionCyclePhaseInputClaims<Vec<F>>,
@@ -497,14 +553,21 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReductionCyclePhase<F> {
             .bytecode()
             .copied()
             .ok_or_else(|| bytecode_public_failed("expected final bytecode claim"))?;
-        let point = output_points
+        Ok(value * self.final_weight(output_points)?)
+    }
+}
+
+impl<F: JoltField> BytecodeReductionCyclePhase<F> {
+    fn final_weight(
+        &self,
+        points: &BytecodeReductionCyclePhaseOutputClaims<Vec<F>>,
+    ) -> Result<F, VerifierError> {
+        let point = points
             .bytecode()
             .ok_or_else(|| bytecode_public_failed("expected final bytecode point"))?;
-        let weight = self
-            .layout
+        self.layout
             .cycle_phase_final_output_weight_at_opening_point(self.weights.as_inputs(), point)
-            .map_err(bytecode_public_failed)?;
-        Ok(value * weight)
+            .map_err(bytecode_public_failed)
     }
 }
 

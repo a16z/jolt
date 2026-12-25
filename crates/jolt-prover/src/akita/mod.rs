@@ -6,6 +6,9 @@ mod setup;
 pub use setup::one_hot_trace_setup_shape;
 mod stage0;
 mod stage8;
-mod stages;
 pub mod witness;
 pub use prover::prove;
+
+mod stages;
+#[cfg(feature = "zk")]
+pub mod zk;

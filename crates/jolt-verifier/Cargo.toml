@@ -12,6 +12,7 @@ categories = ["cryptography"]
 workspace = true
 
 [features]
+parallel = ["jolt-akita-verifier?/parallel"]
 # Guest transcript acceleration through the shared claims feature.
 blake2-inline = ["jolt-claims/blake2-inline"]
 # Heap flamegraph visitation of the stage clear-output carriers (profile
@@ -30,7 +31,7 @@ field-inline = [
   "jolt-host/field-inline",
   "jolt-prover/field-inline",
 ]
-zk = ["jolt-prover/zk"]
+zk = ["jolt-prover/zk", "jolt-akita-verifier?/zk"]
 # Enables Dory over BLS12-381 in the dependencies and moves the fixture suites
 # onto it; the verifier takes the curve as its `PCS` type parameter. Mutually
 # exclusive with `akita` and `field-inline` (compile error on either
@@ -43,15 +44,20 @@ bls12-381 = [
   "jolt-transcript/bls12-381",
 ]
 # The Akita commitment mode: native one-hot trace columns and auxiliary
-# objects share one batch opening. Mutually exclusive with
-# `zk` — one PIOP per compiled verifier.
-akita = ["jolt-prover/akita", "jolt-claims/akita", "tracer/fp128-field-inline"]
+# objects share one batch opening. With `zk` the opening uses Whiteout.
+akita = [
+  "dep:jolt-akita-verifier",
+  "jolt-prover/akita",
+  "jolt-claims/akita",
+  "tracer/fp128-field-inline",
+]
 
 [dependencies]
 allocative = { workspace = true, optional = true }
 ark-serialize.workspace = true
 bincode.workspace = true
 common.workspace = true
+jolt-akita-verifier = { workspace = true, optional = true }
 jolt-zk = { workspace = true, features = ["blindfold"] }
 jolt-claims.workspace = true
 jolt-claims-derive.workspace = true
@@ -71,6 +77,8 @@ sha3.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+akita-params.workspace = true
+rand_core = { workspace = true, features = ["getrandom"] }
 jolt-transcript = { workspace = true, features = [
   "prover-entropy",
   "bn254",

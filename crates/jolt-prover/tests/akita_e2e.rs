@@ -2,26 +2,16 @@
 //! mode-specific checks (tampering, forced one-hot sizes, committed programs,
 //! trace-order rejection). Plain acceptance across guests is `e2e_matrix.rs`.
 
-#[cfg(all(
+#![cfg(all(
     feature = "prover-fixtures",
     feature = "akita",
-    not(feature = "field-inline")
+    not(any(feature = "zk", feature = "field-inline"))
 ))]
+
 #[path = "support/akita_backend.rs"]
 mod backend_contract;
-
-#[cfg(all(
-    feature = "prover-fixtures",
-    feature = "akita",
-    not(feature = "field-inline")
-))]
 mod support;
 
-#[cfg(all(
-    feature = "prover-fixtures",
-    feature = "akita",
-    not(feature = "field-inline")
-))]
 #[expect(
     clippy::expect_used,
     clippy::panic,

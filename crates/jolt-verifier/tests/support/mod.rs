@@ -65,7 +65,7 @@ pub mod proof_claims;
 pub mod tamper_manifest;
 #[cfg(all(feature = "prover-fixtures", not(feature = "akita")))]
 pub mod verifier_fixtures;
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "akita")))]
 pub mod zk_audit;
 
 use jolt_verifier::VerifierError;

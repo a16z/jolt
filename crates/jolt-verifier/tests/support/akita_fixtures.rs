@@ -66,9 +66,13 @@ pub fn akita_committed_muldiv_case() -> &'static AkitaFixtureCase {
     CASE.get_or_init(generate_committed_muldiv)
 }
 
-fn generate_muldiv() -> AkitaFixtureCase {
+fn prepare_muldiv() -> PreparedGuest {
     let inputs = postcard::to_stdvec(&[9u32, 5u32, 3u32]).expect("serialize inputs");
-    let run = prepare_guest(Program::new("muldiv-guest"), &inputs, &[], &[]);
+    prepare_guest(Program::new("muldiv-guest"), &inputs, &[], &[])
+}
+
+fn generate_muldiv() -> AkitaFixtureCase {
+    let run = prepare_muldiv();
     let config = derive_config(&run);
     let preprocessing = preprocessing::preprocess_full(
         &AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
@@ -79,7 +83,7 @@ fn generate_muldiv() -> AkitaFixtureCase {
     prove_prepared(run, config, preprocessing, &[])
 }
 
-fn generate_advice() -> AkitaFixtureCase {
+fn prepare_advice() -> (PreparedGuest, Vec<u8>) {
     let inputs = postcard::to_stdvec(&12u64).expect("serialize inputs");
     let untrusted_advice = postcard::to_stdvec(&5u64).expect("serialize untrusted advice");
     let trusted_advice = postcard::to_stdvec(&7u64).expect("serialize trusted advice");
@@ -89,6 +93,11 @@ fn generate_advice() -> AkitaFixtureCase {
         &untrusted_advice,
         &trusted_advice,
     );
+    (run, trusted_advice)
+}
+
+fn generate_advice() -> AkitaFixtureCase {
+    let (run, trusted_advice) = prepare_advice();
     let config = derive_config(&run);
     let preprocessing = preprocessing::preprocess_full_with_advice(
         &AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
@@ -102,8 +111,7 @@ fn generate_advice() -> AkitaFixtureCase {
 }
 
 fn generate_committed_muldiv() -> AkitaFixtureCase {
-    let inputs = postcard::to_stdvec(&[9u32, 5u32, 3u32]).expect("serialize inputs");
-    let run = prepare_guest(Program::new("muldiv-guest"), &inputs, &[], &[]);
+    let run = prepare_muldiv();
     let config = derive_config(&run);
     let preprocessing = preprocessing::preprocess_committed(
         &AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
@@ -308,6 +316,135 @@ mod field_inline {
             public_io,
             proof,
             trusted_advice_commitment: None,
+        }
+    }
+}
+
+#[cfg(all(feature = "zk", not(feature = "field-inline")))]
+pub mod whiteout {
+    use akita_params::zk::AkitaZkConfig;
+    use common::jolt_device::JoltDevice;
+    use jolt_akita::{
+        zk::{AkitaZkScheduleArtifacts, AkitaZkVerifierSetup, CompletionMode, DEFAULT_CUT_LEVEL},
+        AkitaChunkProfile, AkitaCommitment, AkitaScheduleArtifacts,
+    };
+    use jolt_prover::akita::{
+        preprocessing::AkitaVerifierPreprocessing,
+        zk::{self, AkitaZkFinalGroup, AkitaZkJoltProof, AkitaZkOpening, AkitaZkSetup},
+    };
+    use jolt_verifier::{stages::zk::akita_zk::PadSchedule, ProofTranscriptConfig, VerifierError};
+    use rand_core::OsRng;
+
+    use super::{derive_config, fixture_witness, prepare_advice, prepare_muldiv};
+
+    pub enum Guest {
+        Muldiv,
+        CommittedAdvice,
+    }
+
+    pub struct WhiteoutCase {
+        pub preprocessing: AkitaVerifierPreprocessing,
+        pub verifier: AkitaZkVerifierSetup,
+        pub schedule: PadSchedule,
+        pub public_io: JoltDevice,
+        pub proof: AkitaZkJoltProof,
+        trusted: Option<AkitaCommitment>,
+    }
+
+    impl WhiteoutCase {
+        pub fn verify(&self, io: &JoltDevice) -> Result<(), VerifierError> {
+            zk::verify_akita_zk::<_, _, AkitaZkOpening>(
+                &self.preprocessing,
+                &self.verifier,
+                &self.proof,
+                io,
+                self.trusted.as_ref(),
+            )
+        }
+    }
+
+    impl Guest {
+        pub fn prove(self) -> WhiteoutCase {
+            let (run, trusted_bytes, mode) = match self {
+                Self::Muldiv => (prepare_muldiv(), None, CompletionMode::Offload),
+                Self::CommittedAdvice => {
+                    let (run, bytes) = prepare_advice();
+                    (run, Some(bytes), CompletionMode::Direct)
+                }
+            };
+            let config = derive_config(&run);
+            let artifacts = AkitaZkScheduleArtifacts::shared_from_default_directory(
+                AkitaZkConfig::new(DEFAULT_CUT_LEVEL, 7, 256).expect("Whiteout parameters"),
+                mode,
+            )
+            .expect("Whiteout schedules");
+            let group = AkitaZkFinalGroup::OneHotK16;
+            let prover = AkitaZkSetup::from_zk_schedule_artifacts(group, artifacts.clone());
+            let verifier = AkitaZkVerifierSetup::from_zk_schedule_artifacts(group, artifacts);
+            let mut public_io = run.trace.device.clone();
+            let advice = (
+                !public_io.untrusted_advice.is_empty(),
+                trusted_bytes.is_some(),
+            );
+            let preprocess = match self {
+                Self::Muldiv => zk::preprocess_full,
+                Self::CommittedAdvice => zk::preprocess_committed,
+            };
+            let prep = preprocess(
+                &AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(
+                    8, 2,
+                )),
+                &prover,
+                run.program_preprocessing,
+                &config,
+                advice.0,
+                advice.1,
+            )
+            .expect("Whiteout preprocessing");
+            let trusted = trusted_bytes.map(|bytes| {
+                zk::commit_trusted_advice(&prover, &prep, &config, advice.0, &bytes)
+                    .expect("Whiteout trusted advice")
+            });
+            let witness = fixture_witness(
+                &run.program,
+                &prep.program_arc().expect("full program"),
+                run.trace,
+                &config,
+                advice.1,
+            );
+            let proof = zk::prove(
+                witness,
+                &prep,
+                &prover,
+                &config,
+                trusted.as_ref(),
+                &public_io,
+                &mut OsRng,
+            )
+            .expect("Whiteout proof");
+            public_io.untrusted_advice.clear();
+            public_io.trusted_advice.clear();
+            let schedule = zk::prepare_verifier(
+                &prep.verifier,
+                &verifier,
+                ProofTranscriptConfig {
+                    rw_config: config.rw_config,
+                    one_hot_config: config.one_hot_config,
+                    trace_polynomial_order: config.trace_polynomial_order,
+                },
+                config.trace_length,
+                config.ram_K,
+                advice,
+            )
+            .expect("prepare Whiteout verifier");
+            WhiteoutCase {
+                preprocessing: prep.verifier,
+                verifier,
+                schedule,
+                public_io,
+                proof,
+                trusted: trusted.map(|object| object.commitment),
+            }
         }
     }
 }

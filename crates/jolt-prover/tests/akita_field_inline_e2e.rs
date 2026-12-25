@@ -7,18 +7,15 @@
 //! Tamper cases cover the reduced increment claim, commitment layout digest,
 //! batched opening proof, missing commitment, and duplicate batch role.
 
-#[cfg(all(
+#![cfg(all(
     feature = "prover-fixtures",
     feature = "field-inline",
-    feature = "akita"
+    feature = "akita",
+    not(feature = "zk")
 ))]
+
 mod support;
 
-#[cfg(all(
-    feature = "prover-fixtures",
-    feature = "field-inline",
-    feature = "akita"
-))]
 #[expect(
     clippy::expect_used,
     clippy::panic,
