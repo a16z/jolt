@@ -172,6 +172,7 @@ toml_edit.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
+object = { workspace = true, features = ["build"] }
 zeroos-build.workspace = true
 
 jolt-sdk = { workspace = true, features = ["host"] }

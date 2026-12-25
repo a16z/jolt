@@ -3332,6 +3332,7 @@ dependencies = [
  "jolt-prover",
  "jolt-sdk",
  "log",
+ "object 0.41.1",
  "rand 0.8.7",
  "syn 3.0.10",
  "sysinfo",
