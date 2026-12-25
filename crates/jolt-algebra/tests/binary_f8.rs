@@ -248,3 +248,7 @@ fn f192_embedding_factors_through_f64() {
         assert_eq!(F192::from(a), F192::lift_base(F64::from(a)));
     }
 }
+
+#[cfg(feature = "f128-external-mul")]
+#[path = "support/f128_external_mul.rs"]
+mod f128_external_mul;

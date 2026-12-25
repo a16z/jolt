@@ -1,4 +1,5 @@
 use super::inverse;
+use super::reduction::MODULUS8;
 use crate::{CanonicalBytes, CanonicalEncoding, Field, NaiveAccumulator, Ring, WithAccumulator};
 #[cfg(feature = "allocative")]
 use allocative::Allocative;
@@ -31,7 +32,7 @@ impl F8 {
                 product ^= a;
             }
             let carry = a >> 7;
-            a = (a << 1) ^ (carry * 0x1b);
+            a = (a << 1) ^ (carry * MODULUS8);
             b >>= 1;
         }
         Self(product)
