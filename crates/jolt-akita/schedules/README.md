@@ -94,3 +94,96 @@ its catalog environment at a nonexistent directory.
 
 The dense profile is supplied by the caller and travels with the catalog in verifier
 preprocessing. The verifier does not impose the packaged fixtures' geometry.
+
+## Akita ZK mode
+
+Load `AkitaZkScheduleArtifacts` with an `AkitaZkConfig` and a `CompletionMode`.
+The prover and verifier must select the same mode. The default directory is
+`JOLT_AKITA_SCHEDULE_DIR` when set, otherwise this directory. The shared
+loader caches by canonical directory, configuration and mode. Use a new
+directory for a replacement bundle while the process is running.
+
+* `CompletionMode::Direct` scans the public matrix. Its Aux catalog, setup
+  prefixes and manifest live in the bundle root.
+* `CompletionMode::Offload` sends the two matrix evaluations to the completion
+  root's Stage 3 setup-prefix sumcheck. It reads those three files from
+  `offload/`.
+
+Both modes share four opening catalogs and the Z19 and Z20 response catalogs.
+Keep the clear catalogs separate. The `AKZKMD03` manifest binds the seven
+catalogs, setup prefixes, public matrix seed and tail parameters for each
+opening row and pad layout. The proof transcript binds the manifest digest.
+
+The bundle uses seven response digits and residual ring dimension 256. The
+default cut is 3. Fibonacci shapes below `2^14` cycles have just one row,
+at cut 2. For a single row both sides use that row. From `2^14` through
+`2^26` cycles both cuts 2 and 3 are available and the requested cut must
+match. Precommitted dense groups always use their cut-2 producer rows.
+Synthetic K256 openings below Jolt's `2^12` trace floor reach down to
+`2^8` cycles and have no tail entries.
+
+Jolt requires the one-hot opening root to offload setup to level 1 starting
+at `2^22` cycles. Akita can choose this earlier, as it does for K256 at
+`2^21`. This choice is independent of the completion mode.
+
+The residual ranks and pad layout determine the response box. The norm
+bound counts live witness digits. The Gaussian dimension and SIS matrix
+widths include padded coordinates. Setup chooses Z19 for symmetric caps
+through 262,143 and Z20 through 524,287, and rejects larger caps. Each tail
+digest binds the width. The manifest's Z slot hashes both catalog digests
+in ascending width order. Layouts with the same Z profile and Aux arity
+share an Aux row sized for the largest stream in that group. If only one
+width occurs, the generator supplies one producer row at the smallest
+observed response arity for the other width.
+
+### Reproducing the bundles
+
+[whiteout-cases.json](whiteout-cases.json) contains the 66 public inputs
+from the VM preview collector. The four synthetic K256 cases have no pads.
+The other 62 records include base and auxiliary counts and ordered operand
+indices. Preserve the compact JSON bytes, including the absence of a final
+newline.
+
+From the workspace root, check the input SHA-256 before generating either
+mode. Use separate output directories to check the six shared catalogs twice.
+
+```sh
+set -eu
+packaged=crates/jolt-akita/schedules
+cases="$packaged/whiteout-cases.json"
+sha=482671ec7f4dca92b9358b9087ac4e346c415667b907ce0df050e08185106b27
+printf '%s  %s\n' "$sha" "$cases" | shasum -a 256 -c -
+bundle=$(mktemp -d)
+for mode in direct offload; do
+  cargo run --locked --profile ci -p jolt-akita --features zk --bin gen_zk_schedules \
+    -- "$mode" "$cases" "$bundle/$mode"
+  for name in dense-bounded dense-full onehot-k16 onehot-k256 completion-z19 completion-z20; do
+    file="jolt-fp128-zk-$name.aks"
+    cmp "$packaged/$file" "$bundle/$mode/$file"
+  done
+  tail_dir=
+  if [ "$mode" = offload ]; then tail_dir=offload/; fi
+  for suffix in completion-aux2.aks setup-prefixes.akp mode.akzm; do
+    file="${tail_dir}jolt-fp128-zk-$suffix"
+    cmp "$packaged/$file" "$bundle/$mode/$file"
+  done
+done
+```
+
+The original bundles came from Jolt `a065660bbb3780b71292a04c9d8520a0dbac2303`
+with Akita `5658dae258a29b1d407a54559b15ae7ae068dc04`. To recollect the
+inputs in a checkout with the VM collector, run the following and compare
+the resulting file with `whiteout-cases.json` using `cmp`.
+
+```sh
+export JOLT_ZK_SCHEDULE_CASES="$PWD/akita-zk-shapes.json"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --locked --profile ci -p jolt --bin jolt
+PATH="$CARGO_TARGET_DIR/ci:$PATH" \
+  JOLT_ZK_SCHEDULE_MAX_LOG_T=26 JOLT_ZK_SCHEDULE_CUTS=2,3 \
+  cargo nextest run --locked --cargo-profile ci -p jolt-prover --features akita,zk,prover-fixtures \
+    --test akita_zk_e2e --run-ignored ignored-only -E 'test(collect_zk_schedule_cases)'
+```
+
+For a standalone deployment, copy the clear catalogs into the bundle root
+before setting `JOLT_AKITA_SCHEDULE_DIR` to that directory.

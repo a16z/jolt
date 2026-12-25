@@ -18,7 +18,7 @@ use jolt_verifier::stages::pow::PowSite;
 
 use super::stage0::prove_stage0;
 use super::stage8::prove_stage8;
-use super::stages::Stages;
+use super::stages::{StageInputs, Stages};
 use super::witness::AdviceObject;
 use crate::boundary::finish_stage;
 use crate::{JoltProverPreprocessing, ProofMode, ProverConfig, ProverError};
@@ -43,20 +43,26 @@ where
     VC::Output: Clone + Encoding,
     T: FieldTranscript<F> + ProverInit + BorrowMut<ProverState<PCS::Sponge>>,
 {
-    // The Akita path is transparent-only (`akita` and `zk` are mutually
-    // exclusive), so the mode context carries nothing; the shared stage
-    // recipes still thread it to mint their clear recorders.
     let mode = ProofMode::<VC>::new(None)?;
-    let mut stage0 = prove_stage0::<F, PCS, VC, T>(
-        &mut backend,
-        preprocessing,
-        config,
-        trusted_advice,
-        public_io,
-    )?;
+    let mut stage0 = tracing::info_span!("akita_stage0").in_scope(|| {
+        prove_stage0::<F, PCS, VC, T>(
+            &mut backend,
+            preprocessing,
+            config,
+            trusted_advice,
+            public_io,
+        )
+    })?;
     let log_t = config.trace_length.ilog2() as usize;
     finish_stage("stage0", log_t, backend.session(), &());
-    let stages = stage0.prove_stages(&mut backend, &mode, config, public_io, preprocessing)?;
+    let stages = StageInputs {
+        checked: &stage0.checked,
+        config,
+        public_io,
+        preprocessing,
+        transcript: &mut stage0.transcript,
+    }
+    .prove_stages(&mut backend, &mode)?;
     let mut pow_nonces = stages.nonces();
     let Stages {
         stage1,
@@ -68,26 +74,29 @@ where
         stage6b,
         stage7,
     } = stages;
-    let (joint_opening_proof, stage8_pow_nonce) = prove_stage8::<F, PCS, VC, T>(
-        &stage0.checked,
-        config,
-        preprocessing,
-        &stage0.commitment,
-        stage0.hint,
-        &stage0.fused_inc,
-        stage0.untrusted_advice.as_ref(),
-        trusted_advice,
-        #[cfg(feature = "field-inline")]
-        &stage0.field_inc,
-        preprocessing
-            .committed_program
-            .as_ref()
-            .map(|data| &data.direct_program),
-        &stage4.clear_output,
-        &stage6b.clear_output,
-        &stage7.clear_output,
-        &mut stage0.transcript,
-    )?;
+    let (joint_opening_proof, stage8_pow_nonce) =
+        tracing::info_span!("akita_stage8").in_scope(|| {
+            prove_stage8::<F, PCS, VC, T>(
+                &stage0.checked,
+                config,
+                preprocessing,
+                &stage0.commitment,
+                stage0.hint,
+                &stage0.fused_inc,
+                stage0.untrusted_advice.as_ref(),
+                trusted_advice,
+                #[cfg(feature = "field-inline")]
+                &stage0.field_inc,
+                preprocessing
+                    .committed_program
+                    .as_ref()
+                    .map(|data| &data.direct_program),
+                &stage4.clear_output,
+                &stage6b.clear_output,
+                &stage7.clear_output,
+                &mut stage0.transcript,
+            )
+        })?;
     finish_stage("stage8", log_t, backend.session(), &());
     backend.finish();
 

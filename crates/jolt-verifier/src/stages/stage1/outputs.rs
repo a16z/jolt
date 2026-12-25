@@ -111,8 +111,21 @@ impl<F: JoltField> Stage1ClearOutput<F> {
     /// accessor. Promoted so the prove-side recipes stop hand-copying the
     /// derivation (see [`Stage1Output::remainder_point`]).
     pub fn remainder_point(&self) -> Vec<F> {
-        self.output_points
-            .outer_remainder
+        self.output_points.remainder_point()
+    }
+
+    pub fn cycle_binding(&self) -> Option<Vec<F>> {
+        self.output_points.cycle_binding()
+    }
+
+    pub fn cycle_binding_checked(&self, stage: JoltRelationId) -> Result<Vec<F>, VerifierError> {
+        self.output_points.cycle_binding_checked(stage)
+    }
+}
+
+impl<F: JoltField> Stage1BatchOutputPoints<F> {
+    pub fn remainder_point(&self) -> Vec<F> {
+        self.outer_remainder
             .left_instruction_input()
             .iter()
             .rev()

@@ -181,7 +181,10 @@ fn plan_row<Cfg: CommitmentConfig>(
 ) -> Result<Option<ResolvedScheduleRow>, AkitaError> {
     let request = GroupedGenerationRequest::new(final_group, producers.to_vec());
     let key = request.key();
-    if base.resolve_key(&key).is_ok() {
+    if tracing::info_span!("akita_schedule_lookup")
+        .in_scope(|| base.resolve_key(&key))
+        .is_ok()
+    {
         return Ok(None);
     }
     let main_row = base.resolve_key(&ScheduleLookupKey::single(key.final_group))?;

@@ -579,7 +579,11 @@ fn prover_only_name(name: &str) -> bool {
 /// Calls that hand the caller's transcript to a protocol outside the scanned
 /// crates. Calls between scanned crates (`verify_batch`) are already covered
 /// by their callee's sites, and `check_eof` neither absorbs nor draws.
-const HANDS_OFF_TRANSCRIPT: [&str; 1] = ["batched_verify_embedded"];
+const HANDS_OFF_TRANSCRIPT: &[&str] = &[
+    "batched_verify_embedded",
+    "verify_masked_prefix",
+    "verify_residual_inner",
+];
 
 fn hands_off_transcript(name: &str) -> bool {
     HANDS_OFF_TRANSCRIPT.contains(&name)
@@ -622,6 +626,9 @@ fn is_source_type(name: &str) -> bool {
             | "MemoryLayout"
             | "ProgramMetadata"
             | "ProgramPreprocessing"
+            | "MaskedMessages"
+            | "AkitaZkJoltProof"
+            | "AkitaZkStatement"
             | "ZkConfig"
     )
 }

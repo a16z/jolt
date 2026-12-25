@@ -133,17 +133,37 @@ where
             hint,
         })
     };
+    commit_direct_objects(program, trace_order, plan, |index, plan, evaluations| {
+        let setup = if index == 0 {
+            &bytecode_setup
+        } else {
+            &image_setup
+        };
+        commit(plan, setup, evaluations)
+    })
+}
+
+pub(super) fn commit_direct_objects<PCS: CommitmentScheme>(
+    program: &JoltProgramPreprocessing,
+    trace_order: TracePolynomialOrder,
+    plan: &PrecommittedPackingPlan,
+    mut commit: impl FnMut(
+        usize,
+        &PrefixPackedObjectPlan,
+        Vec<PCS::Field>,
+    ) -> Result<DirectProgramObject<PCS>, ProverError<PCS::Field>>,
+) -> Result<DirectProgramObjects<PCS>, ProverError<PCS::Field>> {
     let bytecode_coeffs = jolt_kernels::committed_program::build_committed_bytecode_coeffs(
         &program.bytecode.bytecode,
         trace_order,
     )
     .map_err(commit_failed)?;
-    let bytecode = commit(&plan.bytecode, &bytecode_setup, bytecode_coeffs)?;
+    let bytecode = commit(0, &plan.bytecode, bytecode_coeffs)?;
     let image_words =
         jolt_kernels::committed_program::program_image_words_padded(&program.ram.bytecode_words);
     let program_image = commit(
+        1,
         &plan.program_image,
-        &image_setup,
         image_words.into_iter().map(PCS::Field::from_u64).collect(),
     )?;
     Ok(DirectProgramObjects {

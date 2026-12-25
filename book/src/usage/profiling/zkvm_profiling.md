@@ -32,8 +32,8 @@ It cannot be combined with `akita`, `field-inline` or `cuda`.
 BLS12-381 runs are local.
 
 The `akita` feature selects the protocol for both proving and verification
-at compile time. Jolt's Akita integration currently supports
-non-zero-knowledge proofs only; `akita` and `zk` cannot be enabled together.
+at compile time. This profiling harness calls the clear Akita prover.
+For Whiteout, run the [combined-mode tests](../../dev/testing-gates.md#fiat-shamir-soundness).
 The Akita harness loads its schedule catalogs from
 `crates/jolt-akita/schedules/` by default. Set `JOLT_AKITA_SCHEDULE_DIR` to
 use another directory containing those `.aks` files. Packaged multichunk catalogs

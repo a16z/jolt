@@ -55,6 +55,216 @@ dependencies = [
 ]
 
 [[package]]
+name = "akita-algebra"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-error",
+ "akita-serialization",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-poly 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "rand_core",
+ "rayon",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "akita-challenges"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-error",
+ "akita-transcript",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "keccak",
+ "serde",
+ "smallvec",
+]
+
+[[package]]
+name = "akita-config"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-challenges",
+ "akita-error",
+ "akita-params",
+ "akita-schedules",
+ "akita-serialization",
+ "akita-transcript",
+ "akita-types",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+]
+
+[[package]]
+name = "akita-error"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "jolt-zk 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "akita-params"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-algebra",
+ "akita-challenges",
+ "akita-error",
+ "akita-projection",
+ "akita-serialization",
+ "akita-transcript",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-sumcheck 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-transcript 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "serde",
+ "sha3",
+]
+
+[[package]]
+name = "akita-projection"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-algebra",
+ "akita-error",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "rayon",
+ "serde",
+ "shake",
+]
+
+[[package]]
+name = "akita-schedules"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-challenges",
+ "akita-error",
+ "akita-params",
+ "postcard",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+]
+
+[[package]]
+name = "akita-serialization"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-poly 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "akita-transcript"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-error",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-sumcheck 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-transcript 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "sha3",
+ "spongefish",
+]
+
+[[package]]
+name = "akita-types"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-algebra",
+ "akita-challenges",
+ "akita-error",
+ "akita-params",
+ "akita-serialization",
+ "akita-transcript",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-poly 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-sumcheck 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-transcript 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-zk 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "rand_core",
+ "shake",
+ "tracing",
+]
+
+[[package]]
+name = "akita-verifier"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-algebra",
+ "akita-challenges",
+ "akita-config",
+ "akita-error",
+ "akita-params",
+ "akita-serialization",
+ "akita-transcript",
+ "akita-types",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-poly 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-sumcheck 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-transcript 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-zk 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "rayon",
+ "tracing",
+]
+
+[[package]]
+name = "akita-zk-common"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-algebra",
+ "akita-challenges",
+ "akita-config",
+ "akita-error",
+ "akita-params",
+ "akita-projection",
+ "akita-serialization",
+ "akita-types",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-poly 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-transcript 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-zk 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "rayon",
+ "serde",
+ "spongefish",
+]
+
+[[package]]
+name = "akita-zk-verifier"
+version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita.git?rev=5330550721f9573e045bc18b396d1946dbe3f311#5330550721f9573e045bc18b396d1946dbe3f311"
+dependencies = [
+ "akita-algebra",
+ "akita-config",
+ "akita-error",
+ "akita-params",
+ "akita-projection",
+ "akita-serialization",
+ "akita-transcript",
+ "akita-types",
+ "akita-verifier",
+ "akita-zk-common",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-poly 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-sumcheck 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-transcript 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-zk 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "rayon",
+ "spongefish",
+ "tracing",
+]
+
+[[package]]
 name = "allocative"
 version = "0.3.4"
 source = "git+https://github.com/facebookexperimental/allocative?rev=85b773d85d526d068ce94724ff7a7b81203fc95e#85b773d85d526d068ce94724ff7a7b81203fc95e"
@@ -1155,6 +1365,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-akita-verifier"
+version = "0.1.0"
+dependencies = [
+ "akita-challenges",
+ "akita-config",
+ "akita-error",
+ "akita-params",
+ "akita-schedules",
+ "akita-serialization",
+ "akita-transcript",
+ "akita-types",
+ "akita-verifier",
+ "akita-zk-verifier",
+ "jolt-crypto",
+ "jolt-field 0.1.0",
+ "jolt-openings",
+ "jolt-platform",
+ "jolt-transcript 0.1.0",
+ "rayon",
+ "serde",
+ "serde_bytes",
+]
+
+[[package]]
 name = "jolt-algebra"
 version = "0.1.0"
 dependencies = [
@@ -1162,7 +1396,22 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "cc",
- "jolt-utils",
+ "jolt-utils 0.1.0",
+ "num-traits",
+ "rand_core",
+ "rayon",
+ "serde",
+ "spongefish",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "jolt-algebra"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc#1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc"
+dependencies = [
+ "cc",
+ "jolt-utils 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
  "num-traits",
  "rand_core",
  "rayon",
@@ -1175,7 +1424,17 @@ dependencies = [
 name = "jolt-claim-expr"
 version = "0.1.0"
 dependencies = [
- "jolt-algebra",
+ "jolt-algebra 0.1.0",
+ "serde",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "jolt-claim-expr"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc#1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc"
+dependencies = [
+ "jolt-algebra 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
  "serde",
  "thiserror 2.0.18",
 ]
@@ -1185,16 +1444,16 @@ name = "jolt-claims"
 version = "0.1.0"
 dependencies = [
  "derive_more",
- "jolt-claim-expr",
+ "jolt-claim-expr 0.1.0",
  "jolt-claims-derive",
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-lookup-tables",
  "jolt-openings",
- "jolt-poly",
+ "jolt-poly 0.1.0",
  "jolt-r1cs",
  "jolt-riscv",
- "jolt-transcript",
- "jolt-utils",
+ "jolt-transcript 0.1.0",
+ "jolt-utils 0.1.0",
  "serde",
  "sha3",
  "thiserror 2.0.18",
@@ -1218,9 +1477,9 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "ark-std",
- "jolt-field",
- "jolt-poly",
- "jolt-transcript",
+ "jolt-field 0.1.0",
+ "jolt-poly 0.1.0",
+ "jolt-transcript 0.1.0",
  "num-bigint",
  "num-integer",
  "num-traits",
@@ -1238,11 +1497,11 @@ dependencies = [
  "ark-serialize",
  "dory-pcs",
  "jolt-crypto",
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-openings",
  "jolt-optimizations",
- "jolt-poly",
- "jolt-transcript",
+ "jolt-poly 0.1.0",
+ "jolt-transcript 0.1.0",
  "rand_core",
  "rayon",
  "serde",
@@ -1260,18 +1519,18 @@ dependencies = [
  "eyre",
  "hex",
  "jolt-eval-macros",
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-host",
  "jolt-inlines-keccak256",
  "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
- "jolt-poly",
+ "jolt-poly 0.1.0",
  "jolt-program",
  "jolt-prover",
  "jolt-riscv",
  "jolt-sdk",
  "jolt-tracer-x86",
- "jolt-transcript",
+ "jolt-transcript 0.1.0",
  "jolt-verifier",
  "libc",
  "postcard",
@@ -1309,7 +1568,15 @@ dependencies = [
 name = "jolt-field"
 version = "0.1.0"
 dependencies = [
- "jolt-algebra",
+ "jolt-algebra 0.1.0",
+]
+
+[[package]]
+name = "jolt-field"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc#1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc"
+dependencies = [
+ "jolt-algebra 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
 ]
 
 [[package]]
@@ -1370,16 +1637,16 @@ name = "jolt-kernels"
 version = "0.1.0"
 dependencies = [
  "jolt-claims",
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-kernels-derive",
  "jolt-lookup-tables",
  "jolt-openings",
- "jolt-poly",
+ "jolt-poly 0.1.0",
  "jolt-program",
  "jolt-r1cs",
  "jolt-riscv",
- "jolt-sumcheck",
- "jolt-utils",
+ "jolt-sumcheck 0.1.0",
+ "jolt-utils 0.1.0",
  "jolt-verifier",
  "jolt-witness",
  "libc",
@@ -1401,7 +1668,7 @@ dependencies = [
 name = "jolt-lookup-tables"
 version = "0.1.0"
 dependencies = [
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-riscv",
  "serde",
  "strum",
@@ -1412,9 +1679,9 @@ name = "jolt-openings"
 version = "0.1.0"
 dependencies = [
  "jolt-crypto",
- "jolt-field",
- "jolt-poly",
- "jolt-transcript",
+ "jolt-field 0.1.0",
+ "jolt-poly 0.1.0",
+ "jolt-transcript 0.1.0",
  "serde",
  "spongefish",
  "thiserror 2.0.18",
@@ -1452,9 +1719,24 @@ dependencies = [
 name = "jolt-poly"
 version = "0.1.0"
 dependencies = [
- "jolt-field",
- "jolt-transcript",
- "jolt-utils",
+ "jolt-field 0.1.0",
+ "jolt-transcript 0.1.0",
+ "jolt-utils 0.1.0",
+ "num-traits",
+ "rand_core",
+ "rayon",
+ "serde",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "jolt-poly"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc#1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc"
+dependencies = [
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-utils 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
  "num-traits",
  "rand_core",
  "rayon",
@@ -1484,18 +1766,18 @@ dependencies = [
  "jolt-claims",
  "jolt-crypto",
  "jolt-dory",
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-kernels",
  "jolt-lookup-tables",
  "jolt-openings",
- "jolt-poly",
+ "jolt-poly 0.1.0",
  "jolt-program",
  "jolt-riscv",
- "jolt-sumcheck",
- "jolt-transcript",
+ "jolt-sumcheck 0.1.0",
+ "jolt-transcript 0.1.0",
  "jolt-verifier",
  "jolt-witness",
- "jolt-zk",
+ "jolt-zk 0.1.0",
  "rayon",
  "serde",
  "thiserror 2.0.18",
@@ -1506,7 +1788,7 @@ dependencies = [
 name = "jolt-r1cs"
 version = "0.1.0"
 dependencies = [
- "jolt-field",
+ "jolt-field 0.1.0",
  "serde",
  "thiserror 2.0.18",
 ]
@@ -1531,14 +1813,14 @@ dependencies = [
  "common",
  "jolt-crypto",
  "jolt-dory",
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-host",
  "jolt-openings",
  "jolt-platform",
  "jolt-program",
  "jolt-prover",
  "jolt-sdk-macros",
- "jolt-transcript",
+ "jolt-transcript 0.1.0",
  "jolt-verifier",
  "jolt-witness",
  "postcard",
@@ -1563,11 +1845,24 @@ name = "jolt-sumcheck"
 version = "0.1.0"
 dependencies = [
  "jolt-crypto",
- "jolt-field",
- "jolt-poly",
+ "jolt-field 0.1.0",
+ "jolt-poly 0.1.0",
  "jolt-r1cs",
- "jolt-transcript",
+ "jolt-transcript 0.1.0",
  "rand_core",
+ "serde",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "jolt-sumcheck"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc#1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc"
+dependencies = [
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-poly 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-transcript 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
  "serde",
  "thiserror 2.0.18",
  "tracing",
@@ -1595,13 +1890,24 @@ dependencies = [
  "ark-ff",
  "blake2 0.11.0-rc.6",
  "getrandom 0.4.2",
- "jolt-field",
+ "jolt-field 0.1.0",
  "light-poseidon",
  "rand_core",
  "sha3",
  "shake",
  "spongefish",
  "zeroize",
+]
+
+[[package]]
+name = "jolt-transcript"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc#1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc"
+dependencies = [
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "sha3",
+ "shake",
+ "spongefish",
 ]
 
 [[package]]
@@ -1613,25 +1919,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-utils"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc#1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "jolt-verifier"
 version = "0.1.0"
 dependencies = [
  "ark-serialize",
  "bincode 2.0.1",
  "common",
+ "jolt-akita-verifier",
  "jolt-claims",
  "jolt-claims-derive",
  "jolt-crypto",
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-lookup-tables",
  "jolt-openings",
- "jolt-poly",
+ "jolt-poly 0.1.0",
  "jolt-program",
  "jolt-riscv",
- "jolt-sumcheck",
- "jolt-transcript",
+ "jolt-sumcheck 0.1.0",
+ "jolt-transcript 0.1.0",
  "jolt-verifier-derive",
- "jolt-zk",
+ "jolt-zk 0.1.0",
  "num-traits",
  "serde",
  "sha3",
@@ -1653,11 +1968,11 @@ version = "0.1.0"
 dependencies = [
  "common",
  "jolt-claims",
- "jolt-field",
+ "jolt-field 0.1.0",
  "jolt-lookup-tables",
  "jolt-program",
  "jolt-riscv",
- "jolt-utils",
+ "jolt-utils 0.1.0",
  "jolt-witness-derive",
  "rayon",
  "thiserror 2.0.18",
@@ -1677,17 +1992,34 @@ dependencies = [
 name = "jolt-zk"
 version = "0.1.0"
 dependencies = [
- "jolt-claim-expr",
+ "jolt-claim-expr 0.1.0",
  "jolt-claims",
  "jolt-crypto",
- "jolt-field",
- "jolt-poly",
+ "jolt-field 0.1.0",
+ "jolt-poly 0.1.0",
  "jolt-r1cs",
- "jolt-sumcheck",
- "jolt-transcript",
- "jolt-utils",
+ "jolt-sumcheck 0.1.0",
+ "jolt-transcript 0.1.0",
+ "jolt-utils 0.1.0",
  "rand_core",
  "rayon",
+ "serde",
+ "spongefish",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
+name = "jolt-zk"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc#1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc"
+dependencies = [
+ "jolt-claim-expr 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-field 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-poly 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-sumcheck 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "jolt-transcript 0.1.0 (git+https://github.com/a16z/jolt?rev=1d991ce94ae99fcba4a6c27ae8ae1caf1c0e15dc)",
+ "rand_core",
  "serde",
  "spongefish",
  "thiserror 2.0.18",
@@ -1706,9 +2038,9 @@ dependencies = [
 
 [[package]]
 name = "keccak"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e24a010dd405bd7ed803e5253182815b41bf2e6a80cc3bfc066658e03a198aa"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -2348,6 +2680,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_bytes"
+version = "0.11.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2447,9 +2789,9 @@ checksum = "703d5c7ef118737c72f1af64ad2f6f8c5e1921f818cdcb97b8fe6fc69bf66214"
 
 [[package]]
 name = "smallvec"
-version = "1.15.1"
+version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "spinning_top"

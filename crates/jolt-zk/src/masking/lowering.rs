@@ -784,6 +784,36 @@ pub fn sumcheck_rows<F: Field + 'static>(
     degrees: &DegreeSchedule,
     format: &RoundFormat<F>,
 ) -> Result<AffineRow<F>, ZkError> {
+    let base_slots = relation.layout.auxiliary.start;
+    let mut domain = RowsDomain::new(
+        relation,
+        &[],
+        PadSlots {
+            start: base_slots,
+            len: 0,
+        },
+    )?;
+    lower_sumcheck(
+        &mut domain,
+        base_slots,
+        input,
+        rounds,
+        degrees,
+        format,
+        AffineRow::masked,
+    )
+}
+
+/// Replay masked rounds in the same domain used to lower their input and output claims.
+pub fn lower_sumcheck<F: Field + 'static, D: ClaimDomain<F, Error = ZkError>>(
+    domain: &mut D,
+    base_slots: usize,
+    input: D::Value,
+    rounds: &[MaskedRound<F>],
+    degrees: &DegreeSchedule,
+    format: &RoundFormat<F>,
+    mut decode: impl FnMut(F, PadIndex) -> D::Value,
+) -> Result<D::Value, ZkError> {
     degrees.validate::<F>()?;
     if rounds.len() != degrees.num_rounds() {
         return Err(ZkError::RoundCountMismatch {
@@ -818,26 +848,22 @@ pub fn sumcheck_rows<F: Field + 'static>(
             .slots
             .start
             .checked_add(round.slots.len)
-            .filter(|&end| {
-                round.slots.len == width
-                    && end <= relation.layout.num_pads
-                    && end <= relation.layout.auxiliary.start
-            })
+            .filter(|&end| round.slots.len == width && end <= base_slots)
             .ok_or(ZkError::InvalidRelation {
                 reason: "round pad slots differ from the wire width or leave the base range",
             })?;
         let sent: Vec<_> = (round.slots.start..end)
             .zip(&round.wire)
-            .map(|(pad, &masked)| AffineRow::masked(masked, PadIndex(pad)))
+            .map(|(pad, &masked)| decode(masked, PadIndex(pad)))
             .collect();
-        let coefficients = match format {
+        claim = match format {
             RoundFormat::Compressed => {
                 let weights = BooleanHypercube
                     .round_sum_coefficients(degree)
                     .map_err(|_| ZkError::InvalidRelation {
                         reason: "round degree has no round-sum weights",
                     })?;
-                omitted_coefficient(&claim, sent, &weights, 1)?
+                evaluate_compressed(domain, &claim, sent, &weights, 1, round.challenge)?
             }
             RoundFormat::EqFactored { equality_point } => {
                 let tau =
@@ -852,14 +878,14 @@ pub fn sumcheck_rows<F: Field + 'static>(
                     .map_err(|_| ZkError::InvalidRelation {
                         reason: "round degree has no round-sum weights",
                     })?;
-                omitted_coefficient(&claim, sent, &weights, 0)?
+                evaluate_compressed(domain, &claim, sent, &weights, 0, round.challenge)?
             }
-            RoundFormat::Full(domain) => {
-                let weights = domain.round_sum_coefficients(degree).map_err(|_| {
-                    ZkError::InvalidRelation {
+            RoundFormat::Full(sumcheck_domain) => {
+                let weights = sumcheck_domain
+                    .round_sum_coefficients(degree)
+                    .map_err(|_| ZkError::InvalidRelation {
                         reason: "round degree has no round-sum weights",
-                    }
-                })?;
+                    })?;
                 if weights.len() != sent.len() {
                     return Err(ZkError::InvalidRelation {
                         reason: "full round width differs from its weights",
@@ -868,65 +894,52 @@ pub fn sumcheck_rows<F: Field + 'static>(
                 let sum = sent
                     .iter()
                     .zip(&weights)
-                    .fold(AffineRow::constant(F::zero()), |sum, (c, &w)| {
-                        sum.add_scaled(c, w)
+                    .fold(domain.constant(F::zero()), |sum, (c, &w)| {
+                        domain.add(&sum, &domain.scale(c, w))
                     });
-                relation.affine.push(sum.add_scaled(&claim, -F::one()));
-                sent
+                domain.check_zero(domain.add(&sum, &domain.scale(&claim, -F::one())))?;
+                let mut power = F::one();
+                let mut value = domain.constant(F::zero());
+                for coefficient in &sent {
+                    value = domain.add(&value, &domain.scale(coefficient, power));
+                    power *= round.challenge;
+                }
+                value
             }
         };
-        let mut power = F::one();
-        claim = AffineRow::constant(F::zero());
-        for coefficient in &coefficients {
-            claim = claim.add_scaled(coefficient, power);
-            power *= round.challenge;
-        }
     }
     Ok(claim)
 }
 
-/// Rebuilds every coefficient from a wire that omits the one at `omitted`
-/// (`[c0, c2, …]` for 1, `[c1, c2, …]` for 0), solving it from
-/// Σ_j w_j c_j = claim.
-fn omitted_coefficient<F: Field>(
-    claim: &AffineRow<F>,
-    sent: Vec<AffineRow<F>>,
+/// Both compressed formats omit a coefficient of weight one. Substituting
+/// it into q(r) gives r^k · claim + Σ_{j≠k} (r^j − w_j r^k) c_j, so the
+/// growing affine claim is merged only once per round.
+fn evaluate_compressed<F: Field, D: ClaimDomain<F>>(
+    domain: &D,
+    claim: &D::Value,
+    sent: Vec<D::Value>,
     weights: &[F],
     omitted: usize,
-) -> Result<Vec<AffineRow<F>>, ZkError> {
-    if weights.len() != sent.len() + 1 || omitted > sent.len() {
+    challenge: F,
+) -> Result<D::Value, ZkError> {
+    if weights.len() != sent.len() + 1 || weights.get(omitted) != Some(&F::one()) {
         return Err(ZkError::InvalidRelation {
-            reason: "round width differs from its weights",
+            reason: "compressed round requires one omitted coefficient of unit weight",
         });
     }
-    let mut known = AffineRow::constant(F::zero());
-    let mut omitted_weight = None;
+    let factor = (0..omitted).fold(F::one(), |power, _| power * challenge);
+    let mut power = F::one();
     let mut sent = sent.into_iter();
-    let mut coefficients = Vec::with_capacity(weights.len());
+    let mut value = domain.constant(F::zero());
     for (index, &weight) in weights.iter().enumerate() {
-        if index == omitted {
-            omitted_weight = Some(weight);
-            coefficients.push(AffineRow::constant(F::zero()));
-        } else {
+        if index != omitted {
             let coefficient = sent.next().ok_or(ZkError::InvalidRelation {
                 reason: "round width differs from its weights",
             })?;
-            known = known.add_scaled(&coefficient, weight);
-            coefficients.push(coefficient);
+            let scale = power - weight * factor;
+            value = domain.add(&value, &domain.scale(&coefficient, scale));
         }
+        power *= challenge;
     }
-    let inverse =
-        omitted_weight
-            .and_then(|weight| weight.inverse())
-            .ok_or(ZkError::InvalidRelation {
-                reason: "omitted round weight is zero",
-            })?;
-    let solved = claim.add_scaled(&known, -F::one()).scale(inverse);
-    let slot = coefficients
-        .get_mut(omitted)
-        .ok_or(ZkError::InvalidRelation {
-            reason: "round width differs from its weights",
-        })?;
-    *slot = solved;
-    Ok(coefficients)
+    Ok(domain.add(&domain.scale(claim, factor), &value))
 }

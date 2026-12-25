@@ -665,11 +665,15 @@ impl Drop for RunLock {
 /// A profile run's outcome; the errors are the ones [`run`] documents.
 type ProfileResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 
+const WHITEOUT_PROFILE_ERROR: &str =
+    "Akita profiling supports clear proofs only. Rebuild with --features profiling,akita and omit zk.";
+
 /// Runs one profile invocation end to end. The bin's `main` is a thin
 /// wrapper over this so the smoke test can call it in-process.
 ///
 /// # Errors
 ///
+/// Rejects Whiteout builds before creating artifacts or running the guest.
 /// Returns a `--memory-budget` below what its checks reserve
 /// ([`ProverError::MemoryBudgetExceeded`](crate::ProverError::MemoryBudgetExceeded)),
 /// a host whose limits `--memory-budget auto` cannot read
@@ -703,6 +707,9 @@ pub fn run(args: &ProfileArgs) -> ProfileResult<ProfileArtifacts> {
         if args.backend == BackendKind::Reference {
             return Err("--streaming cannot be combined with --backend reference".into());
         }
+    }
+    if cfg!(all(feature = "akita", feature = "zk")) {
+        return Err(WHITEOUT_PROFILE_ERROR.into());
     }
     assert!(
         args.memory_budget.is_none() || args.backend == BackendKind::Optimized,
@@ -824,6 +831,10 @@ fn update_latest_link(trace_name: &str, run_dir: &Path) {
 /// render them with `scripts/benchmark_summary.py`,
 /// `scripts/plot_benchmarks.py`, and `scripts/plot_memory_usage.py`.
 pub fn run_sweep(args: &BenchmarkArgs) -> bool {
+    if cfg!(all(feature = "akita", feature = "zk")) {
+        eprintln!("error: {WHITEOUT_PROFILE_ERROR}");
+        return false;
+    }
     validate_scale(args.min_scale);
     validate_scale(args.max_scale);
     let workloads = args.benchmarks.clone().unwrap_or_else(|| {
