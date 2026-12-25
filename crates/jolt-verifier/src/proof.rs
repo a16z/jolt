@@ -5,7 +5,7 @@ use jolt_crypto::{Commitment, VectorCommitment};
 use jolt_field::JoltField;
 use jolt_openings::VerifierCommitmentScheme;
 use jolt_sumcheck::SumcheckProof;
-use jolt_zk::BlindFoldProof;
+use jolt_zk::blindfold::BlindFoldProof;
 use serde::{
     de::{value::SeqAccessDeserializer, Deserializer, Error as DeError, SeqAccess, Visitor},
     Deserialize, Serialize,
