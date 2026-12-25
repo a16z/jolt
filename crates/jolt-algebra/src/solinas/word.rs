@@ -88,9 +88,16 @@ macro_rules! define_solinas_prime {
                     let x = v as $word;
                     x.min(x.wrapping_sub(P))
                 } else {
-                    let reduced = v.wrapping_sub(P as $double);
-                    let borrow = reduced >> (<$double>::BITS - 1);
-                    reduced.wrapping_add(borrow.wrapping_neg() & (P as $double)) as $word
+                    // Testing the sign of v - P lets LLVM 23 combine both Ext2
+                    // coordinates into a signed <2 x i128> compare and select
+                    // that it miscompiles on AVX-512. Compare word by word.
+                    let lo = v as $word;
+                    let hi = (v >> <$word>::BITS) as $word;
+                    if hi != 0 || lo >= P {
+                        lo.wrapping_sub(P)
+                    } else {
+                        lo
+                    }
                 }
             }
 
