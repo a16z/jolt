@@ -118,17 +118,22 @@ fn to_bytes(state: [u64; 25]) -> [u8; HASH_LEN] {
 /// 8-byte-aligned input feeds the fused inline directly from the caller's
 /// memory; unaligned input is staged through an aligned stack copy per block.
 /// The block stride is a multiple of 8, so alignment is decided once.
+///
+/// Blocks are split off by subtraction because `as_chunks` divides the length
+/// by 136, which LLVM lowers to a `mulhu`.
 #[inline(always)]
-fn absorb_full_blocks<'a>(state: &mut [u64; 25], input: &'a [u8]) -> &'a [u8] {
-    let (blocks, remainder) = input.as_chunks::<RATE_IN_BYTES>();
+fn absorb_full_blocks<'a>(state: &mut [u64; 25], mut input: &'a [u8]) -> &'a [u8] {
     if (input.as_ptr() as usize).is_multiple_of(8) {
-        for block in blocks {
+        while input.len() >= RATE_IN_BYTES {
+            let (block, rest) = input.split_at(RATE_IN_BYTES);
             // SAFETY: `block` is `RATE_IN_BYTES` readable bytes at an 8-byte
             // aligned address; `state` is a distinct `[u64; 25]`.
             unsafe { keccak256_absorb_permute(state.as_mut_ptr(), block.as_ptr()) };
+            input = rest;
         }
     } else {
-        for block in blocks {
+        while input.len() >= RATE_IN_BYTES {
+            let (block, rest) = input.split_at(RATE_IN_BYTES);
             let mut aligned = [0u64; RATE_IN_U64];
             // SAFETY: `block` and `aligned` are both `RATE_IN_BYTES` long, the
             // copy target is a fresh local, and `aligned` is 8-byte aligned.
@@ -140,9 +145,10 @@ fn absorb_full_blocks<'a>(state: &mut [u64; 25], input: &'a [u8]) -> &'a [u8] {
                 );
                 keccak256_absorb_permute(state.as_mut_ptr(), aligned.as_ptr().cast());
             }
+            input = rest;
         }
     }
-    remainder
+    input
 }
 
 /// Pads the final partial block (`input.len() < RATE_IN_BYTES`) and absorbs it.
