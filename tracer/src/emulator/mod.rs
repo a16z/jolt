@@ -267,18 +267,14 @@ impl Emulator {
         let header = analyzer.read_header();
         let section_headers = analyzer.read_section_headers(&header);
 
-        let mut program_data_section_headers = vec![];
-
-        for header in &section_headers {
-            match header.sh_type {
-                // SHT_PROGBITS (1): .text, .data, .rodata, .got, etc.
-                // SHT_INIT_ARRAY (14): .init_array - constructor function pointers
-                // SHT_FINI_ARRAY (15): .fini_array - destructor function pointers
-                // SHT_PREINIT_ARRAY (16): .preinit_array - early constructor pointers
-                1 | 14 | 15 | 16 => program_data_section_headers.push(header),
-                _ => {}
-            };
-        }
+        // Load every section that has file contents, whatever its type:
+        // `jolt_program::image::decode_elf` puts the same ones in the initial
+        // RAM that preprocessing commits to.
+        const SHT_NOBITS: u32 = 8;
+        let program_data_section_headers: Vec<_> = section_headers
+            .iter()
+            .filter(|header| header.sh_type != SHT_NOBITS)
+            .collect();
 
         self.symbol_map
             .extend(analyzer.read_symbol_map(&header, &section_headers));
@@ -635,6 +631,42 @@ mod tests {
             run(&halt_with_wide_code, 1 << 47),
             (1, 0x0001_0000_0000_0001)
         );
+    }
+
+    /// The interpreter must start from the RAM image preprocessing commits to,
+    /// which holds every section in RAM, whatever its type.
+    #[test]
+    fn setup_program_loads_the_preprocessed_image_including_notes() {
+        const NOTE_ADDR: u64 = 0x8000_1000;
+        const NOTE: u64 = 0x1122_3344_5566_7788;
+        let mut elf = build_elf64(&[JOLT_SUCCESS_WORD], &[], StrtabOrder::GnuLd);
+        // The section header table ends the file, so append a sixth header and
+        // then the contents it describes.
+        let note_offset = elf.len() as u64 + 64;
+        elf.extend(0u32.to_le_bytes()); // sh_name
+        elf.extend(7u32.to_le_bytes()); // sh_type = SHT_NOTE
+        for field in [0x2, NOTE_ADDR, note_offset, 8, 0, 8, 0] {
+            // sh_flags = ALLOC, sh_addr, sh_offset, sh_size, sh_link and
+            // sh_info, sh_addralign, sh_entsize
+            elf.extend(u64::to_le_bytes(field));
+        }
+        elf.extend(NOTE.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&6u16.to_le_bytes()); // e_shnum
+
+        let image = jolt_program::image::decode_elf(&elf, GUEST_PROFILE).unwrap();
+        let mut emulator = Emulator::new(Box::new(DefaultTerminal::default()));
+        let mmu = emulator.get_mut_cpu().get_mut_mmu();
+        mmu.jolt_device = Some(JoltDevice::new(&MemoryConfig {
+            program_size: Some(image.program_end - RAM_START_ADDRESS),
+            ..Default::default()
+        }));
+        emulator.setup_program(&elf);
+
+        let mmu = emulator.get_mut_cpu().get_mut_mmu();
+        assert_eq!(mmu.load_doubleword_raw(NOTE_ADDR), NOTE);
+        for (address, byte) in image.memory_init {
+            assert_eq!(mmu.load_raw(address), byte, "{address:#x}");
+        }
     }
 
     #[test]
