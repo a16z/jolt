@@ -77,14 +77,20 @@ impl TracerBackend {
                     .collect();
                 (collect_owned_chunks(chunks, &bytecode)?, finished)
             } else {
-                let mut rows = Vec::with_capacity(crate::trace_capacity_reserve());
                 let mut batches = Vec::new();
-                // Twice the bound: the step that crosses it emits a whole
-                // instruction's cycles, and a buffer that grew for them would
-                // be moved.
-                let mut ring: [Vec<Cycle>; SERIAL_BUFFERS] =
-                    std::array::from_fn(|_| Vec::with_capacity(2 * chunk_cycles));
-                let mut ended = fill_cycles(&mut emulator, &mut ring[0], chunk_cycles);
+                let mut ring: [Vec<Cycle>; SERIAL_BUFFERS] = Default::default();
+                // Start small. If the guest continues, finish the same chunk
+                // so the first buffer stays in the rotation at full size.
+                let first = chunk_cycles.min(SERIAL_PROBE_CYCLES);
+                let mut ended = fill_cycles(&mut emulator, &mut ring[0], first);
+                if !ended && ring[0].len() < chunk_cycles {
+                    ended = fill_cycles(&mut emulator, &mut ring[0], chunk_cycles);
+                }
+                let mut rows = Vec::with_capacity(if ended {
+                    ring[0].len()
+                } else {
+                    crate::trace_capacity_reserve()
+                });
                 // `ring[0]` is the buffer filled last. Each round converts it on
                 // the pool while this thread fills `ring[1]`, the buffer whose
                 // conversion lies furthest back.
@@ -134,12 +140,16 @@ impl ExecutionBackend for TracerBackend {
 
 const PARALLEL_ROW_CONVERSION_THRESHOLD: usize = 1 << 14;
 
+/// About 18 MiB with the inline allowance and 96-byte cycles.
+const SERIAL_PROBE_CYCLES: usize = 1 << 17;
+
 /// Cycles the serial tracer buffers before their conversion to rows starts
-/// (192 MiB of [`Cycle`]s).
-const SERIAL_CHUNK_CYCLES: usize = 1 << 21;
+/// (96 MiB of [`Cycle`]s). Smaller chunks start conversion sooner and
+/// leave fewer rows to convert after the emulator stops.
+const SERIAL_CHUNK_CYCLES: usize = 1 << 20;
 
 /// Buffers of [`SERIAL_CHUNK_CYCLES`] cycles the serial tracer rotates through,
-/// so that the rows and about 1.1 GiB of cycles are resident instead of the
+/// so that the rows and about 576 MiB of cycles are resident instead of the
 /// whole run's cycles.
 ///
 /// One reused buffer would hold less, but the emulator is slow to refill a
@@ -151,12 +161,15 @@ const SERIAL_CHUNK_CYCLES: usize = 1 << 21;
 /// beat converting the whole run at once, because fresh memory costs a page
 /// fault per page; with huge pages it lost. With six buffers, four other
 /// buffers are converted between a buffer's conversion and its refill.
+/// At 96 MiB each, those four buffers still span 384 MiB.
 const SERIAL_BUFFERS: usize = 6;
 
-/// Steps the emulator until `cycles` holds `bound` cycles and returns whether
-/// the run ended first. Termination matches `crate::trace`: the run ends on
-/// the first step that emits no rows.
+/// Fill up to the bound, completing the last instruction. Return true
+/// on a step with no rows or a halt right at the boundary.
 fn fill_cycles(emulator: &mut Emulator, cycles: &mut Vec<Cycle>, bound: usize) -> bool {
+    // The step crossing the bound can emit a whole inline sequence
+    // (up to u16::MAX rows, see stamp_inline_sequence in jolt-program).
+    cycles.reserve_exact(bound + usize::from(u16::MAX) - cycles.len());
     while cycles.len() < bound {
         let buffered = cycles.len();
         crate::step_emulator(emulator, Some(cycles));
@@ -164,7 +177,7 @@ fn fill_cycles(emulator: &mut Emulator, cycles: &mut Vec<Cycle>, bound: usize) -
             return true;
         }
     }
-    false
+    emulator.get_cpu().halted().is_some()
 }
 
 struct ConvertedChunk {
