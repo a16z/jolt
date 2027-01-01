@@ -4207,15 +4207,12 @@ dependencies = [
 name = "jolt-transcript"
 version = "0.1.0"
 dependencies = [
- "ark-bn254",
- "ark-ff 0.5.0",
  "blake2 0.11.0",
  "criterion",
  "getrandom 0.4.3",
  "jolt-field",
  "jolt-inlines-blake2",
  "jolt-transcript",
- "light-poseidon",
  "num-bigint",
  "rand_core 0.6.4",
  "sha3 0.12.0",
@@ -4432,18 +4429,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1744e39d1d6a9948f4f388969627434e31128196de472883b39f148769bfe30a"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "light-poseidon"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29d3992daf44efce5f36b8e61dc5373ee5ff7485cc59d02f5d8afac8a57067eb"
-dependencies = [
- "ark-bn254",
- "ark-ff 0.5.0",
- "num-bigint",
- "thiserror 1.0.69",
 ]
 
 [[package]]

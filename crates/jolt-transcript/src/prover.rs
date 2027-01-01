@@ -106,8 +106,8 @@ pub trait ProverTranscript: CheckedTranscript {
     /// With an ideal sponge, each attempt passes the check with probability
     /// `2^-bits`, and the protected challenges come from the bytes after the
     /// check. For the Keccak duplex sponge, the reduction of Chiesa and Orrù
-    /// prices this per permutation call; the Blake2b hash bridge and Poseidon
-    /// need their own argument. The difficulty, the position of this step and the
+    /// prices this per permutation call; the Blake2b hash bridge needs its
+    /// own argument. The difficulty, the position of this step and the
     /// challenges it protects must be fixed by the protocol and bound in its
     /// session.
     ///

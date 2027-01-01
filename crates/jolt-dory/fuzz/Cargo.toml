@@ -1,9 +1,8 @@
 [workspace]
 
 # The fuzz sub-workspace does not inherit the root workspace's `[patch.crates-io]`.
-# `light-poseidon` (via jolt-transcript) pulls unpatched `ark-ff` from crates.io;
-# jolt-dory's types are built against the patched fork. Apply the same patches
-# here so both sides see the same `ark-ff`.
+# dory-pcs comes from crates.io; these patches build its arkworks dependencies
+# from the same fork as jolt-dory.
 [patch.crates-io]
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
