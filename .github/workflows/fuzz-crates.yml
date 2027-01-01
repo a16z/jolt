@@ -233,3 +233,8 @@ jobs:
           path: ${{ matrix.directory }}/coverage/
           if-no-files-found: error
           retention-days: 14
+      # The jolt-eval targets build guests into target/jolt-guest-targets, and
+      # Swatinem/rust-cache saves target/ on main. See the same step in rust.yml.
+      - name: Drop guest builds before the cache save
+        if: always() && matrix.workspace == 'jolt-eval'
+        run: rm -rf target/jolt-guest-targets
