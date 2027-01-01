@@ -1,17 +1,16 @@
 //! AST Bundle and Commitment types for transpilation.
 //!
-//! This module contains the serializable Intermediate Representation types used for transpilation:
-//! - `AstBundle`: Complete AST data for code generation
+//! This module contains Intermediate Representation types used for transpilation:
+//! - `AstBundle`: Serializable AST data for code generation
 //! - `AstCommitment`: Symbolic representation of PCS commitments
 //!
 
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, SerializationError, Valid};
-use ark_std::Zero;
+use jolt_field::Zero;
 use serde::{Deserialize, Serialize};
 
 use std::collections::{HashMap, HashSet};
 
-use crate::mle_ast::{node_arena, set_pending_commitment_chunks, Edge, MleAst, Node, NodeId};
+use crate::mle_ast::{node_arena, Edge, MleAst, Node, NodeId};
 
 /// The witness type for an input variable.
 ///
@@ -31,56 +30,6 @@ pub enum WitnessType {
     ProofData,
 }
 
-/// The target field for code generation.
-///
-/// This discriminator tells the transpilation pipeline which field a variable
-/// belongs to, so codegen can emit the appropriate code (native vs emulated).
-///
-/// # Background
-///
-/// In the BN254/Grumpkin 2-cycle:
-/// - Fr (BN254 scalar) = Fq (Grumpkin base): native in circuit
-/// - Fq (BN254 base) = Fr (Grumpkin scalar): requires emulated arithmetic
-///
-/// # Extensibility
-///
-/// Currently only BN254 Fr/Fq are supported. Future variants could include
-/// other curves (BLS12-381, Goldilocks, etc.) or extension fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum TargetField {
-    /// BN254 scalar field (Fr). Native in circuit.
-    /// Modulus: 21888242871839275222246405745257275088548364400416034343698204186575808495617
-    #[default]
-    Fr,
-
-    /// BN254 base field (Fq). Requires emulated arithmetic in circuit.
-    /// Modulus: 21888242871839275222246405745257275088696311157297823662689037894645226208583
-    ///
-    /// NOTE: Fq codegen is not yet implemented. Using Fq variables will
-    /// panic at codegen time with a clear error message.
-    Fq,
-}
-
-impl TargetField {
-    /// Human-readable name for error messages and debugging.
-    #[inline]
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::Fr => "Fr (BN254 scalar)",
-            Self::Fq => "Fq (BN254 base)",
-        }
-    }
-
-    /// Whether this field requires non-native (emulated) arithmetic.
-    ///
-    /// Returns true for fields that are not the native scalar field of the
-    /// target circuit. Currently: Fr is native, Fq requires emulation.
-    #[inline]
-    pub const fn is_non_native(&self) -> bool {
-        matches!(self, Self::Fq)
-    }
-}
-
 /// Describes an input variable in the AST.
 /// Maps `Var(i)` to its semantic meaning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,10 +40,6 @@ pub struct InputVar {
     pub name: String,
     /// Whether this is a public statement or proof data.
     pub witness_type: WitnessType,
-    /// The target field for this variable (Fr or Fq).
-    /// Defaults to Fr for backward compatibility with existing serialized bundles.
-    #[serde(default)]
-    pub target_field: TargetField,
 }
 
 /// What assertion a constraint represents.
@@ -184,57 +129,13 @@ impl AstBundle {
         }
     }
 
-    /// Add an input variable description with default target field (Fr).
+    /// Add an input variable description.
     pub fn add_input(&mut self, index: u16, name: impl Into<String>, witness_type: WitnessType) {
-        self.add_input_with_field(index, name, witness_type, TargetField::default())
-    }
-
-    /// Add an input variable description with explicit target field.
-    ///
-    /// Use this when the variable's field differs from the default (native) field.
-    ///
-    /// # Arguments
-    /// * `index`: Variable index matching `Atom::Var(index)`
-    /// * `name`: Human-readable name for codegen
-    /// * `witness_type`: Public statement or proof data
-    /// * `target_field`: Which field this variable belongs to
-    pub fn add_input_with_field(
-        &mut self,
-        index: u16,
-        name: impl Into<String>,
-        witness_type: WitnessType,
-        target_field: TargetField,
-    ) {
         self.inputs.push(InputVar {
             index,
             name: name.into(),
             witness_type,
-            target_field,
         });
-    }
-
-    /// Iterate over inputs for a specific target field.
-    ///
-    /// Useful for codegen to separate native vs non-native variables.
-    pub fn inputs_for_field(&self, target_field: TargetField) -> impl Iterator<Item = &InputVar> {
-        self.inputs
-            .iter()
-            .filter(move |i| i.target_field == target_field)
-    }
-
-    /// Check if any inputs use the specified target field.
-    ///
-    /// Use `has_inputs_for_field(TargetField::Fq)` to check if non-native
-    /// arithmetic support is needed.
-    pub fn has_inputs_for_field(&self, field: TargetField) -> bool {
-        self.inputs.iter().any(|i| i.target_field == field)
-    }
-
-    pub fn count_inputs_for_field(&self, field: TargetField) -> usize {
-        self.inputs
-            .iter()
-            .filter(|i| i.target_field == field)
-            .count()
     }
 
     pub fn add_constraint_eq_zero(&mut self, name: impl Into<String>, root: NodeId) {
@@ -577,37 +478,18 @@ impl Default for AstBundle {
 
 /// Wrapper type for a commitment represented as MleAst chunks.
 ///
-/// In the real verifier, commitments are `PCS::Commitment` (e.g., G1Affine for Dory).
-/// When `append_serializable` is called, it serializes to bytes and calls `append_bytes`
-/// which chunks into 32-byte pieces and hashes them with proper chaining.
-///
 /// For symbolic execution, we represent each chunk as an MleAst variable.
-/// When `AstCommitment` is serialized, it stores the chunks in the
-/// `PENDING_COMMITMENT_CHUNKS` thread-local. `PoseidonAstTranscript::append_serializable`
-/// then retrieves them and performs the same hash chaining operation symbolically.
-///
-/// # Commitment Size
-///
-/// The number of chunks depends on the PCS commitment type:
-/// - **Dory**: 384 bytes → 12 chunks (G1Affine on BN254)
-/// - **Other PCS**: Determined at symbolization time from `serialized_size()`
-///
-/// This type is PCS-agnostic: chunk count is derived from the concrete commitment's
-/// serialized size during `symbolize_proof()`, not hardcoded here.
 #[derive(Clone, Debug)]
 pub struct AstCommitment {
-    /// The MleAst chunks representing this commitment (one per 32 bytes of serialized form)
+    /// The MleAst chunks representing this commitment (one per `MleAst::NUM_BYTES` bytes).
     pub chunks: Vec<MleAst>,
 }
-
-/// Number of bytes per chunk (one BN254 field element)
-const BYTES_PER_CHUNK: usize = 32;
 
 impl AstCommitment {
     /// Create a new AstCommitment from chunks.
     ///
-    /// The number of chunks should match `ceil(serialized_size / 32)` of the
-    /// concrete commitment being symbolized.
+    /// The number of chunks should match `ceil(byte_len / MleAst::NUM_BYTES)`
+    /// of the concrete commitment being symbolized.
     ///
     /// # Panics
     /// Panics if `chunks` is empty.
@@ -618,50 +500,11 @@ impl AstCommitment {
         );
         Self { chunks }
     }
-
-    /// Returns the serialized size in bytes (chunks × 32).
-    #[inline]
-    pub fn serialized_byte_len(&self) -> usize {
-        self.chunks.len() * BYTES_PER_CHUNK
-    }
-}
-
-impl CanonicalSerialize for AstCommitment {
-    fn serialize_with_mode<W: std::io::Write>(
-        &self,
-        _writer: W,
-        _compress: ark_serialize::Compress,
-    ) -> Result<(), SerializationError> {
-        // Store chunks in thread-local for PoseidonAstTranscript::append_serializable to retrieve
-        set_pending_commitment_chunks(self.chunks.clone());
-        Ok(())
-    }
-
-    fn serialized_size(&self, _compress: ark_serialize::Compress) -> usize {
-        self.serialized_byte_len()
-    }
-}
-
-impl CanonicalDeserialize for AstCommitment {
-    fn deserialize_with_mode<R: std::io::Read>(
-        _reader: R,
-        _compress: ark_serialize::Compress,
-        _validate: ark_serialize::Validate,
-    ) -> Result<Self, SerializationError> {
-        unimplemented!("AstCommitment deserialization not needed for transpilation")
-    }
-}
-
-impl Valid for AstCommitment {
-    fn check(&self) -> Result<(), SerializationError> {
-        Ok(())
-    }
 }
 
 impl Default for AstCommitment {
     fn default() -> Self {
-        // Create a single zero chunk (minimal valid commitment).
-        // Real commitments will have chunk count derived from serialized_size().
+        // Minimal valid commitment holding a single zero chunk.
         Self {
             chunks: vec![MleAst::zero()],
         }

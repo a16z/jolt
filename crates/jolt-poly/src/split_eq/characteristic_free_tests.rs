@@ -72,11 +72,6 @@ fn gruen_functions_match_products<F: Field>() {
 }
 
 #[test]
-fn characteristic_free_gruen_functions_bn254() {
-    gruen_functions_match_products::<Fr>();
-}
-
-#[test]
 fn characteristic_free_gruen_functions_prime128() {
     gruen_functions_match_products::<Prime128Offset6A23801F>();
 }
@@ -272,11 +267,6 @@ fn gruen_methods_match_direct_sums<F: Field>() {
             }
         }
     }
-}
-
-#[test]
-fn characteristic_free_gruen_methods_bn254() {
-    gruen_methods_match_direct_sums::<Fr>();
 }
 
 #[test]

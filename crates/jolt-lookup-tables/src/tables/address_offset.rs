@@ -83,7 +83,7 @@ mod tests {
         prefix_suffix_test,
     };
     use crate::XLEN;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
 
     macro_rules! address_offset_tests {
         ($module:ident, $width:literal) => {
@@ -92,12 +92,12 @@ mod tests {
 
                 #[test]
                 fn mle_random() {
-                    mle_random_test::<XLEN, Fr, AddressOffsetTable<XLEN, $width>>();
+                    mle_random_test::<XLEN, Fp128, AddressOffsetTable<XLEN, $width>>();
                 }
 
                 #[test]
                 fn prefix_suffix() {
-                    prefix_suffix_test::<XLEN, Fr, AddressOffsetTable<XLEN, $width>>();
+                    prefix_suffix_test::<XLEN, Fp128, AddressOffsetTable<XLEN, $width>>();
                 }
 
                 /// Two-round phases put a phase boundary inside the low three
@@ -105,14 +105,16 @@ mod tests {
                 /// checkpoint, the phase bits and the suffix.
                 #[test]
                 fn prefix_suffix_small_phases() {
-                    prefix_suffix_materialization_test::<XLEN, Fr, AddressOffsetTable<XLEN, $width>>(
-                        2, 3,
-                    );
+                    prefix_suffix_materialization_test::<
+                        XLEN,
+                        Fp128,
+                        AddressOffsetTable<XLEN, $width>,
+                    >(2, 3);
                 }
 
                 #[test]
                 fn mle_full_hypercube() {
-                    mle_full_hypercube_test::<8, Fr, AddressOffsetTable<8, $width>>();
+                    mle_full_hypercube_test::<8, Fp128, AddressOffsetTable<8, $width>>();
                 }
             }
         };

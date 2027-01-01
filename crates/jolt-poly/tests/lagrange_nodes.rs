@@ -1,4 +1,4 @@
-use jolt_field::{Field, Fr, Ring};
+use jolt_field::{Field, Prime128Offset6A23801F as Fp128, Ring};
 use jolt_poly::lagrange::{
     interpolate_nodes_to_coeffs, interpolate_to_coeffs, lagrange_evals_at_nodes, LagrangeNodesError,
 };
@@ -87,23 +87,29 @@ fn node_errors<F: Field>(a: F, b: F, non_node: F) {
 
 #[test]
 fn prime_field_unsorted_nodes_and_singleton() -> Result<(), LagrangeNodesError> {
-    let nodes = [7, 2, 11, 4, 9].map(Fr::from_u64);
-    let coefficients = [3, 5, 7, 11, 13].map(Fr::from_u64);
-    basis_and_interpolation(&nodes, Fr::from_u64(15), &coefficients)?;
-    low_degree_interpolation(&nodes, &[3, 5, 7, 0, 0].map(Fr::from_u64))?;
-    basis_and_interpolation(&[Fr::from_u64(7)], Fr::from_u64(15), &[Fr::from_u64(3)])
+    let nodes = [7, 2, 11, 4, 9].map(Fp128::from_u64);
+    let coefficients = [3, 5, 7, 11, 13].map(Fp128::from_u64);
+    basis_and_interpolation(&nodes, Fp128::from_u64(15), &coefficients)?;
+    low_degree_interpolation(&nodes, &[3, 5, 7, 0, 0].map(Fp128::from_u64))?;
+    basis_and_interpolation(
+        &[Fp128::from_u64(7)],
+        Fp128::from_u64(15),
+        &[Fp128::from_u64(3)],
+    )
 }
 
 #[test]
 fn prime_field_node_validation_order() {
-    node_errors(Fr::from_u64(7), Fr::from_u64(2), Fr::from_u64(15));
+    node_errors(Fp128::from_u64(7), Fp128::from_u64(2), Fp128::from_u64(15));
 }
 
 #[test]
 fn integer_node_interpolators_recover_fixed_coefficients() -> Result<(), LagrangeNodesError> {
-    let coefficients = [3, 5, 7, 11, 13].map(Fr::from_u64);
+    let coefficients = [3, 5, 7, 11, 13].map(Fp128::from_u64);
     for start in [-2, 3] {
-        let nodes: Vec<_> = (0..5).map(|offset| Fr::from_i64(start + offset)).collect();
+        let nodes: Vec<_> = (0..5)
+            .map(|offset| Fp128::from_i64(start + offset))
+            .collect();
         let values: Vec<_> = nodes
             .iter()
             .map(|&node| horner(&coefficients, node))

@@ -30,7 +30,7 @@ pub trait WitnessBundle: Sized {
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
     use jolt_riscv::CircuitFlags;
 
     use super::{TraceRow, WitnessBundle};
@@ -76,7 +76,7 @@ mod tests {
             assert_eq!(rows[0].lookup_output, WitnessLookupOutput(8));
             assert_eq!(rows[0].unexpanded_pc.0, 0x8000_0000);
             assert_eq!(rows[0].add_operands, OpFlag(true));
-            assert_eq!(rows[0].product.to_field::<Fr>(), Fr::from_u64(15));
+            assert_eq!(rows[0].product.to_field::<Fp128>(), Fp128::from_u64(15));
             assert_eq!(rows[1].lookup_index, LookupIndex(0));
         });
     }

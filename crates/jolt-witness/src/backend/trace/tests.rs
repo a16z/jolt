@@ -2,7 +2,7 @@ use common::{
     constants::RAM_START_ADDRESS,
     jolt_device::{JoltDevice, MemoryConfig, MemoryLayout},
 };
-use jolt_field::{Fr, Ring};
+use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
 use jolt_program::{
     execution::{JoltProgram, MemoryImage, TraceData, TraceOutput},
     preprocess::{BytecodePreprocessing, JoltProgramPreprocessing, RAMPreprocessing},
@@ -148,11 +148,14 @@ fn shape(witness: &TraceBackend, id: impl Into<JoltPolynomialId>) -> Result<Shap
 fn committed_table(
     witness: &TraceBackend,
     id: JoltCommittedPolynomial,
-) -> Result<Vec<Fr>, WitnessError> {
-    <TraceBackend as JoltWitnessOracle<Fr>>::oracle_table(witness, JoltPolynomialId::Committed(id))
+) -> Result<Vec<Fp128>, WitnessError> {
+    <TraceBackend as JoltWitnessOracle<Fp128>>::oracle_table(
+        witness,
+        JoltPolynomialId::Committed(id),
+    )
 }
 
-fn hot_addresses(table: &[Fr], cycles: usize) -> Vec<Option<usize>> {
+fn hot_addresses(table: &[Fp128], cycles: usize) -> Vec<Option<usize>> {
     assert!(table.len().is_multiple_of(cycles));
     let addresses = table.len() / cycles;
     (0..cycles)
@@ -160,8 +163,8 @@ fn hot_addresses(table: &[Fr], cycles: usize) -> Vec<Option<usize>> {
             let hot: Vec<usize> = (0..addresses)
                 .filter(|address| {
                     let value = table[address * cycles + cycle];
-                    assert!(value == Fr::from_u64(0) || value == Fr::from_u64(1));
-                    value == Fr::from_u64(1)
+                    assert!(value == Fp128::from_u64(0) || value == Fp128::from_u64(1));
+                    value == Fp128::from_u64(1)
                 })
                 .collect();
             assert!(
@@ -427,14 +430,14 @@ fn ram_read_write_virtual_views_materialize_address_major_state() -> Result<(), 
     let base = 9 * 4;
     assert_eq!(val.len(), 64);
     assert_eq!(ra.len(), 64);
-    assert_eq!(val[base], Fr::from_u64(3));
-    assert_eq!(val[base + 1], Fr::from_u64(9));
-    assert_eq!(val[base + 2], Fr::from_u64(9));
-    assert_eq!(val[base + 3], Fr::from_u64(9));
-    assert_eq!(ra[base], Fr::from_u64(1));
-    assert_eq!(ra[base + 1], Fr::from_u64(0));
-    assert_eq!(ra[base + 2], Fr::from_u64(1));
-    assert_eq!(ra[base + 3], Fr::from_u64(0));
+    assert_eq!(val[base], Fp128::from_u64(3));
+    assert_eq!(val[base + 1], Fp128::from_u64(9));
+    assert_eq!(val[base + 2], Fp128::from_u64(9));
+    assert_eq!(val[base + 3], Fp128::from_u64(9));
+    assert_eq!(ra[base], Fp128::from_u64(1));
+    assert_eq!(ra[base + 1], Fp128::from_u64(0));
+    assert_eq!(ra[base + 2], Fp128::from_u64(1));
+    assert_eq!(ra[base + 3], Fp128::from_u64(0));
     Ok(())
 }
 
@@ -542,12 +545,12 @@ fn register_read_write_virtual_views_materialize_address_major_state() -> Result
     let rd_wa = materialized_virtual_view(&witness, JoltVirtualPolynomial::RdWa)?;
 
     assert_eq!(val.len(), 128 * 4);
-    assert_eq!(&val[4..8], &[0, 5, 5, 5].map(Fr::from_u64));
-    assert_eq!(&val[8..12], &[0, 0, 7, 7].map(Fr::from_u64));
-    assert_eq!(rs1_ra[4 + 1], Fr::from_u64(1));
-    assert_eq!(rs2_ra[8 + 2], Fr::from_u64(1));
-    assert_eq!(rd_wa[4], Fr::from_u64(1));
-    assert_eq!(rd_wa[8 + 1], Fr::from_u64(1));
+    assert_eq!(&val[4..8], &[0, 5, 5, 5].map(Fp128::from_u64));
+    assert_eq!(&val[8..12], &[0, 0, 7, 7].map(Fp128::from_u64));
+    assert_eq!(rs1_ra[4 + 1], Fp128::from_u64(1));
+    assert_eq!(rs2_ra[8 + 2], Fp128::from_u64(1));
+    assert_eq!(rd_wa[4], Fp128::from_u64(1));
+    assert_eq!(rd_wa[8 + 1], Fp128::from_u64(1));
     Ok(())
 }
 
@@ -595,16 +598,16 @@ fn ram_val_final_virtual_view_materializes_final_memory_and_public_io() -> Resul
 
     let val_final = materialized_virtual_view(&witness, JoltVirtualPolynomial::RamValFinal)?;
     assert_eq!(val_final.len(), 64);
-    assert_eq!(val_final[0], Fr::from_u64(0x11));
-    assert_eq!(val_final[1], Fr::from_u64(0x22));
-    assert_eq!(val_final[2], Fr::from_u64(0x33));
-    assert_eq!(val_final[3], Fr::from_u64(0x5544));
+    assert_eq!(val_final[0], Fp128::from_u64(0x11));
+    assert_eq!(val_final[1], Fp128::from_u64(0x22));
+    assert_eq!(val_final[2], Fp128::from_u64(0x33));
+    assert_eq!(val_final[3], Fp128::from_u64(0x5544));
     // Words 4 to 7 are the I/O gap, from `io_end`.
-    assert_eq!(val_final[4], Fr::from_u64(0x8800));
-    assert_eq!(val_final[5], Fr::from_u64(0));
-    assert_eq!(val_final[16], Fr::from_u64(0x7766));
+    assert_eq!(val_final[4], Fp128::from_u64(0x8800));
+    assert_eq!(val_final[5], Fp128::from_u64(0));
+    assert_eq!(val_final[16], Fp128::from_u64(0x7766));
     // Word 33 is the first heap-padding word, at `heap_end`.
-    assert_eq!(val_final[33], Fr::from_u64(0x99));
+    assert_eq!(val_final[33], Fp128::from_u64(0x99));
     Ok(())
 }
 
@@ -648,7 +651,7 @@ fn assert_virtual_values(
     let expected = expected
         .iter()
         .copied()
-        .map(Fr::from_u64)
+        .map(Fp128::from_u64)
         .collect::<Vec<_>>();
     assert_eq!(actual.as_slice(), expected.as_slice());
     Ok(())
@@ -657,8 +660,8 @@ fn assert_virtual_values(
 fn materialized_virtual_view(
     witness: &TraceBackend,
     id: JoltVirtualPolynomial,
-) -> Result<Vec<Fr>, String> {
-    <TraceBackend as JoltWitnessOracle<Fr>>::oracle_table(witness, JoltPolynomialId::Virtual(id))
+) -> Result<Vec<Fp128>, String> {
+    <TraceBackend as JoltWitnessOracle<Fp128>>::oracle_table(witness, JoltPolynomialId::Virtual(id))
         .map_err(|error| error.to_string())
 }
 
@@ -704,7 +707,7 @@ fn rd_inc_materializes_register_write_deltas_and_padding() {
     let witness = TraceBackend::new(config().with_log_t(2), inputs);
     assert_eq!(
         committed_table(&witness, JoltCommittedPolynomial::RdInc),
-        Ok([-6, 9, 0, 0].map(Fr::from_i128).to_vec())
+        Ok([-6, 9, 0, 0].map(Fp128::from_i128).to_vec())
     );
 }
 
@@ -763,7 +766,7 @@ fn ram_inc_materializes_write_deltas_only() {
     let witness = TraceBackend::new(config().with_log_t(2), inputs);
     assert_eq!(
         committed_table(&witness, JoltCommittedPolynomial::RamInc),
-        Ok([7, 0, 0, 0].map(Fr::from_i128).to_vec())
+        Ok([7, 0, 0, 0].map(Fp128::from_i128).to_vec())
     );
 }
 
@@ -908,14 +911,16 @@ fn advice_packs_device_bytes_as_little_endian_words() {
     assert_eq!(
         committed_table(&witness, JoltCommittedPolynomial::TrustedAdvice),
         Ok([0x0807_0605_0403_0201, 0x0a09, 0, 0, 0, 0, 0, 0]
-            .map(Fr::from_u64)
+            .map(Fp128::from_u64)
             .to_vec())
     );
 
     let untrusted = committed_table(&witness, JoltCommittedPolynomial::UntrustedAdvice).unwrap();
     assert_eq!(untrusted.len(), 16);
-    assert_eq!(untrusted[0], Fr::from_u64(0xbbaa));
-    assert!(untrusted[1..].iter().all(|word| *word == Fr::from_u64(0)));
+    assert_eq!(untrusted[0], Fp128::from_u64(0xbbaa));
+    assert!(untrusted[1..]
+        .iter()
+        .all(|word| *word == Fp128::from_u64(0)));
 }
 
 #[test]
@@ -961,7 +966,7 @@ fn excluded_ids_report_their_classification() {
     let assert_reason = |id: JoltPolynomialId, reason: &'static str| {
         for result in [
             witness.metadata().shape(id).map(|_| ()),
-            <TraceBackend as JoltWitnessOracle<Fr>>::oracle_table(&witness, id).map(|_| ()),
+            <TraceBackend as JoltWitnessOracle<Fp128>>::oracle_table(&witness, id).map(|_| ()),
         ] {
             assert_eq!(
                 result,
@@ -1001,39 +1006,42 @@ fn excluded_ids_report_their_classification() {
 
 /// The dense-grid capacity formula: in-range shapes pass through, the
 /// profiling-scale shape that used to abort the process (`ram_K = 4096`,
-/// `log_T = 22`, 32-byte field: a 2^39-byte request) is refused with an
+/// `log_T = 22`, 16-byte field: a 2^38-byte request) is refused with an
 /// actionable error, and the element/byte products refuse on overflow
 /// instead of wrapping.
 #[test]
 fn dense_grid_len_is_capped_and_overflow_checked() {
-    assert_eq!(checked_dense_grid_len::<Fr>(4096, 1 << 10), Ok(4096 << 10));
-    let max_elements = MAX_DENSE_GRID_BYTES / core::mem::size_of::<Fr>();
     assert_eq!(
-        checked_dense_grid_len::<Fr>(max_elements, 1),
+        checked_dense_grid_len::<Fp128>(4096, 1 << 10),
+        Ok(4096 << 10)
+    );
+    let max_elements = MAX_DENSE_GRID_BYTES / core::mem::size_of::<Fp128>();
+    assert_eq!(
+        checked_dense_grid_len::<Fp128>(max_elements, 1),
         Ok(max_elements)
     );
     assert!(matches!(
-        checked_dense_grid_len::<Fr>(max_elements + 1, 1),
+        checked_dense_grid_len::<Fp128>(max_elements + 1, 1),
         Err(WitnessError::InvalidDimensions { .. })
     ));
 
-    let refused = checked_dense_grid_len::<Fr>(4096, 1 << 22).unwrap_err();
+    let refused = checked_dense_grid_len::<Fp128>(4096, 1 << 22).unwrap_err();
     let reason = match refused {
         WitnessError::InvalidDimensions { reason, .. } => reason,
         other => format!("expected InvalidDimensions, got {other:?}"),
     };
     if usize::BITS >= 64 {
-        assert!(reason.contains(&(1_u64 << 39).to_string()), "{reason}");
+        assert!(reason.contains(&(1_u64 << 38).to_string()), "{reason}");
     } else {
         assert!(reason.contains("overflows"), "{reason}");
     }
 
     assert!(matches!(
-        checked_dense_grid_len::<Fr>(usize::MAX, 2),
+        checked_dense_grid_len::<Fp128>(usize::MAX, 2),
         Err(WitnessError::InvalidDimensions { .. })
     ));
     assert!(matches!(
-        checked_dense_grid_len::<Fr>(usize::MAX / 8, 1),
+        checked_dense_grid_len::<Fp128>(usize::MAX / 8, 1),
         Err(WitnessError::InvalidDimensions { .. })
     ));
 }
@@ -1055,7 +1063,7 @@ fn witness_metadata_serves_shapes_and_rejects_data_queries() {
         .unwrap()
         .contains(&JoltCommittedPolynomial::RdInc));
     assert!(matches!(
-        JoltWitnessOracle::<Fr>::oracle_table(&metadata, id),
+        JoltWitnessOracle::<Fp128>::oracle_table(&metadata, id),
         Err(WitnessError::UnavailableView { .. })
     ));
     assert!(metadata.random_access().is_none());

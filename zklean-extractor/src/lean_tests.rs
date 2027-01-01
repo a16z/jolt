@@ -1,4 +1,4 @@
-use jolt_field::{Field, Fr};
+use jolt_field::{Field, Prime128Offset6A23801F};
 use rand_core::RngCore;
 
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
     util::indent,
 };
 
-type TestField = Fr;
+type TestField = Prime128Offset6A23801F;
 
 #[derive(Debug, Clone)]
 pub struct ZkLeanLookupTableTest<const XLEN: usize> {
@@ -42,7 +42,7 @@ impl<const XLEN: usize> ZkLeanTests<XLEN> {
     }
 
     fn zklean_imports(&self) -> Vec<String> {
-        vec![String::from("ArkLib"), String::from("Jolt.LookupTables")]
+        vec![String::from("Fp128"), String::from("Jolt.LookupTables")]
     }
 
     fn zklean_pretty_print(
@@ -56,7 +56,7 @@ impl<const XLEN: usize> ZkLeanTests<XLEN> {
         writeln!(f, "set_option maxHeartbeats {lean_max_heartbeats}")?;
         writeln!(f)?;
 
-        writeln!(f, "abbrev TestField := BN254.ScalarField")?;
+        writeln!(f, "abbrev TestField := Fp128.ScalarField")?;
         writeln!(f)?;
 
         let num_variables = 2 * XLEN;

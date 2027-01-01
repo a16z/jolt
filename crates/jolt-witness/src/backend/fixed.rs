@@ -167,7 +167,7 @@ impl<F: JoltField> JoltWitnessOracle<F> for FixedBackend<F> {
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
     use jolt_claims::protocols::jolt::JoltVirtualPolynomial;
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
 
     use super::*;
     use crate::PolynomialEncoding;
@@ -176,21 +176,21 @@ mod tests {
     fn serves_inserted_columns_and_rejects_unknown_ids() {
         let mut backend = FixedBackend::new();
         let id = JoltPolynomialId::Virtual(JoltVirtualPolynomial::LookupOutput);
-        let values: Vec<Fr> = (0..4).map(Fr::from_u64).collect();
+        let values: Vec<Fp128> = (0..4).map(Fp128::from_u64).collect();
         backend
             .insert(id, Shape::new(2, PolynomialEncoding::Dense), values.clone())
             .unwrap();
 
         assert_eq!(
-            JoltWitnessOracle::<Fr>::shape(&backend, id).unwrap(),
+            JoltWitnessOracle::<Fp128>::shape(&backend, id).unwrap(),
             Shape::new(2, PolynomialEncoding::Dense)
         );
         assert_eq!(
-            JoltWitnessOracle::<Fr>::oracle_table(&backend, id).unwrap(),
+            JoltWitnessOracle::<Fp128>::oracle_table(&backend, id).unwrap(),
             values
         );
         assert_eq!(
-            JoltWitnessOracle::<Fr>::shape(
+            JoltWitnessOracle::<Fp128>::shape(
                 &backend,
                 JoltPolynomialId::Virtual(JoltVirtualPolynomial::PC)
             ),
@@ -200,13 +200,13 @@ mod tests {
 
     #[test]
     fn insert_rejects_shape_mismatch() {
-        let mut backend = FixedBackend::<Fr>::new();
+        let mut backend = FixedBackend::<Fp128>::new();
         let id = JoltPolynomialId::Virtual(JoltVirtualPolynomial::LookupOutput);
         assert!(matches!(
             backend.insert(
                 id,
                 Shape::new(2, PolynomialEncoding::Dense),
-                vec![Fr::from_u64(1)]
+                vec![Fp128::from_u64(1)]
             ),
             Err(WitnessError::InvalidDimensions { .. })
         ));
