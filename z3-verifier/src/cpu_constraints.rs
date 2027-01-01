@@ -420,7 +420,9 @@ fn do_test(name: &str, instr: &Instruction) {
     solver_params.set_u32("random_seed", Z3_RANDOM_SEED);
 
     let mut solver = Solver::new();
-    solver.set_params(&solver_params);
+    solver
+        .set_params(&solver_params)
+        .expect("valid Z3 solver parameters");
 
     let r1 = JoltState::new("r1".to_string());
     r1.add_constraints(&mut solver);

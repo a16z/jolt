@@ -691,7 +691,9 @@ fn test_correctness<I: RISCVInstruction + RISCVTrace>(
     solver_params.set_u32("random_seed", Z3_RANDOM_SEED);
 
     let mut solver = Solver::new();
-    solver.set_params(&solver_params);
+    solver
+        .set_params(&solver_params)
+        .expect("valid Z3 solver parameters");
     let allocator = VirtualRegisterAllocator::default();
     let bv_bits = verifier_bv_bits();
     let mut cpu = SymbolicCpu::new("cpu1", bv_bits);
@@ -763,7 +765,9 @@ fn test_consistency(instr: &Instruction) {
     solver_params.set_u32("random_seed", Z3_RANDOM_SEED);
 
     let mut solver = Solver::new();
-    solver.set_params(&solver_params);
+    solver
+        .set_params(&solver_params)
+        .expect("valid Z3 solver parameters");
     let allocator = VirtualRegisterAllocator::default();
     let bv_bits = verifier_bv_bits();
     let (mut cpu1, mut cpu2) = (
