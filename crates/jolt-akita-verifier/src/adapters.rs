@@ -235,10 +235,11 @@ mod setup_prefix_bytes {
     use akita_serialization::{AkitaDeserialize, AkitaSerialize, Compress};
     use serde::de::Error as _;
     use serde::ser::Error as _;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use serde_bytes::{ByteBuf, Bytes};
+    use serde::{Deserializer, Serialize, Serializer};
+    use serde_bytes::Bytes;
 
     use super::AkitaSetupPrefixes;
+    use crate::byte_string;
 
     #[expect(
         clippy::ref_option,
@@ -264,7 +265,7 @@ mod setup_prefix_bytes {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<AkitaSetupPrefixes>, D::Error> {
-        Option::<ByteBuf>::deserialize(deserializer)?
+        byte_string::deserialize_option(deserializer)?
             .map(|bytes| {
                 AkitaSetupPrefixes::deserialize_uncompressed_exact(&bytes, &())
                     .map_err(D::Error::custom)
@@ -732,9 +733,7 @@ pub struct AkitaCommitment {
     /// deserialization context [`akita_types::Commitment`] requires.
     #[doc(hidden)]
     pub backend_coeff_len: usize,
-    // `serde_bytes` on byte payloads decodes them as one copy; bincode
-    // otherwise walks a `Vec<u8>` element by element, ~27 guest cycles per byte.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::byte_string")]
     #[doc(hidden)]
     pub serialized_backend_bytes: Vec<u8>,
 }
@@ -843,7 +842,7 @@ pub struct AkitaBatchProof {
     /// Akita's argument on the standalone paths. Empty for Jolt's trace batch,
     /// whose argument is in Jolt's argument string; its verifier rejects a
     /// non-empty body.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::byte_string")]
     #[doc(hidden)]
     pub backend_proof: Vec<u8>,
 }

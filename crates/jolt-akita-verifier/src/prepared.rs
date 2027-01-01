@@ -24,8 +24,9 @@ use akita_types::AkitaExpandedSetup;
 use akita_verifier::{build_riscv64_terminal_ntt_cache, TrustedTerminalCache};
 use jolt_openings::OpeningsError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_bytes::{ByteBuf, Bytes};
+use serde_bytes::Bytes;
 
+use crate::byte_string;
 use crate::one_hot_family::with_one_hot_family;
 use crate::AkitaBatchProof;
 
@@ -42,9 +43,7 @@ use crate::adapters::{
 /// ([`AkitaVerifierSetup::attach_prepared_payloads`]), so multi-megabyte
 /// payloads are never copied out of the setup record.
 ///
-/// Serialized as an optional byte string, absent when detached. Bincode would
-/// otherwise decode a `Vec<u8>` element by element, at roughly 27 guest cycles
-/// per byte.
+/// Serialized as an optional [`byte_string`], absent when detached.
 ///
 /// The backend key and terminal cache are used unchecked, so they are taken
 /// only from payloads this process prepared or a guest attached. Inline copies
@@ -158,8 +157,7 @@ impl Serialize for PreparedBytes {
 
 impl<'de> Deserialize<'de> for PreparedBytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Option::<ByteBuf>::deserialize(deserializer)?
-            .map_or(Self::Detached, |bytes| Self::Decoded(bytes.into_vec())))
+        Ok(byte_string::deserialize_option(deserializer)?.map_or(Self::Detached, Self::Decoded))
     }
 }
 
@@ -423,22 +421,25 @@ mod wire_tests {
         reason = "wire fixtures assert decoding and exact byte boundaries"
     )]
     use super::*;
-    use crate::adapters::AkitaVerifierScheduleArtifacts;
+    use crate::adapters::{AkitaCommitment, AkitaVerifierScheduleArtifacts};
     use crate::AkitaChunkProfile;
+    use bincode::error::DecodeError;
+    use serde::de::DeserializeOwned;
+
+    // Frozen transport fixture: small dimensions, digest [3; 32], K16,
+    // OneHot catalog Some(b"abc"), no prepared verifier, no setup-prefix
+    // commitments. Catalog validity is checked by the backend separately
+    // from this wire-format contract.
+    const FROZEN_SETUP_BYTES: &[u8] = &[
+        2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 0,
+    ];
 
     #[test]
     fn current_setup_encoding_decodes_with_optional_payloads() {
-        // Frozen transport fixture: small dimensions, digest [3; 32], K16,
-        // OneHot catalog Some(b"abc"), no prepared verifier, no setup-prefix
-        // commitments. Catalog validity is checked by the backend separately
-        // from this wire-format contract.
-        const BYTES: &[u8] = &[
-            2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 0,
-        ];
         let config = bincode::config::standard();
         let (setup, consumed): (AkitaVerifierSetup, _) =
-            bincode::serde::decode_from_slice(BYTES, config).unwrap();
+            bincode::serde::decode_from_slice(FROZEN_SETUP_BYTES, config).unwrap();
         let mut expected = AkitaVerifierSetup {
             max_num_vars: 2,
             max_num_polys_per_commitment_group: 1,
@@ -454,19 +455,19 @@ mod wire_tests {
             setup_prefixes: None,
             backend_cache: Default::default(),
         };
-        assert_eq!(consumed, BYTES.len());
+        assert_eq!(consumed, FROZEN_SETUP_BYTES.len());
         assert_eq!(setup, expected);
         assert_eq!(
             bincode::serde::encode_to_vec(&setup, config).unwrap(),
-            BYTES
+            FROZEN_SETUP_BYTES
         );
         assert!(bincode::serde::decode_from_slice::<AkitaVerifierSetup, _>(
-            &BYTES[..BYTES.len() - 1],
+            &FROZEN_SETUP_BYTES[..FROZEN_SETUP_BYTES.len() - 1],
             config
         )
         .is_err());
 
-        let mut prepared_bytes = BYTES[..BYTES.len() - 2].to_vec();
+        let mut prepared_bytes = FROZEN_SETUP_BYTES[..FROZEN_SETUP_BYTES.len() - 2].to_vec();
         prepared_bytes.extend_from_slice(&[1, 1]); // Some, OneHot
         prepared_bytes.extend_from_slice(&[4; 32]);
         prepared_bytes.extend_from_slice(&[0, 1, 1, 9, 0]); // None, Some([9]), None
@@ -487,5 +488,33 @@ mod wire_tests {
             prepared_bytes
         );
         assert!(setup.prepared.unwrap().catalog.trusted_bytes().is_err());
+    }
+
+    /// Regression: these inputs made the host decoder allocate the announced
+    /// length, which aborted it at 2^46 bytes and panicked it at `u64::MAX`.
+    #[test]
+    fn payload_length_beyond_the_input_is_an_error() {
+        fn rejects<T: DeserializeOwned>(fields_before_length: &[u8]) {
+            let config = bincode::config::standard();
+            for announced in [1u64 << 31, 1 << 46, u64::MAX] {
+                let mut input = fields_before_length.to_vec();
+                input.extend(bincode::serde::encode_to_vec(announced, config).unwrap());
+                // Only the payload read reports the announced length as missing.
+                assert!(matches!(
+                    bincode::serde::decode_from_slice::<T, _>(&input, config),
+                    Err(DecodeError::UnexpectedEnd { additional })
+                        if u64::try_from(additional) == Ok(announced)
+                ));
+            }
+        }
+        // Flavor, layout digest and four zero counts.
+        rejects::<AkitaCommitment>(&[0; 37]);
+        rejects::<AkitaBatchProof>(&[0; SCHEDULE_SELECTION_BYTES]);
+        // The `Some` tag.
+        rejects::<PreparedBytes>(&[1]);
+        // Valid AkitaVerifierSetup prefix with `setup_prefixes: Some(...)`.
+        let mut setup_with_prefixes = FROZEN_SETUP_BYTES[..FROZEN_SETUP_BYTES.len() - 1].to_vec();
+        setup_with_prefixes.push(1);
+        rejects::<AkitaVerifierSetup>(&setup_with_prefixes);
     }
 }
