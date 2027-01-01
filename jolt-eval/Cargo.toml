@@ -18,7 +18,6 @@ jolt-transcript = { workspace = true, features = [
   "bn254",
   "transcript-blake2b",
   "transcript-keccak",
-  "transcript-poseidon",
 ] }
 spongefish = { workspace = true }
 common = { workspace = true, features = ["std"] }

@@ -1,5 +1,11 @@
 //! Dory polynomial commitment scheme implementation for the Jolt zkVM.
 //!
+//! **Deprecated:** `jolt-dory` is deprecated and scheduled for removal in
+//! [a16z/jolt#2675](https://github.com/a16z/jolt/issues/2675). Use
+//! `jolt-akita` for clear (non-ZK) commitments and openings; `jolt-akita`
+//! does not expose a hiding/ZK opening API yet (tracked under
+//! [Whiteout](https://github.com/a16z/jolt/pull/2657)).
+//!
 //! Wraps the [Dory](https://eprint.iacr.org/2020/1274) polynomial commitment
 //! scheme with transparent setup, logarithmic proof size, and logarithmic
 //! verification. Supports streaming commitment and additive homomorphism for

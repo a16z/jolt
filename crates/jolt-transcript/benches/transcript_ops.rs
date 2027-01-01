@@ -8,8 +8,7 @@ use criterion::{
 };
 use jolt_field::Fr;
 use jolt_transcript::{
-    protocol_tag, prover_transcript, Blake2b512, FieldTranscript, Keccak, PoseidonSponge,
-    ProverState, Transcript,
+    protocol_tag, prover_transcript, Blake2b512, FieldTranscript, Keccak, ProverState, Transcript,
 };
 use spongefish::{DuplexSpongeInit, DuplexSpongeInterface};
 
@@ -45,7 +44,6 @@ fn bench_append_bytes(c: &mut Criterion) {
     for (label, data) in [("32B", &data_32[..]), ("256B", &data_256[..])] {
         bench_append_bytes_with::<Blake2b512>(&mut group, "Blake2b", label, data);
         bench_append_bytes_with::<Keccak>(&mut group, "Keccak", label, data);
-        bench_append_bytes_with::<PoseidonSponge>(&mut group, "Poseidon", label, data);
     }
     group.finish();
 }

@@ -479,7 +479,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -760,7 +760,7 @@ dependencies = [
  "rand_core",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1168,7 +1168,7 @@ dependencies = [
  "rayon",
  "serde",
  "spongefish",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1177,7 +1177,7 @@ version = "0.1.0"
 dependencies = [
  "jolt-algebra",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1197,7 +1197,7 @@ dependencies = [
  "jolt-utils",
  "serde",
  "sha3",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1323,7 +1323,7 @@ dependencies = [
  "jolt-riscv",
  "serde",
  "serde_json",
- "thiserror 2.0.18",
+ "thiserror",
  "tracer",
  "tracing",
 ]
@@ -1385,7 +1385,7 @@ dependencies = [
  "jolt-witness",
  "libc",
  "rayon",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1418,7 +1418,7 @@ dependencies = [
  "jolt-transcript",
  "serde",
  "spongefish",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1460,7 +1460,7 @@ dependencies = [
  "rand_core",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1474,7 +1474,7 @@ dependencies = [
  "object 0.41.0",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1499,7 +1499,7 @@ dependencies = [
  "jolt-zk",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1509,7 +1509,7 @@ version = "0.1.0"
 dependencies = [
  "jolt-field",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1519,7 +1519,7 @@ dependencies = [
  "ark-serialize",
  "serde",
  "strum",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1570,7 +1570,7 @@ dependencies = [
  "jolt-transcript",
  "rand_core",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1592,12 +1592,9 @@ dependencies = [
 name = "jolt-transcript"
 version = "0.1.0"
 dependencies = [
- "ark-bn254",
- "ark-ff",
  "blake2 0.11.0-rc.6",
  "getrandom 0.4.2",
  "jolt-field",
- "light-poseidon",
  "rand_core",
  "sha3",
  "shake",
@@ -1636,7 +1633,7 @@ dependencies = [
  "num-traits",
  "serde",
  "sha3",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1661,7 +1658,7 @@ dependencies = [
  "jolt-utils",
  "jolt-witness-derive",
  "rayon",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1691,7 +1688,7 @@ dependencies = [
  "rayon",
  "serde",
  "spongefish",
- "thiserror 2.0.18",
+ "thiserror",
  "zeroize",
 ]
 
@@ -1741,18 +1738,6 @@ checksum = "f12a681b7dd8ce12bff52488013ba614b869148d54dd79836ab85aafdd53f08d"
 dependencies = [
  "arbitrary",
  "cc",
-]
-
-[[package]]
-name = "light-poseidon"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47a1ccadd0bb5a32c196da536fd72c59183de24a055f6bf0513bf845fefab862"
-dependencies = [
- "ark-bn254",
- "ark-ff",
- "num-bigint",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2578,31 +2563,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4288b5bcbc7920c07a1149a35cf9590a2aa808e0bc1eafaade0b80947865fbc4"
 dependencies = [
- "thiserror-impl 2.0.18",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
+ "thiserror-impl",
 ]
 
 [[package]]
@@ -2648,7 +2613,7 @@ dependencies = [
  "serde_json",
  "strum",
  "strum_macros",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
 ]

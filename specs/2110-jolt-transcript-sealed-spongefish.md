@@ -88,8 +88,9 @@ Key abstractions:
    checked proof verifiers require `CheckedTranscript` (directly or via
    `VerifierTranscript` / `VerifierInit`). Symmetry is checked by the jolt-eval
    invariant `transcript_prover_verifier_consistency`
-   (`jolt-eval/src/invariant/transcript_symmetry.rs`), which uses all three
-   sponges, and end to end by every clear, ZK and Akita proof that verifies.
+   (`jolt-eval/src/invariant/transcript_symmetry.rs`), which uses both sponges
+   (Keccak and Blake2b512), and end to end by every clear, ZK and Akita proof
+   that verifies.
 2. **Positional, word-aligned framing.** No message carries a label. A
    message's position in the protocol schedule identifies it. Every absorb and
    every squeeze is a whole number of 8-byte words. The messages absorbed
@@ -134,9 +135,8 @@ Key abstractions:
      rejection sampling.
    - Binary fields decode bijectively.
    - Field challenges require a `UniformBytes` sponge: Keccak or Blake2b512.
-     `PoseidonSponge` squeezes BN254 scalars, which are not uniform bytes, so
-     a Poseidon transcript cannot draw field challenges. This is a compile
-     error, not a runtime check.
+     A transcript over any other sponge cannot draw field challenges; this is
+     a compile error, not a runtime check.
 7. **Proof-of-work bounds.**
    - Difficulty: `grind_bits_for_loss(L, |C|, λ)` returns the least `b ≤
      MAX_POW_BITS = 57` with `|C| · 2^b ≥ L · 2^λ`, computed with exact
@@ -165,8 +165,9 @@ Key abstractions:
   challenge. #2111 runs the opening in Jolt's sponge through
   `GroupBatchOpening` and `check_eof`, so the Akita opening proof is carried
   in the NARG string.
-- **A protocol Poseidon transcript.** `PoseidonSponge` is kept for symmetry
-  tests and absorb-only use. A native-`Fr` Poseidon sponge is #2113.
+- **A protocol Poseidon transcript.** #2678 removed the absorb-only
+  `PoseidonSponge`, and #2113 (a native-`Fr` Poseidon sponge) was closed as
+  superseded by #2675.
 - **Wire compatibility with earlier proofs.** Every challenge changes, and
   `PROTOCOL_ID` moves from v1 to v2.
 - **Parallel nonce search.** The search is sequential.
@@ -221,7 +222,7 @@ Crate tests (`crates/jolt-transcript`):
   and `u64` public nonces.
 - `tests/narg_eof_tests.rs`, `tests/native_traits_tests.rs`: EOF rejection,
   and divergence under distinct sessions or instances.
-- `tests/{keccak,blake2b,poseidon}_tests.rs`: per-sponge known vectors.
+- `tests/{keccak,blake2b}_tests.rs`: per-sponge known vectors.
 - `fuzz/`: `encoding_injectivity` and `transcript_determinism`.
 
 CI runs these in three configurations (`.github/workflows/rust.yml`):
@@ -230,7 +231,7 @@ CI runs these in three configurations (`.github/workflows/rust.yml`):
 Cross-crate gates:
 
 - **jolt-eval.** `transcript_prover_verifier_consistency` has one Test/RedTeam
-  invariant each for Blake2b512, Keccak and Poseidon, and a merged fuzz target
+  invariant each for Blake2b512 and Keccak, and a merged fuzz target
   in which the fuzzer picks the sponge. Each replays public messages, prover
   messages and challenges on both sides and asserts round trips and equal
   challenges. No other jolt-eval invariant changes.
@@ -267,7 +268,7 @@ caller (sumcheck, openings, Dory, HyperKZG, Akita, BlindFold, stages)
 provided methods ──► sealed::Sealed { absorb, squeeze, require }
    ▼
 spongefish::ProverState<H, Shake128>      spongefish::VerifierState<'_, H>
-   H ∈ { Keccak (default), Blake2b512, PoseidonSponge }
+   H ∈ { Keccak (default), Blake2b512 }
 ```
 
 - **Initialization.** `session_id()` is SHAKE128 of `PROTOCOL_ID`. The
@@ -360,9 +361,9 @@ Implemented in #2110. Follow-ups:
   - `StagePowNonces` is unconditional.
 - **#2111**: Akita's opening runs inside Jolt's sponge (`GroupBatchOpening`
   and `check_eof`), replacing the bridged nested session.
-- **#2113**: a width-5 native-`Fr` Poseidon sponge. The byte-based
-  `PoseidonSponge` kept here resists only about 2^127 hash calls, below the
-  2^128 target, so it is not a protocol sponge.
+- **#2113** (closed under #2675): a width-5 native-`Fr` Poseidon sponge;
+  superseded when Jolt deprecated BN254/ECC proving and #2678 removed the
+  byte-based `PoseidonSponge`.
 
 ## References
 
