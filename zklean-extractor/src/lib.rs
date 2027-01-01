@@ -23,7 +23,7 @@ pub mod ast_bundle;
 pub mod mle_ast;
 pub mod scalar_ops;
 
-pub use ast_bundle::{Assertion, AstBundle, AstCommitment, TargetField, WitnessType};
+pub use ast_bundle::{Assertion, AstBundle, AstCommitment, WitnessType};
 pub use mle_ast::{
     set_pending_commitment_chunks, set_pending_point_elements, take_pending_commitment_chunks,
     take_pending_point_elements,

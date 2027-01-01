@@ -1,16 +1,3 @@
-/-
-NOTE: This file is taken from
-https://github.com/Verified-zkEVM/ArkLib. We include it here
-because of a Lean4 version mismatch with ArkLib. Once that's
-resolved, we can remove this file.
--/
-
-/-
-Copyright (c) 2024 ArkLib Contributors. All rights reserved.
-Released under Apache 2.0 license as described in the file LICENSE.
-Authors: Quang Dao
--/
-
 import MathLib
 
 /-!

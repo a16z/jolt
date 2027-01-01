@@ -14,11 +14,8 @@ git = "https://github.com/GaloisInc/zk-lean.git"
 rev = "4ea5a19a9e935174917595fef433b72f268b39cd"
 subDir = "zkLean"
 
-# TODO: This is present only so we can define the Fp128 scalar field
-# (Prime128Offset6A23801F) without pulling in ArkLib. We can replace this
-# requirement with ArkLib once that's updated.
 [[lean_lib]]
-name = "ArkLib"
+name = "Fp128"
 [[require]]
 name = "mathlib"
 scope = "leanprover-community"

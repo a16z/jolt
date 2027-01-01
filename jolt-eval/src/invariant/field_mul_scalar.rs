@@ -42,9 +42,8 @@ impl Invariant for FieldMulScalarInvariant {
     }
 
     fn description(&self) -> String {
-        "The optimized JoltField::mul_{u64,i64,u128,i128} methods on Fp128 \
-         (Prime128Offset6A23801F) must produce the same result as the reference \
-         `self * Self::from_*(n)`."
+        "Ring::mul_{u64,i64,u128,i128} on Fp128 (Prime128Offset6A23801F) \
+         must produce the same result as self * Self::from_*(n)."
             .to_string()
     }
 

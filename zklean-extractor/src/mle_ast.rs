@@ -130,7 +130,7 @@ fn edge_for_root(root: NodeId) -> Edge {
 // AST nodes for Poseidon hash operations during verifier transpilation.
 //
 // Note: These are kept here (rather than a separate module) because they're used by
-// MleAst's own trait impls (from_bytes, serialize_with_mode) and form part of MleAst's
+// MleAst's own trait impls (`from_bytes_le_*`, `to_bytes_le`) and form part of MleAst's
 // field implementation machinery. Unlike scalar_ops/ast_bundle, they can't be
 // cleanly decoupled from MleAst without introducing circular dependencies.
 // =============================================================================
@@ -155,8 +155,8 @@ thread_local! {
     static PENDING_APPEND: RefCell<Option<MleAst>> = const { RefCell::new(None) };
 }
 
-/// Set a pending MleAst value that will be retrieved by PoseidonAstTranscript::append_scalar.
-/// Called by MleAst::serialize_with_mode.
+/// Set a pending MleAst value that will be retrieved by a symbolic transcript adapter.
+/// Called by `CanonicalBytes::to_bytes_le` for `MleAst`.
 pub fn set_pending_append(value: MleAst) {
     PENDING_APPEND.with(|cell| {
         *cell.borrow_mut() = Some(value);
@@ -173,8 +173,7 @@ thread_local! {
     static PENDING_COMMITMENT_CHUNKS: RefCell<Option<Vec<MleAst>>> = const { RefCell::new(None) };
 }
 
-/// Set pending commitment chunks for PoseidonAstTranscript::append_serializable.
-/// Called by AstCommitment::serialize_with_mode.
+/// Set pending commitment chunks for a symbolic transcript adapter.
 pub fn set_pending_commitment_chunks(chunks: Vec<MleAst>) {
     PENDING_COMMITMENT_CHUNKS.with(|cell| {
         *cell.borrow_mut() = Some(chunks);
@@ -182,7 +181,6 @@ pub fn set_pending_commitment_chunks(chunks: Vec<MleAst>) {
 }
 
 /// Take the pending commitment chunks (if any).
-/// Called by PoseidonAstTranscript::append_serializable to get the 12 MleAst chunks.
 pub fn take_pending_commitment_chunks() -> Option<Vec<MleAst>> {
     PENDING_COMMITMENT_CHUNKS.with(|cell| cell.borrow_mut().take())
 }
@@ -1133,14 +1131,10 @@ impl allocative::Allocative for MleAst {
     }
 }
 
-/// Converts `[u64; N]` to a scalar constant. For N > 4, only the first 4 limbs
-/// are used; MleAst models `Fp128` scalar expressions.
-impl<const N: usize> From<[u64; N]> for MleAst {
-    fn from(value: [u64; N]) -> Self {
-        let mut limbs = [0u64; 4];
-        let copy_len = N.min(4);
-        limbs[..copy_len].copy_from_slice(&value[..copy_len]);
-        Self::new_scalar(limbs)
+impl MleAst {
+    fn from_fp128(value: Prime128Offset6A23801F) -> Self {
+        let [lo, hi] = value.to_limbs();
+        Self::new_scalar([lo, hi, 0, 0])
     }
 }
 
@@ -1168,24 +1162,15 @@ impl Ring for MleAst {
     }
 
     fn from_i64(n: i64) -> Self {
-        let value = Prime128Offset6A23801F::from_i64(n)
-            .to_u128_checked()
-            .expect("Fp128 fits in u128");
-        Self::new_scalar([value as u64, (value >> 64) as u64, 0, 0])
+        Self::from_fp128(Prime128Offset6A23801F::from_i64(n))
     }
 
     fn from_u128(n: u128) -> Self {
-        let value = Prime128Offset6A23801F::from_u128(n)
-            .to_u128_checked()
-            .expect("Fp128 fits in u128");
-        Self::new_scalar([value as u64, (value >> 64) as u64, 0, 0])
+        Self::from_fp128(Prime128Offset6A23801F::from_u128(n))
     }
 
     fn from_i128(n: i128) -> Self {
-        let value = Prime128Offset6A23801F::from_i128(n)
-            .to_u128_checked()
-            .expect("Fp128 fits in u128");
-        Self::new_scalar([value as u64, (value >> 64) as u64, 0, 0])
+        Self::from_fp128(Prime128Offset6A23801F::from_i128(n))
     }
 }
 
@@ -1233,10 +1218,7 @@ impl CanonicalEncoding for MleAst {
             return challenge;
         }
 
-        let value = Prime128Offset6A23801F::from_bytes_le_reduced(bytes)
-            .to_u128_checked()
-            .expect("Fp128 fits in u128");
-        Self::new_scalar([value as u64, (value >> 64) as u64, 0, 0])
+        Self::from_fp128(Prime128Offset6A23801F::from_bytes_le_reduced(bytes))
     }
 
     fn from_bytes_le_checked(bytes: &[u8]) -> Option<Self> {
@@ -1244,10 +1226,7 @@ impl CanonicalEncoding for MleAst {
             return Some(challenge);
         }
 
-        let value = Prime128Offset6A23801F::from_bytes_le_checked(bytes)?
-            .to_u128_checked()
-            .expect("Fp128 fits in u128");
-        Some(Self::new_scalar([value as u64, (value >> 64) as u64, 0, 0]))
+        Prime128Offset6A23801F::from_bytes_le_checked(bytes).map(Self::from_fp128)
     }
 
     fn to_u128_checked(&self) -> Option<u128> {
@@ -1258,17 +1237,11 @@ impl CanonicalEncoding for MleAst {
     }
 
     fn from_u128_checked(value: u128) -> Option<Self> {
-        let value = Prime128Offset6A23801F::from_u128_checked(value)?
-            .to_u128_checked()
-            .expect("Fp128 fits in u128");
-        Some(Self::new_scalar([value as u64, (value >> 64) as u64, 0, 0]))
+        Prime128Offset6A23801F::from_u128_checked(value).map(Self::from_fp128)
     }
 
     fn from_u128_reduced(value: u128) -> Self {
-        let value = Prime128Offset6A23801F::from_u128_reduced(value)
-            .to_u128_checked()
-            .expect("Fp128 fits in u128");
-        Self::new_scalar([value as u64, (value >> 64) as u64, 0, 0])
+        Self::from_fp128(Prime128Offset6A23801F::from_u128_reduced(value))
     }
 
     fn num_bits(&self) -> u32 {
@@ -1285,7 +1258,7 @@ impl WithAccumulator for MleAst {
     type SignedProductAccumulator = NaiveAccumulator<Self>;
 }
 
-pub use crate::ast_bundle::{Assertion, AstBundle, AstCommitment, TargetField, WitnessType};
+pub use crate::ast_bundle::{Assertion, AstBundle, AstCommitment, WitnessType};
 
 #[cfg(test)]
 mod tests {

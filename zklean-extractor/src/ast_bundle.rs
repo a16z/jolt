@@ -7,11 +7,10 @@
 
 use jolt_field::{CanonicalBytes, Zero};
 use serde::{Deserialize, Serialize};
-use spongefish::Encoding;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::mle_ast::{node_arena, set_pending_commitment_chunks, Edge, MleAst, Node, NodeId};
+use crate::mle_ast::{node_arena, Edge, MleAst, Node, NodeId};
 
 /// The witness type for an input variable.
 ///
@@ -31,36 +30,6 @@ pub enum WitnessType {
     ProofData,
 }
 
-/// The target field for code generation.
-///
-/// This discriminator tells the transpilation pipeline which field a variable
-/// belongs to, so codegen can emit the appropriate code (native vs emulated).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum TargetField {
-    /// Default `Fp128` scalar field (`Prime128Offset6A23801F`). Native in circuit.
-    /// Modulus: `2^128 - 0x6a23801f = 340282366920938463463374607429987500001`
-    #[default]
-    Fp128,
-}
-
-impl TargetField {
-    /// Human-readable name for error messages and debugging.
-    #[inline]
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::Fp128 => "Fp128 (Prime128Offset6A23801F)",
-        }
-    }
-
-    /// Whether this field requires non-native (emulated) arithmetic.
-    #[inline]
-    pub const fn is_non_native(&self) -> bool {
-        match self {
-            Self::Fp128 => false,
-        }
-    }
-}
-
 /// Describes an input variable in the AST.
 /// Maps `Var(i)` to its semantic meaning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,10 +40,6 @@ pub struct InputVar {
     pub name: String,
     /// Whether this is a public statement or proof data.
     pub witness_type: WitnessType,
-    /// The target field for this variable.
-    /// Defaults to `Fp128` for backward compatibility with existing serialized bundles.
-    #[serde(default)]
-    pub target_field: TargetField,
 }
 
 /// What assertion a constraint represents.
@@ -164,54 +129,13 @@ impl AstBundle {
         }
     }
 
-    /// Add an input variable description with the default target field (`Fp128`).
+    /// Add an input variable description.
     pub fn add_input(&mut self, index: u16, name: impl Into<String>, witness_type: WitnessType) {
-        self.add_input_with_field(index, name, witness_type, TargetField::default())
-    }
-
-    /// Add an input variable description with explicit target field.
-    ///
-    /// Use this when the variable's field differs from the default (native) field.
-    ///
-    /// # Arguments
-    /// * `index`: Variable index matching `Atom::Var(index)`
-    /// * `name`: Human-readable name for codegen
-    /// * `witness_type`: Public statement or proof data
-    /// * `target_field`: Which field this variable belongs to
-    pub fn add_input_with_field(
-        &mut self,
-        index: u16,
-        name: impl Into<String>,
-        witness_type: WitnessType,
-        target_field: TargetField,
-    ) {
         self.inputs.push(InputVar {
             index,
             name: name.into(),
             witness_type,
-            target_field,
         });
-    }
-
-    /// Iterate over inputs for a specific target field.
-    ///
-    /// Useful for codegen to separate native vs non-native variables.
-    pub fn inputs_for_field(&self, target_field: TargetField) -> impl Iterator<Item = &InputVar> {
-        self.inputs
-            .iter()
-            .filter(move |i| i.target_field == target_field)
-    }
-
-    /// Check if any inputs use the specified target field.
-    pub fn has_inputs_for_field(&self, field: TargetField) -> bool {
-        self.inputs.iter().any(|i| i.target_field == field)
-    }
-
-    pub fn count_inputs_for_field(&self, field: TargetField) -> usize {
-        self.inputs
-            .iter()
-            .filter(|i| i.target_field == field)
-            .count()
     }
 
     pub fn add_constraint_eq_zero(&mut self, name: impl Into<String>, root: NodeId) {
@@ -555,9 +479,6 @@ impl Default for AstBundle {
 /// Wrapper type for a commitment represented as MleAst chunks.
 ///
 /// For symbolic execution, we represent each chunk as an MleAst variable.
-/// When `AstCommitment` is encoded via `spongefish::Encoding`, it stores the
-/// chunks in the `PENDING_COMMITMENT_CHUNKS` thread-local so a symbolic
-/// transcript adapter can retrieve them and perform chaining symbolically.
 #[derive(Clone, Debug)]
 pub struct AstCommitment {
     /// The MleAst chunks representing this commitment (one per `MleAst::NUM_BYTES` bytes).
@@ -570,7 +491,7 @@ const BYTES_PER_CHUNK: usize = MleAst::NUM_BYTES;
 impl AstCommitment {
     /// Create a new AstCommitment from chunks.
     ///
-    /// The number of chunks should match `ceil(serialized_size / MleAst::NUM_BYTES)`
+    /// The number of chunks should match `ceil(byte_len / MleAst::NUM_BYTES)`
     /// of the concrete commitment being symbolized.
     ///
     /// # Panics
@@ -590,17 +511,9 @@ impl AstCommitment {
     }
 }
 
-impl Encoding for AstCommitment {
-    fn encode(&self) -> impl AsRef<[u8]> {
-        set_pending_commitment_chunks(self.chunks.clone());
-        vec![0u8; self.serialized_byte_len()]
-    }
-}
-
 impl Default for AstCommitment {
     fn default() -> Self {
-        // Create a single zero chunk (minimal valid commitment).
-        // Real commitments will have chunk count derived from serialized_size().
+        // Minimal valid commitment holding a single zero chunk.
         Self {
             chunks: vec![MleAst::zero()],
         }
