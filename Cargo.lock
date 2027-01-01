@@ -7968,9 +7968,9 @@ dependencies = [
 
 [[package]]
 name = "z3"
-version = "0.21.1"
+version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83c8c28827f094697c982c88a730ef2511b5cb551f86f532a0bba2723178a37a"
+checksum = "4d0e9c3e7e5a45b3b8a990847d1c8e4dbc820d23d374abc427533bd83c3f2fcf"
 dependencies = [
  "log",
  "z3-sys",
@@ -7978,18 +7978,18 @@ dependencies = [
 
 [[package]]
 name = "z3-src"
-version = "501.0.1"
+version = "505.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2e57700cfcb9a61cfe1cf2fdf4df1977773e3a8994827f3e4d0bf93283301a4"
+checksum = "4f50d4d1b2f01641348c89a38b211311237be495da22c11f7df81ad64e4053a0"
 dependencies = [
  "cmake",
 ]
 
 [[package]]
 name = "z3-sys"
-version = "0.13.1"
+version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1343ed2cd33696498898195eb63613ef7891d9353bbc33ddc87d0292c6e3b1e6"
+checksum = "287a598f670122a43cfe263c0f6f0ff13888aa2c569801cd2177e41e6db159af"
 dependencies = [
  "pkg-config",
  "z3-src",
