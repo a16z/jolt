@@ -3,6 +3,7 @@
 //! Register plan (SysV callee-saved, so helper calls preserve them):
 //!   r12 = &mut GuestState        r13 = guest RAM plane host base
 //!   r14 = trace_len (row count)  r15 = jump table base
+//!   rbx = seed cursor (seed and replay)  rbp = row limit (pausable)
 //! Scratch: rax rcx rdx rsi rdi r8–r11 (no guest state lives in scratch).
 //! Guest registers live in the `GuestState::x` array — correctness first;
 //! register-pinning optimizations belong to the performance slice, guarded
@@ -14,7 +15,7 @@ pub mod emitter;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use common::constants::RAM_START_ADDRESS;
+use common::constants::{RAM_START_ADDRESS, REGISTER_COUNT};
 use dynasmrt::{x64::Assembler, AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi};
 use jolt_program::{
     execution::{JoltProgram, TraceError},
@@ -34,24 +35,22 @@ struct CompiledBody {
     jump_table: Vec<usize>,
 }
 
-/// A compiled program: the two code bodies the spec calls for (fast and
-/// record, emitted from the same templates) plus the shared advice-job table.
-///
-/// The bodies are separate assemblies rather than two entry points in one:
-/// branch targets are dynamic labels per guest address, and a branch in the
-/// record body must land on the record body's copy of its target.
+/// Each compiled body has its own branch targets, with a shared advice-job table.
 pub struct CompiledProgram {
     fast: CompiledBody,
-    record: CompiledBody,
+    seed: CompiledBody,
+    replay: CompiledBody,
     fast_pausable: CompiledBody,
     record_pausable: CompiledBody,
     /// Advice computations, one per group that needs them; generated code
-    /// passes indices into this table. Identical for both bodies (same rows,
+    /// passes indices into this table. Identical for every body (same rows,
     /// same order), so it is collected once.
     advice_jobs: Vec<AdviceJob>,
     pc_map: BytecodePCMapper,
     /// Plane offset one past the code region the generated stores guard.
     code_end: u64,
+    /// Pauses occur only between groups. Replay buffers need room for the last group.
+    pub(super) max_group_rows: usize,
 }
 
 impl CompiledProgram {
@@ -73,6 +72,17 @@ impl CompiledProgram {
         let rows = &program.expanded_bytecode;
         if rows.is_empty() {
             return Err(TraceError::Backend("program has no expanded bytecode"));
+        }
+        // Hand-assembled bytecode bypasses the expansion allocator. Generated
+        // register offsets must stay inside GuestState::x, before its pointers.
+        if rows.iter().any(|row| {
+            let operands = row.integer_operands();
+            [operands.rs1, operands.rs2, operands.rd]
+                .into_iter()
+                .flatten()
+                .any(|index| index >= REGISTER_COUNT)
+        }) {
+            return Err(TraceError::Backend("integer register index out of range"));
         }
         // VirtualPextSigned and VirtualPext use `pext` (PextSigned also
         // `popcnt`); refuse on CPUs without them rather than fault at run
@@ -99,25 +109,29 @@ impl CompiledProgram {
         let code_region = bytecode_code_region(rows, RAM_START_ADDRESS)
             .map_err(|_| TraceError::Backend("invalid source code region"))?;
 
-        // Four bodies: {execute, record} x {eager, pausable}. Compilation is
-        // ~10ms per body, so keeping the eager paths free of the chunk-boundary
-        // check is worth the duplication.
         let compile = |mode, pausable| {
             CompiledBody::compile(rows, &sources, emitters, &code_region, mode, pausable)
         };
         let (fast, advice_jobs) = compile(EmitMode::Fast, false)?;
-        let (record, _) = compile(EmitMode::Record, false)?;
+        let (seed, _) = compile(EmitMode::Seed, true)?;
+        let (replay, _) = compile(EmitMode::Replay, true)?;
         let (fast_pausable, _) = compile(EmitMode::Fast, true)?;
         let (record_pausable, _) = compile(EmitMode::Record, true)?;
 
         Ok(Self {
             fast,
-            record,
+            seed,
+            replay,
             fast_pausable,
             record_pausable,
             advice_jobs,
             pc_map,
             code_end: 8 * code_region.end as u64,
+            max_group_rows: rows
+                .chunk_by(|a, b| a.address == b.address)
+                .map(<[_]>::len)
+                .max()
+                .unwrap_or(1),
         })
     }
 
@@ -145,10 +159,12 @@ impl CompiledProgram {
         self.fast.run(state)
     }
 
-    /// Run the record body, filling the observation buffer described by
-    /// `GuestState::obs_cursor`/`obs_end`.
-    pub fn run_record(&self, state: &mut GuestState) -> Result<(), TraceError> {
-        self.record.run(state)
+    pub(super) fn run_seed(&self, state: &mut GuestState) -> Result<(), TraceError> {
+        self.seed.run(state)
+    }
+
+    pub(super) fn run_replay(&self, state: &mut GuestState) -> Result<(), TraceError> {
+        self.replay.run(state)
     }
 
     /// Run the pausable execute body: stops at the first group boundary at or
@@ -187,17 +203,29 @@ pub enum EmitMode {
     Fast,
     /// Additionally capture each row's dynamic values (see `Observation`).
     Record,
+    /// Log loads, replaced words and advice on the execution pass.
+    Seed,
+    /// Record with external values supplied by a completed seed window.
+    Replay,
+}
+
+impl EmitMode {
+    fn observes(self) -> bool {
+        matches!(self, Self::Record | Self::Replay)
+    }
+
+    fn uses_seed_log(self) -> bool {
+        matches!(self, Self::Seed | Self::Replay)
+    }
 }
 
 /// Emission context handed to a [`RowEmitter`](emitter::RowEmitter): the
 /// assembler plus the per-group state a row template may need.
 pub struct Emitter {
     pub mode: EmitMode,
-    /// Whether this body can pause at group boundaries. Only the chunked
-    /// paths need that; the eager paths must not pay a per-group check.
     pub pausable: bool,
     /// Index of the row being emitted into `expanded_bytecode`; recorded in
-    /// each observation so the reassembly pass can recover the static half.
+    /// each observation so `Observation::row` can recover the static half.
     pub row_index: usize,
     pub ops: Assembler,
     /// Advice jobs collected so far (index = the job id in generated code).
@@ -211,6 +239,7 @@ pub struct Emitter {
     /// consumed-slot count is patched in (see [`Self::finish_advice_group`]).
     current_advice_job: Option<usize>,
     labels: BTreeMap<u64, DynamicLabel>,
+    pause_stubs: Vec<(DynamicLabel, u64)>,
     group_offsets: Vec<(u64, AssemblyOffset)>,
     pub text_base: u64,
     pub text_span: u64,
@@ -258,7 +287,7 @@ impl CompiledBody {
         // SAFETY: `entry` points into the finalized (read+execute) buffer at
         // the prologue emitted by `compile`; the generated code only touches
         // the GuestState plane, the RAM plane it carries, the observation
-        // buffer, and the jump table, per the emitter's invariants.
+        // buffer, seed log and jump table, per the emitter's invariants.
         let f: extern "sysv64" fn(*mut GuestState, *const usize) =
             unsafe { core::mem::transmute(entry) };
         f(state, self.jump_table.as_ptr());
@@ -296,6 +325,7 @@ impl CompiledBody {
             advice_ready: false,
             current_advice_job: None,
             labels: BTreeMap::new(),
+            pause_stubs: Vec::new(),
             group_offsets: Vec::new(),
             text_base,
             text_span,
@@ -347,6 +377,7 @@ impl CompiledBody {
             emitter.emit_fallthrough(last, None);
         }
         emitter.emit_unmapped_target_stubs();
+        emitter.emit_pause_stubs();
         let stubs = emitter.emit_stubs();
 
         let group_offsets = core::mem::take(&mut emitter.group_offsets);

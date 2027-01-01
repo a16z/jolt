@@ -20,11 +20,9 @@
 //! and every absorb and squeeze is a whole number of eight-byte words
 //! ([`PROTOCOL_ID`] lists the layout).
 //!
-//! Three sponges are feature-gated: `transcript-keccak` (spongefish `Keccak`,
-//! the default), `transcript-blake2b` (spongefish `Blake2b512`) and
-//! `transcript-poseidon` (a Circom-compatible BN254 [`PoseidonSponge`]).
-//! Field challenges need uniform squeezed bytes ([`UniformBytes`]), which
-//! Poseidon does not give, so a Poseidon transcript cannot draw them.
+//! Two sponges are feature-gated: `transcript-keccak` (spongefish `Keccak`,
+//! the default) and `transcript-blake2b` (spongefish `Blake2b512`).
+//! Field challenges need uniform squeezed bytes ([`UniformBytes`]).
 
 #![deny(missing_docs)]
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
@@ -50,8 +48,6 @@ mod codec;
 mod coins;
 mod digest_hash;
 mod grind_bits;
-#[cfg(feature = "transcript-poseidon")]
-mod poseidon;
 mod pow;
 mod private;
 mod prover;
@@ -63,7 +59,7 @@ mod shape;
 mod transcript;
 mod verifier;
 
-pub use challenge::{ChallengeCodec, UniformBytes, MAX_CHALLENGE_BYTES};
+pub use challenge::{ChallengeBytes, ChallengeCodec, UniformBytes, MAX_CHALLENGE_BYTES};
 pub use claim_domain::{ClaimDomain, ClaimMismatch, ClearDomain};
 pub use codec::{protocol_tag, word_padding, BytesMsg, NargMessage, TAG_BYTES, WORD_BYTES};
 pub use digest_hash::{DigestHash, DigestHasher, DIGEST_HASH};
@@ -71,8 +67,6 @@ pub use grind_bits::{
     grind_bits_for_loss, require_no_pow, ChallengeSetSize, GrindBitsError, MAX_POW_BITS,
     SECURITY_BITS,
 };
-#[cfg(feature = "transcript-poseidon")]
-pub use poseidon::PoseidonSponge;
 pub use private::PrivateChannel;
 #[cfg(feature = "prover-coins")]
 pub use prover::{OwnedCoins, ProverCoins};

@@ -1,18 +1,20 @@
 //! Streaming instruction input virtualization: the eager kernel's rounds
-//! after a crossover, preceded by rounds that read the witness's resident
-//! rows in task-partitioned passes instead of materializing the eager
-//! kernel's first-bind state at `T/2` (five operand tables and the packed
-//! flag words). Round 0 evaluates native integer row pairs. Round `j ≥ 1`
+//! after a crossover, preceded by rounds an [`InstructionInputScanner`]
+//! serves without materializing the eager kernel's first-bind state at
+//! `T/2` (five operand tables and the packed flag words). The scanner picks
+//! the crossover round, whose scan also returns the tables the eager kernel
+//! binds from there.
+//!
+//! The CPU scanner reads the witness's resident rows in task-partitioned
+//! passes. Round 0 evaluates native integer row pairs. Round `j ≥ 1`
 //! contracts each column over the low and high halves of its
 //! `2^(j+1)`-cycle pairs with `eq(r_1..r_j, ·)` (LowToHigh binding gives
 //! `f^(j)(y) = Σ_b eq(r, b)·f(2^j·y + b)`). The first round whose tables fit
-//! the kernel's [`DenseCap`] fills them in the pass that yields its message,
-//! and the eager kernel binds them from there.
-//!
-//! The passes and the tables stop at the rows' constant suffix, as the eager
-//! kernel's do: a pass visits the pairs of the split-eq groups that hold a
-//! cycle before the suffix and weighs the later pairs once, and the eager
-//! kernel reads the suffix as its tail.
+//! the scanner's [`DenseCap`] fills them in the pass that yields its
+//! message. The CPU scanner's passes and tables stop at the rows' constant
+//! suffix, as the eager kernel's do: a pass visits the pairs of the split-eq
+//! groups that hold a cycle before the suffix and weighs the later pairs
+//! once, and the eager kernel reads the suffix as its tail.
 
 use jolt_claims::protocols::jolt::relations::instruction::InstructionInputOutputClaims;
 use jolt_field::JoltField;
@@ -36,7 +38,8 @@ use crate::optimized::support::{
     eq_round_error, try_par_sum_vecs, BundleStore, GruenRoundMessage, RoundChallenges,
 };
 use crate::{
-    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
+    KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
+    SumcheckKernelError,
 };
 
 const TERMS: usize = 3;
@@ -101,11 +104,47 @@ impl<F: JoltField> PrepareKernel<F, InstructionInput<F>> for StreamingInstructio
     }
 }
 
-/// The rounds before the crossover.
+#[doc(hidden)]
+pub trait InstructionInputScanner<F: JoltField>: Send + MaybeAllocative + 'static {
+    /// Return the constant and leading coefficients of the weighted quadratic,
+    /// and its value at one exactly when `need_one` is set. At crossover also
+    /// return the current columns.
+    ///
+    /// The scanner picks the crossover. The kernel calls `scan` once per
+    /// round, in round order, and not again once it has returned columns.
+    /// `challenges` holds every bound challenge, so a scanner that keeps
+    /// bound tables between calls needs only the last. `gruen` is the
+    /// kernel's split eq bound by exactly `challenges`, so a scanner may plan
+    /// every round's split-eq tables from the first call's `gruen`.
+    fn scan(
+        &self,
+        challenges: &[F],
+        gamma: F,
+        gruen: &GruenSplitEqPolynomial<F>,
+        need_one: bool,
+    ) -> Result<InstructionInputScan<F>, SumcheckKernelError<F>>;
+}
+
+#[doc(hidden)]
+pub struct InstructionInputScan<F> {
+    pub terms: [F; 2],
+    pub one: Option<F>,
+    pub dense: Option<InstructionInputTables<F>>,
+}
+
+#[doc(hidden)]
+pub struct InstructionInputTables<F> {
+    /// Interleaved flag and operand columns in output claim order:
+    /// equal-length prefixes, in cycle order, of the current round's
+    /// `2·|e_in|·|e_out|` entries. The kernel rejects longer or unequal
+    /// columns.
+    pub columns: [Vec<F>; NUM_TABLES],
+    /// The value of every entry past the prefix.
+    pub tail: [F; NUM_TABLES],
+}
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct StreamedRounds<F: JoltField> {
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma: F,
+struct CpuInputScanner<F> {
     /// The round whose pass fills the tables ([`crossover_round`]).
     dense_round: usize,
     /// Rows per callback of round 0's visit: a power of two of at least two
@@ -117,20 +156,27 @@ struct StreamedRounds<F: JoltField> {
     /// The suffix row's ten column values.
     #[cfg_attr(feature = "allocative", allocative(skip))]
     tail: [F; NUM_TABLES],
-    gruen: GruenSplitEqPolynomial<F>,
-    challenges: RoundChallenges<F>,
     rows: BundleStore<InstructionInputRow>,
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum Phase<F: JoltField> {
-    Streamed(StreamedRounds<F>),
+struct StreamedRounds<F: JoltField, S> {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    gamma: F,
+    gruen: GruenSplitEqPolynomial<F>,
+    challenges: RoundChallenges<F>,
+    scanner: S,
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum Phase<F: JoltField, S> {
+    Streamed(StreamedRounds<F, S>),
     Dense(OptimizedInstructionInputKernel<F>),
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub struct StreamingInstructionInputKernel<F: JoltField> {
-    phase: Phase<F>,
+struct StreamingInstructionInputKernel<F: JoltField, S> {
+    phase: Phase<F, S>,
 }
 
 impl InstructionInputRow {
@@ -153,21 +199,25 @@ impl InstructionInputRow {
     }
 }
 
-impl<F: JoltField> StreamedRounds<F> {
+impl<F: JoltField> CpuInputScanner<F> {
     /// Round 0's quadratic terms over native integer row pairs: the split-eq
     /// groups that hold a cycle before the constant suffix are visited, and
     /// the later pairs, each two suffix rows, are weighed once. A callback of
     /// at most `group` aligned rows lies in one `e_out` block and holds whole
     /// even/odd pairs ([`task_ranges`] starts every task on a group boundary).
-    fn native_q_terms(&self) -> Result<[F; TERMS], WitnessError> {
-        let e_out = self.gruen.e_out_current();
-        let e_in = self.gruen.e_in_current();
+    fn native_q_terms(
+        &self,
+        gamma: F,
+        gruen: &GruenSplitEqPolynomial<F>,
+    ) -> Result<[F; TERMS], WitnessError> {
+        let e_out = gruen.e_out_current();
+        let e_in = gruen.e_in_current();
         let group = 2 * e_in.len();
         let cycles = e_out.len() * group;
         let end = prefix_end(self.prefix_len, group, cycles);
         let ranges = task_ranges(end, group);
         let suffix = if end < cycles {
-            self.gruen.suffix_weight(end / 2) * operand_product(&self.tail, self.gamma)
+            gruen.suffix_weight(end / 2) * operand_product(&self.tail, gamma)
         } else {
             F::zero()
         };
@@ -186,7 +236,7 @@ impl<F: JoltField> StreamedRounds<F> {
                     {
                         sums.add(&pair[0], &pair[1], weight);
                     }
-                    let block = sums.finish(e_out[start / group], self.gamma);
+                    let block = sums.finish(e_out[start / group], gamma);
                     for (q, value) in q_terms.iter_mut().zip(block) {
                         *q += value;
                     }
@@ -206,14 +256,16 @@ impl<F: JoltField> StreamedRounds<F> {
     /// its quadratic terms in `pair_q_terms` order.
     fn round_pass(
         &self,
+        challenges: &[F],
+        gamma: F,
+        gruen: &GruenSplitEqPolynomial<F>,
         tables: Option<&mut [Vec<F>; NUM_TABLES]>,
     ) -> Result<[F; TERMS], WitnessError> {
-        let point: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
+        let point: Vec<F> = challenges.iter().rev().copied().collect();
         let weights = EqPolynomial::<F>::evals(&point, None);
-        let log_half = self.challenges.bound();
-        let gamma = self.gamma;
+        let log_half = challenges.len();
         gruen_pair_pass(
-            &self.gruen,
+            gruen,
             log_half + 1,
             // The cycle weights of a half sum to one, so both halves of a
             // pair past the prefix hold the suffix row's values.
@@ -243,15 +295,36 @@ impl<F: JoltField> StreamedRounds<F> {
             },
         )
     }
+}
 
-    /// The crossover round's pass, filling the ten tables with the entries
-    /// of the pairs it visits.
-    fn fill_tables(&self) -> Result<(Vec<Vec<F>>, [F; TERMS]), WitnessError> {
-        let mut tables: [Vec<F>; NUM_TABLES] = core::array::from_fn(|_| Vec::new());
-        let q_terms = self.round_pass(Some(&mut tables))?;
-        Ok((tables.into_iter().collect(), q_terms))
+impl<F: JoltField> InstructionInputScanner<F> for CpuInputScanner<F> {
+    fn scan(
+        &self,
+        challenges: &[F],
+        gamma: F,
+        gruen: &GruenSplitEqPolynomial<F>,
+        need_one: bool,
+    ) -> Result<InstructionInputScan<F>, SumcheckKernelError<F>> {
+        let mut columns =
+            (challenges.len() == self.dense_round).then(|| core::array::from_fn(|_| Vec::new()));
+        let [zero, leading, one] = if challenges.is_empty() && columns.is_none() {
+            self.native_q_terms(gamma, gruen)
+        } else {
+            self.round_pass(challenges, gamma, gruen, columns.as_mut())
+        }
+        .map_err(row_extraction_error)?;
+        Ok(InstructionInputScan {
+            terms: [zero, leading],
+            one: need_one.then_some(one),
+            dense: columns.map(|columns| InstructionInputTables {
+                columns,
+                tail: self.tail,
+            }),
+        })
     }
+}
 
+impl<F: JoltField, S> StreamedRounds<F, S> {
     /// The error of reading opening values before the crossover, which every
     /// round count of at least one reaches.
     fn not_dense(&self) -> SumcheckKernelError<F> {
@@ -264,7 +337,7 @@ impl<F: JoltField> StreamedRounds<F> {
     }
 }
 
-impl<F: JoltField> StreamingInstructionInputKernel<F> {
+impl<F: JoltField> StreamingInstructionInputKernel<F, CpuInputScanner<F>> {
     /// `cap` bounds the ten dense tables and `native_visit_rows` is the
     /// power-of-two row count of one callback of round 0's visit; production
     /// passes [`DENSE_CAP`] and [`VISIT_ROWS`]. `rows` span the
@@ -281,18 +354,41 @@ impl<F: JoltField> StreamingInstructionInputKernel<F> {
         let access = rows.access();
         let prefix_len = access.constant_suffix_start(cycles)?;
         let tail = access.row(cycles - 1)?.field_values();
-        Ok(Self {
+        let scanner = CpuInputScanner {
+            dense_round: crossover_round::<F>(rounds, cap),
+            native_visit_rows,
+            prefix_len,
+            tail,
+            rows,
+        };
+        Ok(Self::from_scanner(r_product, gamma, scanner))
+    }
+}
+
+impl StreamingInstructionInput {
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: InstructionInputScanner<F>>(
+        inputs: ProverInputs<'_, F, InstructionInput<F>>,
+        scanner: S,
+    ) -> Box<dyn SumcheckKernel<F, Relation = InstructionInput<F>>> {
+        Box::new(StreamingInstructionInputKernel::from_scanner(
+            inputs.relation.product_remainder_opening_point(),
+            inputs.challenges.gamma,
+            scanner,
+        ))
+    }
+}
+
+impl<F: JoltField, S: InstructionInputScanner<F>> StreamingInstructionInputKernel<F, S> {
+    fn from_scanner(r_product: &[F], gamma: F, scanner: S) -> Self {
+        Self {
             phase: Phase::Streamed(StreamedRounds {
                 gamma,
-                dense_round: crossover_round::<F>(rounds, cap),
-                native_visit_rows,
-                prefix_len,
-                tail,
                 gruen: GruenSplitEqPolynomial::new(r_product, BindingOrder::LowToHigh),
-                challenges: RoundChallenges::new(rounds),
-                rows,
+                challenges: RoundChallenges::new(r_product.len()),
+                scanner,
             }),
-        })
+        }
     }
 
     /// The current round's message. The crossover round hands its tables,
@@ -301,34 +397,48 @@ impl<F: JoltField> StreamingInstructionInputKernel<F> {
         &mut self,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         let streamed = match &mut self.phase {
-            Phase::Dense(kernel) => return kernel.message(round, previous_claim),
+            Phase::Dense(kernel) => return Ok(kernel.message(round, previous_claim)?),
             Phase::Streamed(streamed) => streamed,
         };
-        let bound = streamed.challenges.bound();
-        let (q_terms, tables) = if bound == streamed.dense_round {
-            let (tables, q_terms) = streamed.fill_tables().map_err(row_extraction_error)?;
-            (q_terms, Some(tables))
-        } else if bound == 0 {
-            let q_terms = streamed.native_q_terms().map_err(row_extraction_error)?;
-            (q_terms, None)
-        } else {
-            let q_terms = streamed.round_pass(None).map_err(row_extraction_error)?;
-            (q_terms, None)
-        };
-        let poly = streamed
+        let gruen = streamed
             .gruen
             .round()
-            .ok_or_else(|| eq_round_error(round))?
-            .checked_cubic(q_terms[0], q_terms[1], previous_claim, round, || q_terms[2])?;
-        if let Some(tables) = tables {
+            .ok_or_else(|| eq_round_error(round))?;
+        let need_one = gruen.linear_evals().1.is_zero();
+        let InstructionInputScan {
+            terms: [zero, leading],
+            one,
+            dense,
+        } = streamed.scanner.scan(
+            streamed.challenges.as_slice(),
+            streamed.gamma,
+            &streamed.gruen,
+            need_one,
+        )?;
+        let poly = gruen.checked_scanned_cubic(
+            zero,
+            leading,
+            one,
+            previous_claim,
+            round,
+            "instruction input scanner must return q(1) exactly for a singular hint",
+        )?;
+        if let Some(InstructionInputTables { columns, tail }) = dense {
+            let prefix_len = columns[0].len();
+            let rows = 2 * streamed.gruen.e_in_current_len() * streamed.gruen.e_out_current_len();
+            if prefix_len > rows || columns.iter().any(|column| column.len() != prefix_len) {
+                return Err(SumcheckKernelError::InvariantViolation {
+                    reason: "instruction input columns disagree with the round domain",
+                });
+            }
             self.phase = Phase::Dense(OptimizedInstructionInputKernel {
                 progress: streamed.challenges.progress(),
                 gamma: streamed.gamma,
-                prefix_len: tables[0].len(),
-                tail: streamed.tail,
-                state: InputState::Dense(tables),
+                prefix_len,
+                tail,
+                state: InputState::Dense(columns.into_iter().collect()),
                 gruen: streamed.gruen.clone(),
             });
         }
@@ -352,7 +462,9 @@ impl<F: JoltField> StreamingInstructionInputKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for StreamingInstructionInputKernel<F> {
+impl<F: JoltField, S: InstructionInputScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for StreamingInstructionInputKernel<F, S>
+{
     fn num_rounds(&self) -> usize {
         match &self.phase {
             Phase::Streamed(streamed) => streamed.challenges.total(),
@@ -365,19 +477,21 @@ impl<F: JoltField> ProveRounds<F> for StreamingInstructionInputKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
         self.message(round, previous_claim)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for StreamingInstructionInputKernel<F> {
+impl<F: JoltField, S: InstructionInputScanner<F>> SumcheckKernel<F>
+    for StreamingInstructionInputKernel<F, S>
+{
     type Relation = InstructionInput<F>;
 
     fn output_claims(
@@ -499,7 +613,9 @@ mod tests {
 
     /// Once the eager kernel holds the dense tables: their length and the
     /// current round's pairs per split-eq group.
-    fn dense_len(kernel: &StreamingInstructionInputKernel<Fr>) -> Option<(usize, usize)> {
+    fn dense_len(
+        kernel: &StreamingInstructionInputKernel<Fr, CpuInputScanner<Fr>>,
+    ) -> Option<(usize, usize)> {
         match &kernel.phase {
             Phase::Dense(OptimizedInstructionInputKernel {
                 state: InputState::Dense(tables),

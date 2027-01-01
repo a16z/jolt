@@ -152,6 +152,8 @@ impl VerifierCommitmentScheme for HyperKZGScheme {
     type VerifierSetup = HyperKZGVerifierSetup;
     type VerificationContext<'a> = ();
 
+    const INSTANCE_TAG: &'static [u8] = b"";
+
     fn verify(
         commitment: &Self::Output,
         point: &[Fr],

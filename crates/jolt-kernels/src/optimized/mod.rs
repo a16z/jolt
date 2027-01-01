@@ -45,9 +45,11 @@ use crate::JoltBackend;
 
 pub mod booleanity;
 pub mod bytecode_read_raf;
+pub(crate) mod claim_reduction;
 #[cfg(not(feature = "akita"))]
 pub mod commitment;
 mod constant_suffix;
+pub(crate) mod cycle_reduction;
 mod eq_prefix;
 #[cfg(feature = "field-inline")]
 pub mod field_registers_claim_reduction;
@@ -63,12 +65,13 @@ pub mod instruction_claim_reduction;
 pub mod instruction_input;
 pub mod instruction_ra_virtualization;
 pub mod instruction_read_raf;
-mod lazy_ra;
-mod one_hot_histograms;
+pub(crate) mod lazy_ra;
+pub(crate) mod one_hot_histograms;
 #[cfg(not(feature = "akita"))]
 pub mod opening;
 pub mod precommitted_reduction;
-mod prefix_product;
+pub(crate) mod prefix_product;
+pub(crate) mod ra_scanner;
 mod ram_events;
 pub mod ram_output_check;
 pub mod ram_ra_claim_reduction;
@@ -85,8 +88,10 @@ mod rw_matrix;
 pub mod spartan_outer;
 pub mod spartan_product;
 pub mod spartan_shift;
+pub(crate) mod stage2_openings;
 mod streaming;
 pub(crate) mod support;
+pub(crate) mod value_scan;
 
 pub use bytecode_read_raf::{OptimizedBytecodeReadRafAddress, OptimizedBytecodeReadRafCycle};
 pub use hamming_weight_claim_reduction::OptimizedHammingWeightClaimReduction;

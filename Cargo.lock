@@ -865,7 +865,7 @@ dependencies = [
 [[package]]
 name = "ark-bn254"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
 dependencies = [
  "ark-ec",
  "ark-ff 0.5.0",
@@ -876,7 +876,7 @@ dependencies = [
 [[package]]
 name = "ark-ec"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
 dependencies = [
  "ahash",
  "ark-ff 0.5.0",
@@ -935,7 +935,7 @@ dependencies = [
 [[package]]
 name = "ark-ff"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
 dependencies = [
  "allocative 0.3.7",
  "ark-ff-asm 0.5.0",
@@ -993,7 +993,7 @@ dependencies = [
 [[package]]
 name = "ark-ff-asm"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -1037,7 +1037,7 @@ dependencies = [
 [[package]]
 name = "ark-ff-macros"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -1073,7 +1073,7 @@ dependencies = [
 [[package]]
 name = "ark-poly"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
 dependencies = [
  "ahash",
  "ark-ff 0.5.0",
@@ -1128,7 +1128,7 @@ dependencies = [
 [[package]]
 name = "ark-serialize"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
 dependencies = [
  "ark-serialize-derive 0.5.0",
  "ark-std 0.5.0",
@@ -1154,7 +1154,7 @@ dependencies = [
 [[package]]
 name = "ark-serialize-derive"
 version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#c9058afa3a01cbe76edf59ae919e6ab6629d2e6f"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1536,6 +1536,9 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
 
 [[package]]
 name = "bytemuck_derive"
@@ -1784,7 +1787,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -2087,9 +2090,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.6"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe3e9d21d39e6f39ff46e03d5b621424f88ee23d8a1672c6bfc9ccc7f2da4f6a"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -2345,6 +2348,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5000015c337323c27819f7aabe6683850d6c0d2465340a142500924577e04fb2"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff 0.5.0",
@@ -2613,7 +2617,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3054,6 +3058,7 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -3327,6 +3332,7 @@ dependencies = [
  "jolt-prover",
  "jolt-sdk",
  "log",
+ "object 0.41.1",
  "rand 0.8.7",
  "syn 3.0.10",
  "sysinfo",
@@ -3569,6 +3575,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-cuda"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "jolt-cuda-build",
+ "jolt-field",
+ "libloading",
+ "paste",
+ "rand 0.8.7",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "jolt-cuda-build"
+version = "0.1.0"
+
+[[package]]
 name = "jolt-dory"
 version = "0.1.0"
 dependencies = [
@@ -3576,6 +3600,7 @@ dependencies = [
  "akita-params",
  "akita-pcs",
  "akita-types",
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-serialize 0.5.0",
@@ -3594,6 +3619,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tracing",
 ]
 
@@ -3610,8 +3636,6 @@ dependencies = [
  "hex",
  "iai-callgrind",
  "iai-callgrind-runner",
- "jolt-crypto",
- "jolt-dory",
  "jolt-eval-macros",
  "jolt-field",
  "jolt-host",
@@ -3861,6 +3885,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-kernels-cuda"
+version = "0.1.0"
+dependencies = [
+ "allocative 0.4.0",
+ "bytemuck",
+ "common",
+ "jolt-claims",
+ "jolt-cuda",
+ "jolt-cuda-build",
+ "jolt-field",
+ "jolt-kernels",
+ "jolt-lookup-tables",
+ "jolt-openings",
+ "jolt-poly",
+ "jolt-program",
+ "jolt-riscv",
+ "jolt-sumcheck",
+ "jolt-verifier",
+ "jolt-witness",
+ "rayon",
+ "tracing",
+]
+
+[[package]]
 name = "jolt-kernels-derive"
 version = "0.1.0"
 dependencies = [
@@ -3994,7 +4042,7 @@ dependencies = [
  "common",
  "hex",
  "jolt-riscv",
- "object 0.41.0",
+ "object 0.41.1",
  "rayon",
  "serde",
  "serde_json",
@@ -4022,6 +4070,7 @@ dependencies = [
  "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
  "jolt-kernels",
+ "jolt-kernels-cuda",
  "jolt-lookup-tables",
  "jolt-openings",
  "jolt-platform",
@@ -4044,6 +4093,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracer",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4060,6 +4110,7 @@ name = "jolt-riscv"
 version = "0.1.0"
 dependencies = [
  "ark-serialize 0.5.0",
+ "bytemuck",
  "serde",
  "serde_json",
  "strum 0.28.0",
@@ -4174,15 +4225,12 @@ dependencies = [
 name = "jolt-transcript"
 version = "0.1.0"
 dependencies = [
- "ark-bn254",
- "ark-ff 0.5.0",
  "blake2 0.11.0",
  "criterion",
  "getrandom 0.4.3",
  "jolt-field",
  "jolt-inlines-blake2",
  "jolt-transcript",
- "light-poseidon",
  "num-bigint",
  "rand_core 0.6.4",
  "sha3 0.12.0",
@@ -4377,6 +4425,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4389,18 +4447,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1744e39d1d6a9948f4f388969627434e31128196de472883b39f148769bfe30a"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "light-poseidon"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29d3992daf44efce5f36b8e61dc5373ee5ff7485cc59d02f5d8afac8a57067eb"
-dependencies = [
- "ark-bn254",
- "ark-ff 0.5.0",
- "num-bigint",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -4586,6 +4632,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "const-oid 0.10.2",
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "shake",
+ "signature 3.0.0",
+]
+
+[[package]]
+name = "mldsa-verifier"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "jolt-inlines-keccak256",
+ "jolt-inlines-ntt",
+ "jolt-platform",
+ "ml-dsa",
+ "rand 0.8.7",
+ "serde",
+ "sha2 0.11.1",
+ "sha3 0.12.0",
+ "shake",
+]
+
+[[package]]
+name = "mldsa-verify"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "jolt-inlines-keccak256",
+ "jolt-inlines-ntt",
+ "jolt-sdk",
+ "ml-dsa",
+ "mldsa-verify-guest",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "mldsa-verify-guest"
+version = "0.1.0"
+dependencies = [
+ "jolt-sdk",
+ "mldsa-verifier",
+]
+
+[[package]]
 name = "modinv"
 version = "0.1.0"
 dependencies = [
@@ -4600,6 +4703,17 @@ name = "modinv-guest"
 version = "0.1.0"
 dependencies = [
  "jolt-sdk",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
 ]
 
 [[package]]
@@ -4909,9 +5023,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.41.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "crc32fast",
  "hashbrown 0.17.0",
@@ -6055,7 +6169,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6897,9 +7011,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.40.4"
+version = "0.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e80749408e2d8bec0ffa303012cf4e1b3b355f4a09087b4fdf7473680f6a2de"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",
@@ -6926,7 +7040,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7133,7 +7247,7 @@ dependencies = [
  "jolt-platform",
  "jolt-program",
  "jolt-riscv",
- "object 0.41.0",
+ "object 0.41.1",
  "paste",
  "postcard",
  "rand 0.8.7",
@@ -7203,9 +7317,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -7577,7 +7691,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

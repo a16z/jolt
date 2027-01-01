@@ -8,8 +8,6 @@ jolt-host = { workspace = true }
 jolt-prover = { workspace = true }
 jolt-sdk = { workspace = true, features = ["host"] }
 jolt-verifier = { workspace = true }
-jolt-dory = { workspace = true }
-jolt-crypto = { workspace = true }
 jolt-program = { workspace = true, features = ["serialization"] }
 jolt-tracer-x86 = { workspace = true }
 jolt-riscv = { workspace = true, features = ["serialization"] }
@@ -20,7 +18,6 @@ jolt-transcript = { workspace = true, features = [
   "bn254",
   "transcript-blake2b",
   "transcript-keccak",
-  "transcript-poseidon",
 ] }
 spongefish = { workspace = true }
 common = { workspace = true, features = ["std"] }

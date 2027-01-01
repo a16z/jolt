@@ -24,8 +24,8 @@ pub(crate) fn generate_prefixes(
 }
 
 /// [`AkitaVerifierResources::prepare`] for hosts that link the prover: setup-prefix
-/// commitments a schedule requires are derived from the public seed instead of
-/// rejecting the setup.
+/// commitments the joint capacity requires and no setup stores are derived from
+/// the public seed instead of rejecting the setups.
 pub fn prepare_verifier_resources(
     setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
 ) -> Result<AkitaVerifierResources, OpeningsError> {

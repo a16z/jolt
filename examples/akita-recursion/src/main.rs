@@ -79,13 +79,6 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Export setup-prefix commitments for native replay of an offloaded pair.
-    ExportSetup {
-        #[arg(long)]
-        pair: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-    },
     /// Execute both recursion guests without retaining their trace rows.
     Trace {
         #[arg(long)]
@@ -498,16 +491,8 @@ fn run() -> Result<()> {
                 return Err("rebind requires a larger setup prefix".into());
             }
             pair.setup_field_len = domain_len;
-            let _resources =
-                prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup.clone())])?;
             let _statement = replay(&pair)?;
             save(&output, &pair)
-        }
-        Command::ExportSetup { pair, output } => {
-            let pair: ProofPair = decode_exact(&fs::read(pair)?)?;
-            let resources = prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup)])?;
-            fs::write(output, resources.prepared_prefix_bytes()?)?;
-            Ok(())
         }
         Command::Trace {
             pair,
@@ -516,8 +501,6 @@ fn run() -> Result<()> {
         } => {
             let bytes = fs::read(pair)?;
             let pair: ProofPair = decode_exact(&bytes)?;
-            let _resources =
-                prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup.clone())])?;
             let statement = replay(&pair)?;
             let material = report.with_extension("material");
             fs::create_dir_all(&material)?;

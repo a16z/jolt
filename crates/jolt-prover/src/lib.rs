@@ -23,6 +23,8 @@
 //! the `akita` feature swaps the shared wire types to the Akita envelope,
 //! so exactly one of the two path modules compiles into any given build,
 //! and the `zk` feature swaps the shared recorders to the committed flavor.
+//! The `dory` path takes its curve as a type parameter; `dory::Curve` says
+//! what the `bls12-381` feature selects.
 //!
 //! [`config`]: ProverConfig
 //! [`preprocessing`]: JoltProverPreprocessing
@@ -35,6 +37,14 @@
 // exclusion enforced by the public prover configuration).
 #[cfg(all(feature = "akita", feature = "zk"))]
 compile_error!("the `akita` and `zk` features are mutually exclusive");
+
+// BLS12-381 replaces only the Dory curve. Akita proves over its own lattice
+// field, and the tracer fixes the field-inline unit's modulus to BN254's
+// scalar field on the Dory path.
+#[cfg(all(feature = "bls12-381", feature = "akita"))]
+compile_error!("the `bls12-381` and `akita` features are mutually exclusive");
+#[cfg(all(feature = "bls12-381", feature = "field-inline"))]
+compile_error!("the `bls12-381` and `field-inline` features are mutually exclusive");
 
 #[cfg(feature = "akita")]
 pub mod akita;

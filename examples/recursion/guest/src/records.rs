@@ -147,7 +147,7 @@ impl<'a> Records<'a> {
 mod tests {
     use super::*;
     #[cfg(feature = "akita")]
-    use jolt_akita_verifier::AkitaField as TestField;
+    use jolt_akita::AkitaField as TestField;
     use jolt_sdk::JoltDevice;
     #[cfg(not(feature = "akita"))]
     use jolt_sdk::VerifierField as TestField;

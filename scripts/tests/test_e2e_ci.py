@@ -3,6 +3,7 @@ import contextlib
 import copy
 import fcntl
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -94,6 +95,48 @@ class E2eCiTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     ci.resolve(name, event, 'a16z/jolt', 'a' * 40)
                 capture.assert_not_called()
+
+    def test_gpu_output_pins_the_head_under_the_latest_gpu_label_only(self):
+        gpu, benchmark = {'name': 'gpu'}, {'name': 'benchmark'}
+        pr = {'number': 7, 'state': 'open', 'labels': [gpu, benchmark],
+              'head': {'sha': 'b' * 40, 'ref': 'candidate', 'repo': {'full_name': 'outside/jolt'}},
+              'base': {'ref': 'main', 'repo': {'full_name': 'a16z/jolt'}}}
+        applied = {'id': 11, 'event': 'labeled', 'label': gpu, 'actor': {'login': 'maintainer'},
+                   'created_at': '2026-11-02T18:00:00Z'}
+        run = {'event': 'pull_request_target', 'path': '.github/workflows/cuda.yml',
+               'head_sha': pr['head']['sha'], 'run_attempt': 1, 'created_at': applied['created_at']}
+        with tempfile.TemporaryDirectory() as directory:
+            event, output = Path(directory) / 'event', Path(directory) / 'output'
+            for repo, action, actor, run_created, admitted in [
+                    ('a16z/jolt', 'synchronize', 'writer', applied['created_at'], False),
+                    ('outside/jolt', 'labeled', 'maintainer', applied['created_at'], True),
+                    ('outside/jolt', 'labeled', 'maintainer', '2026-11-02T17:59:59Z', False),
+                    ('outside/jolt', 'synchronize', 'maintainer', applied['created_at'], False),
+                    ('a16z/jolt', 'synchronize', 'maintainer', applied['created_at'], True)]:
+                pr['head']['repo']['full_name'] = repo
+                event.write_text(json.dumps({'action': action, 'pull_request': pr, 'label': gpu,
+                                             'sender': {'login': actor}}))
+                output.write_text('')
+                responses = {
+                    'pulls/7': pr,
+                    'issues/7/events?per_page=100&page=1': [applied] + [{'event': 'assigned'}] * 99,
+                    'issues/7/events?per_page=100&page=2': [
+                        dict(applied, id=12, event='unlabeled'), dict(applied, id=13, actor={'login': actor}),
+                        dict(applied, id=14, label=benchmark)],
+                    'collaborators/writer/permission': {'role_name': 'write'},
+                    'collaborators/maintainer/permission': {'role_name': 'admin'},
+                    'actions/runs/123': dict(run, created_at=run_created),
+                }
+                with self.subTest(repo=repo, action=action, actor=actor, run_created=run_created), \
+                        patch.dict(os.environ,
+                        GITHUB_REPOSITORY='a16z/jolt', GITHUB_REF='refs/heads/main', GITHUB_RUN_ID='123',
+                        GITHUB_RUN_ATTEMPT='1', GITHUB_EVENT_NAME='pull_request_target',
+                        GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(output)), \
+                        patch.object(ci, 'github', side_effect=lambda path, **_: responses[path]), \
+                        contextlib.redirect_stdout(io.StringIO()) as notice:
+                    ci.admit_gpu(None)
+                    self.assertEqual(output.read_text(), f'sha={run["head_sha"]}\n' if admitted else '')
+                    self.assertEqual(notice.getvalue().startswith('::notice::GPU run skipped: '), not admitted)
 
     def test_maintainer_label_persists_on_synchronize_and_queue_recheck_is_public(self):
         pr = {'number': 7, 'state': 'open', 'labels': [{'name': 'benchmark'}],

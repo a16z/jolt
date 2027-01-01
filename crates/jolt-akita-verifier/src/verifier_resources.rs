@@ -1,7 +1,8 @@
 //! Verifier state shared across setups: one seed-derived matrix, the setup-prefix
 //! commitments it needs, and one backend verifier per distinct catalog.
-//! Material is derived from the public seed unless a complete, borrowed setup
-//! is supplied through explicit provisioning.
+//! The matrix is derived from the public seed and the commitments are taken from
+//! the setups, unless a complete, borrowed setup is supplied through explicit
+//! provisioning.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -11,21 +12,21 @@ use akita_params::{
     setup_prefix_slot_field_elements, verifier_setup_matrix_capacity_for_schedule, SetupMode,
     SetupPrefixSlotId,
 };
-use akita_serialization::{AkitaDeserialize, AkitaSerialize, Compress};
+use akita_serialization::{AkitaSerialize, Compress};
 use akita_types::{
     derive_public_matrix_prefix, sample_akita_setup_seed, AkitaExpandedSetup, AkitaSetupDescriptor,
-    SetupPrefixVerifierRegistry,
 };
 use jolt_openings::OpeningsError;
 
 use crate::adapters::{
-    invalid_setup, AkitaBackendVerifierSetup, AkitaDenseCatalog, BackendVerifierCache,
+    invalid_setup, AkitaBackendVerifierSetup, AkitaDenseCatalog, AkitaSetupPrefixes,
+    BackendVerifierCache,
 };
 use crate::one_hot_family::with_one_hot_family;
 use crate::one_hot_family::AkitaOneHotCatalog;
 use crate::pool::with_backend_pool;
 use crate::prepared::PreparedBytes;
-use crate::{AkitaBackendFlavor, AkitaField, AkitaVerifierSetup, TrustedBytes};
+use crate::{AkitaField, AkitaVerifierSetup, TrustedBytes};
 
 #[derive(Clone, Debug)]
 pub struct AkitaVerifierRequirements {
@@ -140,26 +141,48 @@ impl AkitaVerifierRequirements {
                 "trusted setup descriptor does not match requested capacity",
             ));
         }
-        let prefixes = self.required_prefixes(key.prefix_slots())?;
+        let prefixes = self.required_prefixes(&[key.prefix_slots()], None)?;
         AkitaBackendVerifierSetup::from_parts(Arc::clone(key.expanded()), prefixes)
             .map_err(invalid_setup)
     }
 
+    /// The required prefix slots, each from the first of `sources` holding it.
+    /// `generate_prefixes` derives the slots no source holds; without it they
+    /// are an error.
     fn required_prefixes(
         &self,
-        source: &SetupPrefixVerifierRegistry<AkitaField>,
-    ) -> Result<SetupPrefixVerifierRegistry<AkitaField>, OpeningsError> {
+        sources: &[&AkitaSetupPrefixes],
+        generate_prefixes: Option<PrefixGenerator>,
+    ) -> Result<AkitaSetupPrefixes, OpeningsError> {
         let seed = sample_akita_setup_seed();
-        if source.setup_seed() != &seed {
+        if sources.iter().any(|source| source.setup_seed() != &seed) {
             return Err(invalid_setup(
-                "trusted setup-prefix commitments use a different seed",
+                "setup-prefix commitments use a different seed",
             ));
         }
-        let mut prefixes = SetupPrefixVerifierRegistry::new(seed);
+        let missing = self
+            .prefix_slots
+            .iter()
+            .filter(|id| sources.iter().all(|source| source.get(id).is_none()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let generated = match generate_prefixes {
+            Some(generate) if !missing.is_empty() => Some(generate(
+                &self.descriptor(self.prefix_field_elements),
+                &missing,
+            )?),
+            Some(_) | None => None,
+        };
+        let mut prefixes = AkitaSetupPrefixes::new(seed);
         for id in &self.prefix_slots {
-            let slot = source.get(id).ok_or_else(|| {
-                invalid_setup("trusted setup-prefix commitments lack a required slot")
-            })?;
+            let slot = sources
+                .iter()
+                .copied()
+                .chain(generated.as_ref())
+                .find_map(|source| source.get(id))
+                .ok_or_else(|| {
+                    invalid_setup("setup-prefix commitments lack a slot this capacity requires")
+                })?;
             prefixes.insert(slot.clone()).map_err(invalid_setup)?;
         }
         Ok(prefixes)
@@ -167,7 +190,7 @@ impl AkitaVerifierRequirements {
 
     fn derive_key(
         &self,
-        prefixes: SetupPrefixVerifierRegistry<AkitaField>,
+        prefixes: AkitaSetupPrefixes,
     ) -> Result<AkitaBackendVerifierSetup, OpeningsError> {
         let fields = self.retained_field_elements;
         let seed = sample_akita_setup_seed();
@@ -181,39 +204,10 @@ impl AkitaVerifierRequirements {
     }
 }
 
-pub type PrefixGenerator = fn(
-    &AkitaSetupDescriptor,
-    &[SetupPrefixSlotId],
-) -> Result<SetupPrefixVerifierRegistry<AkitaField>, OpeningsError>;
-
-fn no_prefixes(
-    descriptor: &AkitaSetupDescriptor,
-    slots: &[SetupPrefixSlotId],
-) -> Result<SetupPrefixVerifierRegistry<AkitaField>, OpeningsError> {
-    if !slots.is_empty() {
-        return Err(invalid_setup(
-            "Akita schedule requires prepared setup-prefix commitments",
-        ));
-    }
-    Ok(SetupPrefixVerifierRegistry::new(
-        descriptor.setup_seed.clone(),
-    ))
-}
-
-fn generate_material(
-    requirements: &AkitaVerifierRequirements,
-    generate_prefixes: PrefixGenerator,
-) -> Result<AkitaBackendVerifierSetup, OpeningsError> {
-    let prefixes = generate_prefixes(
-        &requirements.descriptor(requirements.prefix_field_elements),
-        &requirements
-            .prefix_slots
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>(),
-    )?;
-    requirements.derive_key(prefixes)
-}
+/// Derives setup-prefix commitments from the public seed; only a build that
+/// links the prover has one.
+pub type PrefixGenerator =
+    fn(&AkitaSetupDescriptor, &[SetupPrefixSlotId]) -> Result<AkitaSetupPrefixes, OpeningsError>;
 
 pub struct Prepared {
     pub material: AkitaBackendVerifierSetup,
@@ -222,12 +216,22 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// State over the seed-derived matrix and the setups' stored setup-prefix
+    /// commitments. A joint capacity can admit rows needing a commitment no
+    /// setup stores; `generate_prefixes` derives those.
     pub fn new(
         setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
-        generate_prefixes: PrefixGenerator,
+        generate_prefixes: Option<PrefixGenerator>,
     ) -> Result<Self, OpeningsError> {
-        Self::build(setups, |requirements| {
-            with_backend_pool(|| generate_material(requirements, generate_prefixes))
+        Self::build(setups, |requirements, setups| {
+            let stored = setups
+                .iter()
+                .filter_map(|setup| setup.setup_prefixes.as_ref())
+                .collect::<Vec<_>>();
+            with_backend_pool(|| {
+                let prefixes = requirements.required_prefixes(&stored, generate_prefixes)?;
+                requirements.derive_key(prefixes)
+            })
         })
     }
 
@@ -235,6 +239,7 @@ impl Prepared {
         setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
         material_for: impl FnOnce(
             &AkitaVerifierRequirements,
+            &[AkitaVerifierSetup],
         ) -> Result<AkitaBackendVerifierSetup, OpeningsError>,
     ) -> Result<Self, OpeningsError> {
         let mut requested = Vec::new();
@@ -244,7 +249,7 @@ impl Prepared {
             requested.push(setup);
         }
         let requirements = AkitaVerifierRequirements::for_setups(&requested)?;
-        let material = material_for(&requirements)?;
+        let material = material_for(&requirements, &requested)?;
         let mut catalogs: Vec<AkitaVerifierSetup> = Vec::new();
         for mut setup in requested {
             if catalogs.iter().any(|catalog| catalog.same_catalog(&setup)) {
@@ -298,19 +303,20 @@ pub struct AkitaVerifierResources {
 }
 
 impl AkitaVerifierResources {
-    /// Audit each distinct catalog and derive one matrix from the public seed.
-    /// Catalogs requiring setup-prefix commitments can use
-    /// [`Self::prepare_with_trusted_prefixes`] or [`Self::prepare_with_trusted_setup`];
-    /// a host that links the prover derives them with `jolt_akita::prepare_verifier_resources`.
+    /// Audit each distinct catalog, derive one matrix from the public seed, and
+    /// take the setup-prefix commitments it needs from the setups.
     ///
     /// Setups prepared together share one state at the per-field maximum of their
     /// capacities, including each one-hot catalog's backend arity, and every
     /// catalog in it is provisioned at that maximum. Prepare
-    /// very different shapes separately: together they can cost more than apart.
+    /// very different shapes separately: together they can cost more than apart,
+    /// and the joint capacity can admit rows needing setup-prefix commitments no
+    /// setup stores. A host that links the prover derives those with
+    /// `jolt_akita::prepare_verifier_resources`.
     pub fn prepare(
         setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
     ) -> Result<Self, OpeningsError> {
-        Self::prepare_with_prefix_generator(setups, no_prefixes)
+        Ok(Self::publish(Prepared::new(setups, None)?))
     }
 
     #[doc(hidden)]
@@ -318,7 +324,10 @@ impl AkitaVerifierResources {
         setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
         generate_prefixes: PrefixGenerator,
     ) -> Result<Self, OpeningsError> {
-        Ok(Self::publish(Prepared::new(setups, generate_prefixes)?))
+        Ok(Self::publish(Prepared::new(
+            setups,
+            Some(generate_prefixes),
+        )?))
     }
 
     /// Export the complete backend key as a self-aligning detached body.
@@ -358,37 +367,14 @@ impl AkitaVerifierResources {
         setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
         body: TrustedBytes,
     ) -> Result<Self, OpeningsError> {
-        Ok(Self::publish(Prepared::build(setups, |requirements| {
-            let key = AkitaBackendVerifierSetup::borrow_trusted(PreparedBytes::payload(body)?)
-                .map_err(invalid_setup)?;
-            requirements.check_key(key)
-        })?))
-    }
-
-    /// Export the setup-prefix commitments for a verifier that will derive the
-    /// public matrix from the seed.
-    pub fn prepared_prefix_bytes(&self) -> Result<Vec<u8>, OpeningsError> {
-        let prefixes = self.prepared.material.prefix_slots();
-        let mut bytes = Vec::with_capacity(prefixes.serialized_size(Compress::No));
-        prefixes
-            .serialize_uncompressed(&mut bytes)
-            .map_err(invalid_setup)?;
-        Ok(bytes)
-    }
-
-    /// Prepare verifiers using authenticated setup-prefix commitments exported
-    /// by [`Self::prepared_prefix_bytes`]. The verifier derives the public matrix
-    /// from the seed and checks that the registry covers each required slot.
-    pub fn prepare_with_trusted_prefixes(
-        setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
-        bytes: &[u8],
-    ) -> Result<Self, OpeningsError> {
-        let prefixes = SetupPrefixVerifierRegistry::deserialize_uncompressed_exact(bytes, &())
-            .map_err(invalid_setup)?;
-        Ok(Self::publish(Prepared::build(setups, |requirements| {
-            let prefixes = requirements.required_prefixes(&prefixes)?;
-            with_backend_pool(|| requirements.derive_key(prefixes))
-        })?))
+        Ok(Self::publish(Prepared::build(
+            setups,
+            |requirements, _| {
+                let key = AkitaBackendVerifierSetup::borrow_trusted(PreparedBytes::payload(body)?)
+                    .map_err(invalid_setup)?;
+                requirements.check_key(key)
+            },
+        )?))
     }
 
     fn publish(prepared: Prepared) -> Self {
@@ -461,14 +447,6 @@ impl PreparedRegistry {
     /// the backend's rayon pool, which may run another verification on this
     /// thread while it waits.
     pub fn attach(&self, setup: &AkitaVerifierSetup) -> Result<(), OpeningsError> {
-        self.attach_with(setup, no_prefixes)
-    }
-
-    pub fn attach_with(
-        &self,
-        setup: &AkitaVerifierSetup,
-        generate_prefixes: PrefixGenerator,
-    ) -> Result<(), OpeningsError> {
         setup.check_group_width()?;
         let states = self.states();
         let covering = states
@@ -479,7 +457,7 @@ impl PreparedRegistry {
         let catalog = if let Some((_, catalog)) = covering {
             catalog
         } else {
-            own = Prepared::new([Ok(setup.clone())], generate_prefixes)?;
+            own = Prepared::new([Ok(setup.clone())], None)?;
             own.catalog(setup)
                 .ok_or_else(|| invalid_setup("verifier state does not cover its setup"))?
         };
@@ -491,15 +469,23 @@ impl PreparedRegistry {
 pub(crate) static PREPARED_VERIFIER_RESOURCES: PreparedRegistry = PreparedRegistry::new();
 
 impl AkitaVerifierSetup {
+    /// Store the setup-prefix commitments that verifying at this setup's own
+    /// capacity requires: from `sources` where they hold them, else derived by
+    /// `generate_prefixes`.
     #[doc(hidden)]
-    pub(crate) fn prepare_backend_with(
-        &self,
-        flavor: AkitaBackendFlavor,
+    pub fn store_setup_prefixes(
+        &mut self,
+        sources: &[&AkitaSetupPrefixes],
         generate_prefixes: PrefixGenerator,
     ) -> Result<(), OpeningsError> {
-        if !self.has_backend(flavor) {
-            PREPARED_VERIFIER_RESOURCES.attach_with(self, generate_prefixes)?;
-        }
+        let requirements = AkitaVerifierRequirements::for_setups(std::slice::from_ref(self))?;
+        self.setup_prefixes = if requirements.prefix_slots.is_empty() {
+            None
+        } else {
+            Some(with_backend_pool(|| {
+                requirements.required_prefixes(sources, Some(generate_prefixes))
+            })?)
+        };
         Ok(())
     }
 

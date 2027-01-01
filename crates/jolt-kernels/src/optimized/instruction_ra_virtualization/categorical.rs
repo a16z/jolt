@@ -32,7 +32,7 @@ fn third<F: JoltField>(samples: [F; 3]) -> F {
     next + next - samples[0]
 }
 
-impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
+impl<F: JoltField, S: Sync> OptimizedInstructionRaVirtualizationKernel<F, S> {
     pub(super) fn categorical_lanes(&self, prefix_pairs: usize) -> Option<Vec<F::Accumulator>> {
         if self.num_committed_per_virtual != 4 {
             return None;

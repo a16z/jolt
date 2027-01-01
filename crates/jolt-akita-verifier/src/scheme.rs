@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::invalid_batch;
 use crate::deferred::SetupMode;
 use crate::native_batching::AkitaNativeBatching;
-use crate::verifier_resources::PrefixGenerator;
 use crate::{
     AkitaBatchProof, AkitaCommitment, AkitaField, AkitaVerificationContext, AkitaVerifierSetup,
 };
@@ -24,39 +23,45 @@ pub type AkitaVerifierTranscript<'a> = VerifierState<'a, TranscriptSponge>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AkitaVerifierScheme;
 
-impl AkitaVerifierScheme {
-    #[doc(hidden)]
-    pub fn verify_with_prefix_generator(
-        commitment: &AkitaCommitment,
-        point: &[AkitaField],
-        eval: AkitaField,
-        proof: &AkitaBatchProof,
-        setup: &AkitaVerifierSetup,
-        transcript: &mut impl FieldTranscript<AkitaField>,
-        generate_prefixes: Option<PrefixGenerator>,
+impl Commitment for AkitaVerifierScheme {
+    type Output = AkitaCommitment;
+}
+
+impl VerifierCommitmentScheme for AkitaVerifierScheme {
+    type Field = AkitaField;
+    type Proof = AkitaBatchProof;
+    type VerifierSetup = AkitaVerifierSetup;
+    type VerificationContext<'a> = AkitaVerificationContext<'a>;
+
+    const INSTANCE_TAG: &'static [u8] = b"";
+
+    fn verify(
+        commitment: &Self::Output,
+        point: &[Self::Field],
+        eval: Self::Field,
+        proof: &Self::Proof,
+        setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Self::Field>,
     ) -> Result<(), OpeningsError> {
         let statement = [VerifierOpeningClaim {
             commitment: commitment.clone(),
             evaluation: EvaluationClaim::new(point.to_vec(), eval),
         }];
-        AkitaNativeBatching::verify_batch_with_prefix_generator(
-            setup,
-            &statement,
-            proof,
-            transcript,
-            generate_prefixes,
-        )
+        AkitaNativeBatching::verify_batch(setup, &statement, proof, transcript)
     }
+}
 
-    #[doc(hidden)]
-    pub fn verify_trace_with_prefix_generator(
-        setup: &AkitaVerifierSetup,
-        auxiliary_groups: &[TaggedGroupOpeningClaim<AkitaField, AkitaCommitment>],
-        final_group: &GroupOpeningClaim<AkitaField, AkitaCommitment>,
-        proof: &AkitaBatchProof,
-        transcript: &mut AkitaVerifierTranscript<'_>,
-        context: &mut AkitaVerificationContext<'_>,
-        generate_prefixes: Option<PrefixGenerator>,
+impl VerifierGroupBatchOpening for AkitaVerifierScheme {
+    type Sponge = TranscriptSponge;
+    type PendingEof = PendingEof;
+
+    fn verify_batch(
+        setup: &Self::VerifierSetup,
+        auxiliary_groups: &[TaggedGroupOpeningClaim<Self::Field, Self::Output>],
+        final_group: &GroupOpeningClaim<Self::Field, Self::Output>,
+        proof: &Self::Proof,
+        transcript: &mut VerifierState<'_, Self::Sponge>,
+        context: &mut Self::VerificationContext<'_>,
     ) -> Result<PendingEof, OpeningsError> {
         if context.mode == SetupMode::Defer && context.accumulator.is_none() {
             return Err(invalid_batch(
@@ -73,58 +78,11 @@ impl AkitaVerifierScheme {
             proof,
             transcript,
             context,
-            generate_prefixes,
         );
         if let Some(marker) = context.cycle_marker {
             jolt_platform::end_cycle_tracking(marker);
         }
         result
-    }
-}
-
-impl Commitment for AkitaVerifierScheme {
-    type Output = AkitaCommitment;
-}
-
-impl VerifierCommitmentScheme for AkitaVerifierScheme {
-    type Field = AkitaField;
-    type Proof = AkitaBatchProof;
-    type VerifierSetup = AkitaVerifierSetup;
-    type VerificationContext<'a> = AkitaVerificationContext<'a>;
-
-    fn verify(
-        commitment: &Self::Output,
-        point: &[Self::Field],
-        eval: Self::Field,
-        proof: &Self::Proof,
-        setup: &Self::VerifierSetup,
-        transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<(), OpeningsError> {
-        Self::verify_with_prefix_generator(commitment, point, eval, proof, setup, transcript, None)
-    }
-}
-
-impl VerifierGroupBatchOpening for AkitaVerifierScheme {
-    type Sponge = TranscriptSponge;
-    type PendingEof = PendingEof;
-
-    fn verify_batch(
-        setup: &Self::VerifierSetup,
-        auxiliary_groups: &[TaggedGroupOpeningClaim<Self::Field, Self::Output>],
-        final_group: &GroupOpeningClaim<Self::Field, Self::Output>,
-        proof: &Self::Proof,
-        transcript: &mut VerifierState<'_, Self::Sponge>,
-        context: &mut Self::VerificationContext<'_>,
-    ) -> Result<PendingEof, OpeningsError> {
-        Self::verify_trace_with_prefix_generator(
-            setup,
-            auxiliary_groups,
-            final_group,
-            proof,
-            transcript,
-            context,
-            None,
-        )
     }
 
     fn check_eof(

@@ -2,6 +2,7 @@ use super::{GruenRound, GruenRoundMut};
 use crate::split_eq::recovery::{
     gruen_mul_linear, gruen_recover_endpoint, mul_linear, PreparedLinearRecovery,
 };
+use crate::split_eq::split_eq_vars;
 use crate::{BindingOrder, UnivariatePoly};
 use jolt_field::Field;
 
@@ -155,15 +156,14 @@ impl<F: Field> GruenRoundMut<'_, F> {
     }
 
     pub fn bind(self, challenge: F) {
+        let split = split_eq_vars(self.state.point.len()).high;
         match self.state.binding_order {
             BindingOrder::LowToHigh => {
                 let point = self.coordinate;
                 let product = point * challenge;
                 self.state.current_scalar *= F::one() - point - challenge + product + product;
                 self.state.current_index -= 1;
-                if self.state.point.len() / 2 < self.state.current_index
-                    && self.state.e_in_vec.len() > 1
-                {
+                if split < self.state.current_index && self.state.e_in_vec.len() > 1 {
                     let _ = self.state.e_in_vec.pop();
                 } else if 0 < self.state.current_index && self.state.e_out_vec.len() > 1 {
                     let _ = self.state.e_out_vec.pop();
@@ -174,9 +174,7 @@ impl<F: Field> GruenRoundMut<'_, F> {
                 let product = point * challenge;
                 self.state.current_scalar *= F::one() - point - challenge + product + product;
                 self.state.current_index += 1;
-                if self.state.current_index <= self.state.point.len() / 2
-                    && self.state.e_in_vec.len() > 1
-                {
+                if self.state.current_index <= split && self.state.e_in_vec.len() > 1 {
                     let _ = self.state.e_in_vec.pop();
                 } else if self.state.current_index <= self.state.point.len()
                     && self.state.e_out_vec.len() > 1

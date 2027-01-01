@@ -35,7 +35,6 @@ use crate::adapters::{
     AkitaVerifierSetup,
 };
 use crate::one_hot_family::with_one_hot_family;
-use crate::verifier_resources::generate_prefixes;
 pub use jolt_akita_verifier::native_batching::AkitaNativeBatchStatement;
 use jolt_akita_verifier::native_batching::{
     standalone_session, validate_statement, validate_trace_batch_statement,
@@ -390,12 +389,6 @@ impl BatchOpeningScheme for AkitaNativeBatching {
     where
         T: FieldTranscript<Self::Field>,
     {
-        VerifierBatching::verify_batch_with_prefix_generator(
-            setup,
-            statement,
-            proof,
-            transcript,
-            Some(generate_prefixes),
-        )
+        VerifierBatching::verify_batch(setup, statement, proof, transcript)
     }
 }

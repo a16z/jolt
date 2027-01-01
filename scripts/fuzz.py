@@ -21,6 +21,7 @@ PINNED_NIGHTLY = "nightly-2026-08-24"
 REQUIRED_TOOLCHAIN_COMPONENTS = frozenset(("llvm-tools-preview", "rust-src"))
 PROFILES = ("pr", "daily", "weekly")
 FOCUS_VALUES = frozenset(("soundness", "correctness", "defensive"))
+DEFAULT_MAX_LEN = 4096
 
 
 class FuzzConfigurationError(RuntimeError):
@@ -32,6 +33,7 @@ class FuzzTarget:
     name: str
     focus: str
     cargo_features: tuple[str, ...]
+    max_len: int
     pr_seconds: int
     daily_seconds: int
     weekly_seconds: int
@@ -95,6 +97,12 @@ def parse_target_policy(
             f"{manifest_name} target {target_name!r} cargo-features must be "
             "a unique array of non-empty feature strings"
         )
+    max_len = policy.get("max-len", DEFAULT_MAX_LEN)
+    if type(max_len) is not int or max_len <= 0:
+        raise FuzzConfigurationError(
+            f"{manifest_name} target {target_name!r} max-len must be a "
+            "positive integer"
+        )
     budgets = {}
     for key in ("pr-seconds", "daily-seconds", "weekly-seconds"):
         value = policy.get(key)
@@ -112,6 +120,7 @@ def parse_target_policy(
         name=target_name,
         focus=focus,
         cargo_features=tuple(features),
+        max_len=max_len,
         pr_seconds=budgets["pr-seconds"],
         daily_seconds=budgets["daily-seconds"],
         weekly_seconds=budgets["weekly-seconds"],
@@ -248,6 +257,17 @@ def check_workspace(root: Path, workspace: FuzzWorkspace, resolve: bool) -> None
             raise FuzzConfigurationError(
                 f"{workspace.name}/{target.name} has no checked-in seed inputs"
             )
+        # `run` passes these files to libFuzzer as corpus, and libFuzzer
+        # reads at most -max_len bytes of a corpus file.
+        for path in seed_and_regression_files(workspace, target.name):
+            size = path.stat().st_size
+            if size > target.max_len:
+                raise FuzzConfigurationError(
+                    f"{path.relative_to(root)} is {size} bytes, over "
+                    f"{workspace.name}/{target.name}'s max-len of "
+                    f"{target.max_len}; libFuzzer would truncate it, so raise "
+                    "the policy's max-len or shrink the input"
+                )
 
     if resolve:
         status = run_command(
@@ -400,6 +420,7 @@ def run_for_targets(
                     if args.seconds is not None
                     else target.profile_seconds(args.profile)
                 )
+                max_len = target.max_len if args.max_len is None else args.max_len
                 corpus = workspace.directory / "corpus" / target.name
                 artifacts = workspace.directory / "artifacts" / target.name
                 corpus.mkdir(parents=True, exist_ok=True)
@@ -413,7 +434,7 @@ def run_for_targets(
                 command.extend(
                     [
                         "--",
-                        f"-max_len={args.max_len}",
+                        f"-max_len={max_len}",
                         f"-timeout={args.timeout}",
                         f"-rss_limit_mb={args.rss_limit_mb}",
                         f"-artifact_prefix={artifacts}{os.sep}",
@@ -503,6 +524,7 @@ def print_inventory(
                         "name": target.name,
                         "focus": target.focus,
                         "cargo_features": list(target.cargo_features),
+                        "max_len": target.max_len,
                         **{
                             f"{profile}_seconds": target.profile_seconds(profile)
                             for profile in PROFILES
@@ -608,7 +630,11 @@ def create_parser() -> argparse.ArgumentParser:
         type=int,
         help="override every selected target's budget with one duration",
     )
-    run.add_argument("--max-len", type=int, default=4096)
+    run.add_argument(
+        "--max-len",
+        type=int,
+        help="override every selected target's input length cap",
+    )
     run.add_argument("--timeout", type=int, default=30)
     run.add_argument("--rss-limit-mb", type=int, default=4096)
 
@@ -694,7 +720,8 @@ def main(argv: Iterable[str] | None = None) -> int:
                     )
                 if args.seconds is not None:
                     positive(args.seconds, "seconds")
-                positive(args.max_len, "max-len")
+                if args.max_len is not None:
+                    positive(args.max_len, "max-len")
                 positive(args.timeout, "timeout")
                 positive(args.rss_limit_mb, "rss-limit-mb")
             run_for_targets(root, workspaces, args)

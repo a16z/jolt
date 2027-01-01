@@ -87,7 +87,9 @@ impl SharedRdIndices {
             .rposition(Option::is_some)
             .map_or(0, |i| i + 1);
         indices.truncate(prefix);
-        indices.shrink_to_fit();
+        if indices.capacity().saturating_sub(prefix) > (1 << 20) {
+            indices.shrink_to_fit();
+        }
         Self { indices, cycles }
     }
 }

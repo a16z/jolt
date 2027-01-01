@@ -61,55 +61,16 @@ impl<F: PolyField> EqPlusOnePolynomial<F> {
     /// Both tables are indexed in big-endian order: `j = 0` corresponds to
     /// the all-zeros vertex.
     ///
-    /// The `eq` table is built incrementally prefix-by-prefix. At each step
-    /// the `eq+1` contribution for the new bit position is derived from the
-    /// partial `eq` table and a product of the remaining `r` coordinates.
+    /// For Boolean `j > 0`, only `j - 1` has successor `j`. Multilinearity
+    /// in `r` therefore gives `eq+1(r, j) = eq(r, j - 1)` at every point.
+    /// No vertex has successor zero.
     pub fn evals(r: &[F], scaling_factor: Option<F>) -> (Vec<F>, Vec<F>) {
-        let ell = r.len();
-        jolt_utils::math::assert_shiftable_dim(ell);
-        let size = 1usize << ell;
-        let mut eq_evals: Vec<F> = F::zeroed_vec(size);
-        eq_evals[0] = scaling_factor.unwrap_or(F::one());
-        let mut eq_plus_one_evals: Vec<F> = F::zeroed_vec(size);
-
-        // Build tables incrementally. After processing bit i, the eq table
-        // encodes a prefix of length i+1, stored at strided positions.
-        //
-        // At each step:
-        // 1. Derive eq+1 contributions from the current eq prefix.
-        // 2. Extend the eq table by one more variable r[i].
-        for i in 0..ell {
-            let step = 1usize << (ell - i);
-            let half_step = step / 2;
-
-            let mut r_lower_product = F::one();
-            for &x in r.iter().skip(i + 1) {
-                r_lower_product *= x;
-            }
-            r_lower_product *= F::one() - r[i];
-
-            let mut idx = half_step;
-            while idx < size {
-                eq_plus_one_evals[idx] = eq_evals[idx - half_step] * r_lower_product;
-                idx += step;
-            }
-
-            // Extend eq table by variable r[i].
-            // The eq table after i steps has 2^i nonzero entries at stride 2^(ell-i).
-            // After extension, it has 2^(i+1) entries at stride 2^(ell-i-1).
-            // Selected indices: 0, eq_step, 2·eq_step, ... where eq_step = 2^(ell-i-1).
-            // Pairs: (k, k+eq_step) → eq[k+eq_step] = eq[k]·r[i]; eq[k] -= eq[k+eq_step].
-            let eq_step = 1usize << (ell - i - 1);
-            let mut k = 0;
-            while k < size {
-                let val = eq_evals[k] * r[i];
-                eq_evals[k + eq_step] = val;
-                eq_evals[k] -= val;
-                k += eq_step * 2;
-            }
-        }
-
-        (eq_evals, eq_plus_one_evals)
+        jolt_utils::math::assert_shiftable_dim(r.len());
+        let eq = EqPolynomial::evals(r, scaling_factor);
+        let mut successor = Vec::with_capacity(eq.len());
+        successor.push(F::zero());
+        successor.extend_from_slice(&eq[..eq.len() - 1]);
+        (eq, successor)
     }
 }
 
@@ -240,10 +201,14 @@ mod tests {
         let r: Vec<Fr> = (0..l).map(|_| Fr::random(&mut rng)).collect();
         let scale = Fr::from_u64(5);
 
-        let (eq_unscaled, _) = EqPlusOnePolynomial::evals(&r, None);
-        let (eq_scaled, _) = EqPlusOnePolynomial::evals(&r, Some(scale));
+        let (eq_unscaled, successor) = EqPlusOnePolynomial::evals(&r, None);
+        let (eq_scaled, scaled_successor) = EqPlusOnePolynomial::evals(&r, Some(scale));
 
-        for (u, s) in eq_unscaled.iter().zip(eq_scaled.iter()) {
+        for (u, s) in eq_unscaled
+            .iter()
+            .chain(&successor)
+            .zip(eq_scaled.iter().chain(&scaled_successor))
+        {
             assert_eq!(*u * scale, *s);
         }
     }

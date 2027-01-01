@@ -162,7 +162,7 @@ impl<F: JoltField> BooleanityAddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for BooleanityAddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.rounds
     }
@@ -172,7 +172,7 @@ impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -212,12 +212,13 @@ impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
                 round,
                 expected: previous_claim,
                 actual: round_sum,
-            });
+            }
+            .into());
         }
         Ok(UnivariatePoly::from_evals(&evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }

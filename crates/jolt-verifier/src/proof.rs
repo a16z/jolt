@@ -388,7 +388,7 @@ where
     pub stage7_sumcheck_proof: SumcheckProof<F, VC::Output>,
     /// Nonces of the challenge bursts outside the sumcheck rounds. A slot is
     /// filled only where the site is visited and the challenge set needs proof
-    /// of work, so a BN254 proof carries none.
+    /// of work, so a Dory proof, over BN254 or BLS12-381, carries none.
     pub pow_nonces: StagePowNonces,
 }
 

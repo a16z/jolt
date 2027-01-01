@@ -20,6 +20,17 @@ cargo run --release -p jolt-prover --features profiling,akita -- \
     profile --name fibonacci --backend optimized --format chrome
 ```
 
+The `bls12-381` feature keeps Dory and moves it from BN254 to BLS12-381:
+
+```bash
+cargo run --release -p jolt-prover --features profiling,bls12-381 -- \
+    profile --name fibonacci --backend optimized --format chrome
+```
+
+It cannot be combined with `akita`, `field-inline` or `cuda`.
+`scripts/bench/run.py` accepts only `dory` and `akita` suite cases, so
+BLS12-381 runs are local.
+
 The `akita` feature selects the protocol for both proving and verification
 at compile time. Jolt's Akita integration currently supports
 non-zero-knowledge proofs only; `akita` and `zk` cannot be enabled together.
@@ -57,6 +68,16 @@ Workloads and default scales (`--scale <log2 trace length>` overrides):
 (default) is the naive test oracle — absolute numbers are provisional,
 attribution is meaningful relatively — while `optimized` is the performance
 tier, slotting into the same instrumented seams.
+
+Build with `--features profiling,cuda` to select the [CUDA overlay](../../dev/cuda.md).
+For example, `profile --backend cuda --name fibonacci --gpus 0,1 --cuda-strict`
+uses two devices. The default is device 0. Supply 1, 2, 4 or 8 ordinals
+in worker order. Repeating an ordinal creates independent contexts on the
+same card. `--cuda-reserve N` leaves N bytes per physical device free at
+admission. A small or unsupported request, or one exceeding that budget,
+falls back to the previously installed kernel unless `--cuda-strict` is
+set. Setup failures and failures after admission always fail the run.
+CUDA profiles use the `_cuda` suffix.
 
 `profile --backend optimized --streaming instruction-input` opts into the
 stage-3 instruction-input streaming kernel, for either Dory or Akita. The
@@ -169,7 +190,7 @@ Each envelope counts:
 - the instruction claim reduction's construction collect and its storage after
   preparation;
 - the RAM read/write kernel's storage through its first bind, with the RAF
-  evaluation's folded and unmap tables;
+  evaluation's folded table and the final values carried to the output check;
 - the RAM value check's scalar tables at their largest, and the RAM access
   columns that may still be held.
 
@@ -182,7 +203,8 @@ memory.
 
 Artifacts are grouped by run: each invocation writes into
 `benchmark-runs/{timestamp}_{trace_name}/` (with `{trace_name}` =
-`modular_{workload}_{scale}` for Dory or
+`modular_{workload}_{scale}` for BN254 Dory,
+`modular_{workload}_bls12_381_{scale}` for BLS12-381 Dory, or
 `modular_{workload}_akita_{scale}` for Akita, with hyphens in the workload
 mapped to underscores; optimized runs append `_optimized`), and
 `benchmark-runs/latest_{trace_name}` is symlinked to the
@@ -226,10 +248,11 @@ cargo run --release -p jolt-prover --features profiling,akita -- \
 ```
 
 Results accumulate in `benchmark-runs/modular_timings.csv` (per-run CSVs live
-in the run directories). Akita Single rows append `_akita` to the workload
-name; chunked rows also append `_w<chunks>r<levels>`, for example
-`fibonacci_akita_w4r2`. The summary table defaults to Single; select a
-chunked profile with `--protocol akita --akita-chunk-profile w4r2`.
+in the run directories). BLS12-381 Dory rows append `_bls12_381` to the
+workload name (rendered with `--protocol dory-bls12-381`). Akita Single rows
+append `_akita` to the workload name; chunked rows also append
+`_w<chunks>r<levels>`, for example `fibonacci_akita_w4r2`. The summary table
+defaults to Single; select a chunked profile with `--protocol akita --akita-chunk-profile w4r2`.
 `--resume` checks the selected protocol and kernel implementation's
 artifact path. In addition to prover throughput and proof size, the
 CSV records `setup_time_s`, `verifier_parallel_time_s`,
@@ -313,7 +336,39 @@ jq '{hardware_counters, root: (.root | {instructions, cycles, perflevel0}),
 jq '.spans | to_entries | map(select(.value.instructions != null))
     | sort_by(-.value.instructions) | .[:10]
     | map({label: .key, count: .value.count, instructions: .value.instructions})' $S
+
+# The kernel or evaluator type recorded on each span
+jq -r '.kernels[] | [.span, .kernel] | @tsv' $S
 ```
+
+`kernels` lists, under each batch member's `<Relation>::prepare` span label,
+the `SumcheckKernel` type (`std::any::type_name`) its prepare built. Under
+`RamInitialOpeningEvaluation::evaluate` it lists the
+`RamInitialOpeningEvaluation` type that evaluated stage 4's initial RAM
+openings, present when the proof has advice or a committed program image. An
+optional member that is absent from the proof, such as an advice phase when
+the guest takes no advice, has no entry. Two implementations of a relation
+show as different entries only when they are different kernel types: the eager
+and streaming RAM RA virtualization factories build the same type, and
+`run.backend` and `run.streaming_families` tell such runs apart. The
+`SpartanOuterUniskip::prepare` and `SpartanProductUniskip::prepare` entries
+name the `UniskipKernel` serving the uni-skip front instead, such as
+`OptimizedOuterUniskip` or, when the CUDA front is admitted, `CudaOuter`
+(`OptimizedProductUniskip` and `CudaProduct` for product).
+
+A CUDA slot also records `gang_size`, the total `plan_bytes` if a plan
+was formed, and `declined` on fallback. Spartan outer and product record them
+on both their uni-skip and remainder prepare spans. The stage 4 evaluator
+records them only for a batch with advice. For example, a capacity
+decline names the CPU fallback in `kernel` and reports the requested and
+available bytes in `declined`. `devices` lists the descriptors in worker order.
+Once a device slot is admitted, `transfers` reports `host_to_device` and
+`device_to_host` counts, bytes and summed worker wall time in nanoseconds.
+`trace_upload_gbps` divides `trace_bytes`, the value slots, dictionary IDs
+and dictionary sent for the physical rows, by the elapsed time of
+`ResidentTrace::upload` in decimal GB/s. Implicit padding costs no transfer.
+If no admitted slot needed trace rows, `trace_bytes` is 0 and
+`trace_upload_gbps` is `null`.
 
 Arbitrary ad-hoc queries go through Perfetto's `trace_processor` SQL against
 the trace (the same SQL the Perfetto UI runs, now scriptable). Provision the
@@ -537,6 +592,9 @@ microbenchmark counts are available through the opt-in iai-callgrind lane
 ```bash
 cargo run -p jolt-eval --bin measure-objectives -- \
     --objective telemetry:fibonacci:prover_time_s
+# Strict CUDA on GPU 0, including trace upload
+cargo run -p jolt-eval --bin measure-objectives -- \
+    --objective telemetry:fibonacci:cuda_prover_time_s
 # Heap attribution as an objective (builds the profile run with allocative;
 # exact bytes; the root frame after the snapshot label is verbatim):
 cargo run -p jolt-eval --bin measure-objectives -- \

@@ -5,7 +5,7 @@ jolt-akita-verifier::native_batching.rs::AkitaNativeBatching::verify_trace_batch
 jolt-akita-verifier::native_batching.rs::AkitaNativeBatching::verify_trace_batch::batched_verify_embedded#3
 jolt-akita-verifier::native_batching.rs::standalone_session::challenge_vector#0
 jolt-claims::r1cs.rs::lower_claim_expr::challenge#0
-jolt-dory::transcript.rs::JoltToDoryTranscript<'_,T>::challenge_scalar::challenge#0
+jolt-dory::transcript.rs::JoltToDoryTranscript<'_,C,T>::challenge_scalar::challenge#0
 jolt-hyperkzg::kzg.rs::absorb_evaluations::challenge_powers#1
 jolt-hyperkzg::kzg.rs::absorb_witnesses::challenge#1
 jolt-hyperkzg::scheme.rs::HyperKZGScheme::open_table::challenge#1

@@ -13,7 +13,7 @@ use akita_serialization::{AkitaDeserialize, AkitaSerialize};
 use akita_types::setup_claims::SetupPolynomialId;
 use akita_types::{
     AkitaVerifierSetup as BackendVerifierSetup, Commitment as AkitaBackendRingCommitment,
-    CommittedGroup as AkitaBackendCommittedGroup,
+    CommittedGroup as AkitaBackendCommittedGroup, SetupPrefixVerifierRegistry,
 };
 use akita_verifier::AkitaVerifier;
 use jolt_openings::{GroupCommitmentMetadata, GroupSetupMetadata, OpeningsError};
@@ -37,6 +37,7 @@ pub type AkitaDenseCatalog = TrustedScheduleCatalog<AkitaConfig>;
 pub type AkitaBackendCommitment = AkitaBackendCommittedGroup<AkitaField>;
 pub type AkitaBackendCommitmentPayload = AkitaBackendRingCommitment<AkitaField>;
 pub type AkitaBackendVerifierSetup = BackendVerifierSetup<AkitaField>;
+pub type AkitaSetupPrefixes = SetupPrefixVerifierRegistry<AkitaField>;
 pub type AkitaLayoutDigest = [u8; 32];
 pub const SCHEDULE_SELECTION_BYTES: usize = 32;
 
@@ -217,9 +218,59 @@ pub struct AkitaVerifierSetup {
     /// Trusted host state for the single schedule row used by a guest.
     #[serde(default)]
     pub(crate) prepared: Option<PreparedVerifier>,
+    /// Commitments to the seed-derived setup prefixes that rows within this
+    /// setup's capacity fold into; `None` when no row needs one. Computing them
+    /// takes the prover's commitment code, so `jolt-akita` stores them when it
+    /// builds the setup and the verifier takes them from this record as trusted
+    /// setup constants, checking only their seed, slot ids and shapes.
+    #[serde(with = "setup_prefix_bytes")]
+    pub(crate) setup_prefixes: Option<AkitaSetupPrefixes>,
     #[serde(skip)]
     #[doc(hidden)]
     pub backend_cache: BackendVerifierCache,
+}
+
+/// The registry's uncompressed Akita encoding as an optional byte string.
+mod setup_prefix_bytes {
+    use akita_serialization::{AkitaDeserialize, AkitaSerialize, Compress};
+    use serde::de::Error as _;
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_bytes::{ByteBuf, Bytes};
+
+    use super::AkitaSetupPrefixes;
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` passes the field by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(
+        prefixes: &Option<AkitaSetupPrefixes>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let bytes = prefixes
+            .as_ref()
+            .map(|prefixes| {
+                let mut bytes = Vec::with_capacity(prefixes.serialized_size(Compress::No));
+                prefixes
+                    .serialize_uncompressed(&mut bytes)
+                    .map(|()| bytes)
+                    .map_err(S::Error::custom)
+            })
+            .transpose()?;
+        bytes.as_deref().map(Bytes::new).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<AkitaSetupPrefixes>, D::Error> {
+        Option::<ByteBuf>::deserialize(deserializer)?
+            .map(|bytes| {
+                AkitaSetupPrefixes::deserialize_uncompressed_exact(&bytes, &())
+                    .map_err(D::Error::custom)
+            })
+            .transpose()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,14 +383,6 @@ impl AkitaVerifierSetup {
             SetupPolynomialId::new::<AkitaField, AkitaField>(verifier.setup().expanded(), field_len)
         })
         .map_err(akita_error)
-    }
-
-    pub(crate) fn has_backend(&self, flavor: AkitaBackendFlavor) -> bool {
-        self.prepared_for(flavor).is_some()
-            || match flavor {
-                AkitaBackendFlavor::Dense => self.backend_cache.dense.get().is_some(),
-                AkitaBackendFlavor::OneHot => self.backend_cache.one_hot.get().is_some(),
-            }
     }
 
     #[doc(hidden)]

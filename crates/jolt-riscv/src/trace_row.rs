@@ -47,8 +47,8 @@ const REGISTER_NONE: u8 = u8::MAX;
 /// The meta word holds the circuit flags in its low `NUM_CIRCUIT_FLAGS` bits (16
 /// in base builds, 26 with field-inline), then the instruction flags without
 /// `IsNoop`: the flags below `IsNoop` keep their bit and the ones above it move
-/// down one. `IsNoop` is derived from `bytecode_pc == 0`, and the immediate's
-/// sign is control bit 7.
+/// down one. `IsNoop` is derived from `bytecode_pc == NOOP_PC`, and the
+/// immediate's sign is control bit 7.
 const META_INSTRUCTION_FLAGS_SHIFT: u32 = NUM_CIRCUIT_FLAGS as u32;
 const META_CIRCUIT_FLAGS_MASK: u32 = (1 << META_INSTRUCTION_FLAGS_SHIFT) - 1;
 const IS_NOOP_BIT: u32 = InstructionFlags::IsNoop as u32;
@@ -63,7 +63,6 @@ const VIRTUAL_SEQUENCE_PRESENT: u8 = 1 << 3;
 const INTEGER_RS1: u8 = 1 << 4;
 const INTEGER_RS2: u8 = 1 << 5;
 const INTEGER_RD: u8 = 1 << 6;
-const IMM_NEGATIVE: u8 = 1 << 7;
 
 const _: () = {
     assert!(META_INSTRUCTION_FLAGS_SHIFT + META_STORED_INSTRUCTION_FLAG_BITS <= u32::BITS);
@@ -175,6 +174,7 @@ pub enum TraceRowError {
 /// [`JoltTraceRow::new`] packs them and the [`JoltTraceRow`] accessors read
 /// them back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::NoUninit))]
 #[repr(C)]
 struct TraceValueSlots {
     slot0: u64,
@@ -185,6 +185,7 @@ struct TraceValueSlots {
 
 /// Compact, copyable proof-facing trace row (balanced packed, 64 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::NoUninit))]
 #[repr(C)]
 pub struct JoltTraceRow {
     values: TraceValueSlots,
@@ -201,6 +202,122 @@ pub struct JoltTraceRow {
     rs2_id: u8,
     rd_id: u8,
     control: u8,
+}
+
+use layout::{IMM_NEGATIVE, LOAD, NOOP_PC, STORE};
+
+/// Physical offsets in the row and the logical decoding shared by native
+/// accessors and device header generators. No instruction sets both Load and
+/// Store (the `load_store_exclusive` test in `instructions` pins the flag
+/// table), so a decoder may test the two flags in either order.
+#[doc(hidden)]
+pub mod layout {
+    use super::{
+        pack_meta, CircuitFlags, InstructionFlagSet, InstructionFlags, JoltTraceRow,
+        TraceValueSlots, INTEGER_RD, INTEGER_RS1, INTEGER_RS2, META_INSTRUCTION_FLAGS_SHIFT,
+    };
+    use core::mem::offset_of;
+
+    pub const SIZE: usize = size_of::<JoltTraceRow>();
+    pub const IMM_NEGATIVE: u8 = 1 << 7;
+    pub const INTEGER_MASKS: [u8; 3] = [INTEGER_RS1, INTEGER_RS2, INTEGER_RD];
+    pub const INSTRUCTION_SHIFT: u32 = META_INSTRUCTION_FLAGS_SHIFT;
+
+    /// Bit after removing the profile-dependent offset. IsNoop is not stored.
+    pub fn instruction_mask(flag: InstructionFlags) -> u32 {
+        pack_meta(Default::default(), InstructionFlagSet::default().set(flag)) >> INSTRUCTION_SHIFT
+    }
+
+    pub const LOAD: u32 = 1 << CircuitFlags::Load as u32;
+    pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
+    pub const VIRTUAL: u32 = 1 << CircuitFlags::VirtualInstruction as u32;
+    pub const FIRST: u32 = 1 << CircuitFlags::IsFirstInSequence as u32;
+    pub const WRITE_LOOKUP_OUTPUT: u32 = 1 << CircuitFlags::WriteLookupOutputToRD as u32;
+    pub const NOOP_PC: u32 = 0;
+
+    macro_rules! fields {
+        ($($field:ident),*) => {
+            pub const FIELDS: &[(&str, usize)] = &[
+                $((stringify!($field), offset_of!(JoltTraceRow, $field)),)*
+            ];
+        };
+    }
+
+    fields!(
+        values,
+        unexpanded_pc,
+        imm_abs,
+        bytecode_pc,
+        meta,
+        jolt_tag,
+        virtual_sequence_remaining,
+        rs1_id,
+        rs2_id,
+        rd_id,
+        control
+    );
+
+    #[derive(Clone, Copy)]
+    pub struct Value {
+        pub name: &'static str,
+        pub load: Option<usize>,
+        pub store: Option<usize>,
+        pub other: Option<usize>,
+    }
+
+    macro_rules! offset {
+        (zero) => {
+            None
+        };
+        ($slot:ident) => {
+            Some(offset_of!(JoltTraceRow, values) + offset_of!(TraceValueSlots, $slot))
+        };
+    }
+    macro_rules! read {
+        ($row:ident, zero) => {
+            0
+        };
+        ($row:ident, $slot:ident) => {
+            $row.values.$slot
+        };
+    }
+
+    macro_rules! values {
+        ($($name:ident: $load:ident, $store:ident, $other:ident;)*) => {
+            pub const VALUES: &[Value] = &[$(Value {
+                name: stringify!($name),
+                load: offset!($load),
+                store: offset!($store),
+                other: offset!($other),
+            }),*];
+
+            impl JoltTraceRow {
+                $(
+                    #[inline(always)]
+                    pub fn $name(&self) -> u64 {
+                        if self.is_load() {
+                            read!(self, $load)
+                        } else if self.is_store() {
+                            read!(self, $store)
+                        } else {
+                            read!(self, $other)
+                        }
+                    }
+                )*
+            }
+        };
+    }
+
+    values! {
+        //                 Load   Store  Other
+        rs1_value:         slot0, slot0, slot0;
+        rs2_value:         zero,  slot1, slot1;
+        rd_pre_value:      slot2, zero,  slot2;
+        rd_write_value:    slot3, zero,  slot3;
+        ram_address:       slot1, slot3, zero;
+        ram_read_value:    slot3, slot2, zero;
+        ram_write_value:   slot3, slot1, zero;
+    }
 }
 
 #[cfg(feature = "serialization")]
@@ -242,7 +359,7 @@ impl Default for JoltTraceRow {
             JoltInstructionRow::default(),
             RegisterState::default(),
             RamAccess::NoOp,
-            0,
+            NOOP_PC,
         )
         .expect("the canonical no-op satisfies the checked row contract")
     }
@@ -268,10 +385,10 @@ impl JoltTraceRow {
         let circuit_flags = lowered.circuit_flags();
         let instruction_flags = lowered.instruction_flags();
         let is_noop = instruction_flags.get(InstructionFlags::IsNoop);
-        // `is_noop` and `instruction_flags` derive `IsNoop` from `bytecode_pc == 0`,
+        // `is_noop` and `instruction_flags` derive `IsNoop` from `bytecode_pc == NOOP_PC`,
         // which this check makes exact; `new` is the only constructor (`Default`
         // calls it).
-        if is_noop != (bytecode_pc == 0) {
+        if is_noop != (bytecode_pc == NOOP_PC) {
             return Err(TraceRowError::InvalidBytecodePc {
                 kind,
                 pc: bytecode_pc,
@@ -384,71 +501,6 @@ impl JoltTraceRow {
             rd_id: checked_register_id(instruction.operands.rd)?,
             control,
         })
-    }
-
-    #[inline(always)]
-    pub fn rs1_value(&self) -> u64 {
-        self.values.slot0
-    }
-
-    #[inline(always)]
-    pub fn rs2_value(&self) -> u64 {
-        if self.is_load() {
-            0
-        } else {
-            self.values.slot1
-        }
-    }
-
-    #[inline(always)]
-    pub fn rd_pre_value(&self) -> u64 {
-        if self.is_store() {
-            0
-        } else {
-            self.values.slot2
-        }
-    }
-
-    #[inline(always)]
-    pub fn rd_write_value(&self) -> u64 {
-        if self.is_store() {
-            0
-        } else {
-            self.values.slot3
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_address(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot1
-        } else if self.is_store() {
-            self.values.slot3
-        } else {
-            0
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_read_value(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot3
-        } else if self.is_store() {
-            self.values.slot2
-        } else {
-            0
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_write_value(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot3
-        } else if self.is_store() {
-            self.values.slot1
-        } else {
-            0
-        }
     }
 
     /// Expanded PC (local bytecode index) as a raw integer.
@@ -584,17 +636,17 @@ impl JoltTraceRow {
 
     #[inline(always)]
     pub fn is_load(&self) -> bool {
-        self.meta & (1 << CircuitFlags::Load as u32) != 0
+        self.meta & LOAD != 0
     }
 
     #[inline(always)]
     pub fn is_store(&self) -> bool {
-        self.meta & (1 << CircuitFlags::Store as u32) != 0
+        self.meta & STORE != 0
     }
 
     #[inline(always)]
     pub fn is_noop(&self) -> bool {
-        self.bytecode_pc == 0
+        self.bytecode_pc == NOOP_PC
     }
 
     /// Stable final-row identity, reconstructed from the cached tag.

@@ -29,14 +29,14 @@ pub static SETUP_DIGEST: Option<[u8; 64]> = None;"#;
 };
 macro_rules! provable_with_config {
     ($item: item) => {
-        #[jolt::provable(
+        #[cfg_attr(feature = "guest", jolt::provable(
             input_error = 0,
             max_input_size = 4096,
             max_output_size = 4096,
             heap_size = 33554432,
             stack_size = 4096,
             max_trace_length = 16777216
-        )]
+        ))]
         $item
     };
 }"#;

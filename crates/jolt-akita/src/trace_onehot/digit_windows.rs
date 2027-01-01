@@ -14,9 +14,7 @@ use crate::AkitaField;
 /// Keep four on other targets to avoid spilling on baseline SSE2.
 const TILE: usize = if cfg!(target_arch = "aarch64") { 8 } else { 4 };
 
-/// Shifted views resolved per pass over a destination. Every production batch
-/// fits in one pass: at most `D / one_hot_k` (commit.rs) and below
-/// `DOT_BATCH * NTT_MIN_SHIFTS_PER_RING` (ntt_commit.rs).
+/// Shifted views resolved per pass over a destination.
 const VIEW_BATCH: usize = 64;
 
 /// One destination ring element as unreduced [`Fp128x8i32`] lanes.

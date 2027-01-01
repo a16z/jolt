@@ -1,22 +1,16 @@
 //! Safety properties of the generated code (spec AC11 / invariant 6).
-//!
-//! Two claims that must hold for a backend that executes guest-controlled
-//! data in-process:
-//! 1. the finalized code mapping is never writable and executable at once;
-//! 2. a guest access outside the admitted RAM domain surfaces as a defined
-//!    error, not as undefined behaviour.
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #![expect(clippy::expect_used, clippy::panic)]
 
-use common::constants::{RAM_START_ADDRESS, STACK_CANARY_SIZE};
+use common::constants::{RAM_START_ADDRESS, REGISTER_COUNT, STACK_CANARY_SIZE};
 use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout};
 use jolt_platform::JOLT_ADVICE_WRITE_CALL_ID;
 use jolt_program::execution::{
     ChunkedExecutionBackend, ExecutionBackend, JoltProgram, TraceError, TraceInputs,
 };
 use jolt_program::expand::{expand_instruction, ExpansionAllocator};
-use jolt_riscv::instructions::VirtualHostIO;
+use jolt_riscv::instructions::{VirtualAdviceLoad, VirtualHostIO};
 use jolt_riscv::{
     JoltInstructionKind as Kind, JoltInstructionRow, NormalizedOperands, RamAccess, RamWrite,
     RV64IMAC_JOLT,
@@ -28,7 +22,7 @@ use jolt_tracer_x86::harness::{
 use jolt_tracer_x86::{RunOutput, X86TracerBackend};
 use tracer::instruction::Instruction;
 
-const REGS: usize = common::constants::REGISTER_COUNT as usize;
+const REGS: usize = REGISTER_COUNT as usize;
 
 fn row(kind: Kind, rs1: Option<u8>, rd: Option<u8>, imm: i128) -> JoltInstructionRow {
     JoltInstructionRow {
@@ -43,6 +37,22 @@ fn row(kind: Kind, rs1: Option<u8>, rd: Option<u8>, imm: i128) -> JoltInstructio
         virtual_sequence_remaining: None,
         is_first_in_sequence: true,
         is_compressed: false,
+    }
+}
+
+#[test]
+fn rejects_register_offsets_outside_the_guest_register_file() {
+    for (rs1, rs2, rd) in [
+        (REGISTER_COUNT, 2, 3),
+        (1, REGISTER_COUNT, 3),
+        (1, 2, REGISTER_COUNT),
+    ] {
+        let mut add = row(Kind::ADD, Some(rs1), Some(rd), 0);
+        add.operands.rs2 = Some(rs2);
+        assert!(matches!(
+            compile_program(&single_row_program(add)),
+            Err(TraceError::Backend("integer register index out of range"))
+        ));
     }
 }
 
@@ -710,6 +720,43 @@ fn tracing_rejects_a_stall() {
         backend.execute(&program, inputs, 1),
         Err(TraceError::EndedWithoutHalt { pc: TEST_ADDR })
     ));
+}
+
+/// Eager tracing answers advice-tape reads from the seed log: each load's
+/// destination holds the tape's next little-endian bytes.
+#[test]
+fn tracing_replays_advice_tape_reads() {
+    let mut rows = Vec::new();
+    for (i, bytes) in [1, 2, 4, 8].into_iter().enumerate() {
+        let mut load = row(
+            Kind::VirtualAdviceLoad(VirtualAdviceLoad(())),
+            None,
+            Some(5 + i as u8),
+            bytes,
+        );
+        load.address += 4 * i;
+        rows.push(load);
+    }
+    rows.push(terminal_row(TEST_ADDR + 16));
+    let program = JoltProgram::from_parts(
+        minimal_elf(TEST_ADDR),
+        rows,
+        Vec::new(),
+        RAM_START_ADDRESS + 1024,
+        TEST_ADDR,
+    );
+    let tape: Vec<u8> = (1..=15).collect();
+    let inputs = TraceInputs::new(Vec::new(), Vec::new(), Vec::new(), memory_config())
+        .with_advice_tape(Some(tape.clone()));
+    let output = X86TracerBackend::new()
+        .trace(&program, inputs)
+        .expect("trace advice reads");
+    let loaded: Vec<u64> = output.trace.rows()[..4]
+        .iter()
+        .map(|load| load.registers().rd.expect("advice load result").post_value)
+        .collect();
+    assert_eq!(loaded, [0x01, 0x0302, 0x0706_0504, 0x0f0e_0d0c_0b0a_0908]);
+    assert_eq!(output.advice_tape, Some(tape));
 }
 
 fn minimal_elf(entry: u64) -> Vec<u8> {

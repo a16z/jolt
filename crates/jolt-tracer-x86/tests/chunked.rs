@@ -48,7 +48,7 @@ fn assert_chunks_compose_spaced(
         backend.set_min_checkpoint_spacing_rows(rows);
     }
 
-    for &chunk_size in chunk_sizes {
+    for &chunk_size in chunk_sizes.iter().chain(min_spacing.iter()) {
         let summary = backend
             .execute(&program, inputs.clone(), chunk_size)
             .expect("chunked execute failed");
@@ -82,6 +82,15 @@ fn assert_chunks_compose_spaced(
                 .map(|checkpoint| checkpoint.skip_rows())
                 .max()
                 .unwrap_or(0);
+            let longest = program
+                .expanded_bytecode
+                .chunk_by(|a, b| a.address == b.address)
+                .map(<[_]>::len)
+                .max()
+                .expect("nonempty guest");
+            if chunk_size == spacing && longest <= spacing {
+                assert!(max_skip < longest, "checkpoint missed its chunk start");
+            }
             assert!(
                 max_skip < 2 * spacing,
                 "chunk_size {chunk_size}: max skip_rows {max_skip} exceeds the \

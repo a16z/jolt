@@ -43,7 +43,7 @@ parallel = ["dep:rayon"]
 allocative = ["dep:allocative"]
 # spongefish `Encoding` for every field, so `F: JoltField` can be absorbed.
 spongefish = ["dep:spongefish"]
-# Byte views of `Fp128` for device buffers (`jolt-metal`).
+# Byte views of `Fp128` for device buffers (`jolt-metal`, `jolt-cuda`).
 bytemuck = ["dep:bytemuck"]
 fp128-proof-linkage = ["asm"]
 fp64-proof-linkage = []

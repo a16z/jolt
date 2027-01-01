@@ -229,8 +229,9 @@ impl MemoryBudget {
     /// lower bound on the memory a proof needs nor an allocator or RSS figure.
     /// Not reserved:
     ///
-    /// - the unpriced batch members' own tables: the output-check and RA
-    ///   claim-reduction kernels', the instruction read-RAF, and the
+    /// - the unpriced batch members' own tables: the output check's, except
+    ///   the final values [`RamReadWriteBytes`] prices, the RA
+    ///   claim-reduction kernel's, the instruction read-RAF, and the
     ///   field-register kernels, stage 2's field-inline claim reduction
     ///   included;
     /// - the RAM read-write and RAF kernels' later binds and the matrices,
@@ -417,12 +418,13 @@ mod tests {
 
     /// The stage-3 state after the first bind: the instruction input's five
     /// operand tables and packed flag words at `PREFIX / 2` entries each and
-    /// its four-value flag table, beside the shift's eight prefix–suffix
-    /// tables and the register claim reduction's two, `2^ceil(log_t/2)`
-    /// entries each. The session keeps the `u32` RAM address column, and the
-    /// two `u64` value columns stage 2 queued for a background drop stay
-    /// reserved as an outstanding generation, `PREFIX` entries each when the
-    /// last proof row accesses RAM.
+    /// its four-value flag table. Shift keeps six prefix and four suffix
+    /// columns, each suffix at least half as long as a prefix, beside
+    /// the register reduction's `Q` and split-equality tables, which together
+    /// hold at least two prefix columns. The session keeps the `u32` RAM
+    /// address column, and the two `u64` value columns stage 2 queued for a
+    /// background drop stay reserved as an outstanding generation, `PREFIX`
+    /// entries each when the last proof row accesses RAM.
     fn stage_three_reserves_its_state<F: JoltField>() {
         let (half, prefix) = (PREFIX / 2, 1usize << LOG_T.div_ceil(2));
         let floor = (5 * half + 4 + 8 * prefix + 2 * prefix) * size_of::<F>()
