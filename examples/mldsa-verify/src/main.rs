@@ -99,8 +99,8 @@ pub fn main() {
             .iter()
             .find(|v| v.level == level)
             .expect("--prove takes 44, 65 or 87");
-        let target_dir = "/tmp/jolt-guest-targets";
-        let mut program = guest::compile_mldsa_verify_inlines(target_dir);
+        let target_dir = jolt_sdk::host::default_target_dir();
+        let mut program = guest::compile_mldsa_verify_inlines(&target_dir.to_string_lossy());
         let shared = guest::preprocess_shared_mldsa_verify_inlines(&mut program).unwrap();
         let prover_preprocessing = guest::preprocess_prover_mldsa_verify_inlines(shared);
         let verifier_preprocessing =

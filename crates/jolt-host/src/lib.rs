@@ -8,7 +8,6 @@ mod program;
 
 pub use program::profile_output_dir;
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Error as IoError;
 use std::path::PathBuf;
 use std::process::Command;
@@ -26,13 +25,20 @@ struct CargoMetadata {
     target_directory: PathBuf,
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes.iter().fold(OFFSET_BASIS, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+    })
+}
+
 impl CargoMetadata {
     fn guest_target_dir(&self) -> PathBuf {
-        let mut workspace = DefaultHasher::new();
-        self.workspace_root.hash(&mut workspace);
+        let hash = fnv1a_64(self.workspace_root.as_os_str().as_encoded_bytes());
         self.target_directory
             .join("jolt-guest-targets")
-            .join(format!("{:016x}", workspace.finish()))
+            .join(format!("{hash:016x}"))
     }
 }
 
@@ -56,7 +62,8 @@ impl CargoMetadata {
     reason = "the infallible host build API reports cargo failures by panicking"
 )]
 pub fn default_target_dir() -> PathBuf {
-    let output = Command::new("cargo")
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .output()
         .expect("failed to run cargo metadata");
