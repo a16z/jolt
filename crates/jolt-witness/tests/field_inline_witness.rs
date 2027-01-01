@@ -112,7 +112,7 @@ fn enc(value: u64) -> FieldEncodedValue {
     FieldEncodedValue::from_u64(value)
 }
 
-fn fr(value: u64) -> Fp128 {
+fn fe(value: u64) -> Fp128 {
     Fp128::from_u64(value)
 }
 
@@ -219,21 +219,21 @@ fn field_inline_public_provider_materializes_views() {
 
     assert_eq!(
         field_rd_inc_column(&provider),
-        vec![fr(13), fr(17), fr(221), fr(0)]
+        vec![fe(13), fe(17), fe(221), fe(0)]
     );
 
     let products = owned_view(
         &provider,
         FieldInlinePolynomialId::Virtual(FieldInlineVirtualPolynomial::FieldProduct),
     );
-    assert_eq!(&products[..4], &[fr(0), fr(0), fr(221), fr(0)]);
+    assert_eq!(&products[..4], &[fe(0), fe(0), fe(221), fe(0)]);
 
     let mul_flags = JoltWitnessOracle::<Fp128>::oracle_table(
         &witness,
         JoltPolynomialId::Virtual(JoltVirtualPolynomial::OpFlags(CircuitFlags::FieldMul)),
     )
     .unwrap();
-    assert_eq!(&mul_flags[..4], &[fr(0), fr(0), fr(1), fr(0)]);
+    assert_eq!(&mul_flags[..4], &[fe(0), fe(0), fe(1), fe(0)]);
 }
 
 #[test]
@@ -324,11 +324,11 @@ fn public_bridge_rows_keep_x_register_and_field_register_witnesses_disjoint() {
         JoltPolynomialId::Committed(JoltCommittedPolynomial::RdInc),
     )
     .unwrap();
-    assert_eq!(ordinary, vec![fr(0), fr(19), fr(0), fr(0)]);
+    assert_eq!(ordinary, vec![fe(0), fe(19), fe(0), fe(0)]);
 
     assert_eq!(
         field_rd_inc_column(&provider),
-        vec![fr(19), fr(0), fr(0), fr(0)]
+        vec![fe(19), fe(0), fe(0), fe(0)]
     );
 }
 
@@ -360,7 +360,7 @@ fn plane_accessor_serves_the_attached_field_inline_view() {
                 FieldInlineCommittedPolynomial::FieldRdInc,
             ))
             .unwrap(),
-        vec![fr(13), fr(17), fr(221), fr(0)]
+        vec![fe(13), fe(17), fe(221), fe(0)]
     );
 }
 

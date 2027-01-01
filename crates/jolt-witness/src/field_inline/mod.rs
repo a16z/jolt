@@ -807,7 +807,7 @@ mod tests {
         FieldEncodedValue::from_u64(value)
     }
 
-    fn fr(value: u64) -> Fp128 {
+    fn fe(value: u64) -> Fp128 {
         Fp128::from_u64(value)
     }
 
@@ -986,19 +986,19 @@ mod tests {
             &provider,
             FieldInlinePolynomialId::Virtual(FieldInlineVirtualPolynomial::FieldRdValue),
         );
-        assert_eq!(&rd_values[..4], &[fr(5), fr(7), fr(35), fr(0)]);
+        assert_eq!(&rd_values[..4], &[fe(5), fe(7), fe(35), fe(0)]);
 
         let rs2_values = owned_view(
             &provider,
             FieldInlinePolynomialId::Virtual(FieldInlineVirtualPolynomial::FieldRs2Value),
         );
-        assert_eq!(&rs2_values[..4], &[fr(0), fr(0), fr(7), fr(0)]);
+        assert_eq!(&rs2_values[..4], &[fe(0), fe(0), fe(7), fe(0)]);
 
         let products = owned_view(
             &provider,
             FieldInlinePolynomialId::Virtual(FieldInlineVirtualPolynomial::FieldProduct),
         );
-        assert_eq!(&products[..4], &[fr(0), fr(0), fr(35), fr(0)]);
+        assert_eq!(&products[..4], &[fe(0), fe(0), fe(35), fe(0)]);
     }
 
     #[test]
@@ -1011,28 +1011,28 @@ mod tests {
             FieldInlinePolynomialId::Virtual(FieldInlineVirtualPolynomial::FieldRegistersVal),
         );
         let index = |register: usize, cycle: usize| register * 8 + cycle;
-        assert_eq!(registers_val[index(2, 0)], fr(0));
-        assert_eq!(registers_val[index(2, 1)], fr(5));
-        assert_eq!(registers_val[index(3, 2)], fr(7));
-        assert_eq!(registers_val[index(1, 3)], fr(35));
-        assert_eq!(registers_val[index(1, 7)], fr(35));
+        assert_eq!(registers_val[index(2, 0)], fe(0));
+        assert_eq!(registers_val[index(2, 1)], fe(5));
+        assert_eq!(registers_val[index(3, 2)], fe(7));
+        assert_eq!(registers_val[index(1, 3)], fe(35));
+        assert_eq!(registers_val[index(1, 7)], fe(35));
 
         let rs1_ra = owned_view(
             &provider,
             FieldInlinePolynomialId::Virtual(FieldInlineVirtualPolynomial::FieldRs1Ra),
         );
-        assert_eq!(rs1_ra[index(2, 2)], fr(1));
-        assert_eq!(rs1_ra[index(1, 3)], fr(1));
-        assert_eq!(rs1_ra[index(3, 2)], fr(0));
+        assert_eq!(rs1_ra[index(2, 2)], fe(1));
+        assert_eq!(rs1_ra[index(1, 3)], fe(1));
+        assert_eq!(rs1_ra[index(3, 2)], fe(0));
 
         let rd_wa = owned_view(
             &provider,
             FieldInlinePolynomialId::Virtual(FieldInlineVirtualPolynomial::FieldRdWa),
         );
-        assert_eq!(rd_wa[index(2, 0)], fr(1));
-        assert_eq!(rd_wa[index(3, 1)], fr(1));
-        assert_eq!(rd_wa[index(1, 2)], fr(1));
-        assert_eq!(rd_wa[index(10, 3)], fr(0));
+        assert_eq!(rd_wa[index(2, 0)], fe(1));
+        assert_eq!(rd_wa[index(3, 1)], fe(1));
+        assert_eq!(rd_wa[index(1, 2)], fe(1));
+        assert_eq!(rd_wa[index(10, 3)], fe(0));
     }
 
     #[test]
@@ -1115,7 +1115,7 @@ mod tests {
             assert!(Arc::ptr_eq(&provider.trace_data, &backend.trace.trace));
             let registers: Vec<(usize, FieldInlineRegisterReadWriteRow<Fp128>)> =
                 provider.field_inline_register_read_write_rows().unwrap();
-            assert_eq!(registers[1].1.rs1.unwrap().value, fr(3));
+            assert_eq!(registers[1].1.rs1.unwrap().value, fe(3));
             assert_eq!(
                 owned_view(&provider, FieldInlineCommittedPolynomial::FieldRdInc)[1],
                 Fp128::from_u128((3u128 << 64) + 8)

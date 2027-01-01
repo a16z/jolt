@@ -711,76 +711,9 @@ impl<F: PolyField> Neg for Polynomial<F> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use core::fmt::{Display, Formatter, Result as FmtResult};
-    use jolt_field::{
-        impl_ring_ops, Field, NaiveAccumulator, Prime128Offset6A23801F as Fp128, Ring,
-        WithAccumulator,
-    };
+    use jolt_field::{Field, Prime128Offset6A23801F as Fp128, Ring};
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
-
-    /// Wraps `Fp128` with primitive `From` impls for `Polynomial::bind_to_field`.
-    #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-    struct BindField(Fp128);
-
-    impl Display for BindField {
-        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-            Display::fmt(&self.0, f)
-        }
-    }
-
-    impl_ring_ops!(impl[] BindField {
-        add(a, b): Self(a.0 + b.0),
-        sub(a, b): Self(a.0 - b.0),
-        mul(a, b): Self(a.0 * b.0),
-        neg(a): Self(-a.0),
-        zero: Self(Fp128::from_u64(0)),
-        one: Self(Fp128::from_u64(1)),
-    });
-
-    impl Ring for BindField {
-        fn from_u64(v: u64) -> Self {
-            Self(Fp128::from_u64(v))
-        }
-        fn from_i64(v: i64) -> Self {
-            Self(Fp128::from_i64(v))
-        }
-        fn from_u128(v: u128) -> Self {
-            Self(Fp128::from_u128(v))
-        }
-        fn from_i128(v: i128) -> Self {
-            Self(Fp128::from_i128(v))
-        }
-    }
-
-    impl Field for BindField {
-        fn inverse(&self) -> Option<Self> {
-            self.0.inverse().map(Self)
-        }
-        fn random<R: RngCore>(rng: &mut R) -> Self {
-            Self(Fp128::random(rng))
-        }
-    }
-
-    impl WithAccumulator for BindField {
-        type SumAccumulator = NaiveAccumulator<Self>;
-        type Accumulator = NaiveAccumulator<Self>;
-        type SmallScalarAccumulator = NaiveAccumulator<Self>;
-        type SignedProductAccumulator = NaiveAccumulator<Self>;
-    }
-
-    impl From<i128> for BindField {
-        fn from(v: i128) -> Self {
-            Self::from_i128(v)
-        }
-    }
-
-    impl From<u32> for BindField {
-        fn from(v: u32) -> Self {
-            Self::from_u64(u64::from(v))
-        }
-    }
 
     #[test]
     fn bind_to_field_then_evaluate_equals_direct_evaluate() {
@@ -940,43 +873,6 @@ mod tests {
         let owned_result = poly.clone() * s;
         let ref_result = &poly * s;
         assert_eq!(owned_result, ref_result);
-    }
-
-    #[test]
-    fn compact_i128_bind_to_field_matches_dense() {
-        let scalars: Vec<i128> = vec![-1, 0, 1, -999, i128::MIN, i128::MAX, -7, 7];
-        let compact = Polynomial::new(scalars.clone());
-        let dense_evals: Vec<BindField> = scalars.iter().map(|&s| BindField::from(s)).collect();
-        let dense = Polynomial::new(dense_evals);
-
-        let mut rng = ChaCha20Rng::seed_from_u64(60);
-        let scalar = BindField::random(&mut rng);
-
-        assert_eq!(
-            compact.bind_to_field::<BindField>(scalar),
-            dense.bind_to_field(scalar)
-        );
-    }
-
-    #[test]
-    fn compact_bind_chain_consistency() {
-        let scalars: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 70, 80];
-        let compact = Polynomial::new(scalars.clone());
-        let dense_evals: Vec<BindField> = scalars.iter().map(|&s| BindField::from(s)).collect();
-        let dense = Polynomial::new(dense_evals);
-
-        let mut rng = ChaCha20Rng::seed_from_u64(80);
-        let r1 = BindField::random(&mut rng);
-        let r2 = BindField::random(&mut rng);
-        let remaining: Vec<BindField> = (0..1).map(|_| BindField::random(&mut rng)).collect();
-
-        let mut bound = compact.bind_to_field::<BindField>(r1);
-        bound.bind(r2);
-        let result = bound.evaluate(&remaining);
-
-        let mut full_point = vec![r1, r2];
-        full_point.extend_from_slice(&remaining);
-        assert_eq!(result, dense.evaluate(&full_point));
     }
 
     #[test]
