@@ -8,9 +8,7 @@
 //! a different final state — a matching state would mean absorbed bytes are
 //! ignored or collide.
 
-use jolt_transcript::{
-    protocol_tag, prover_transcript, Blake2b512, Keccak, PoseidonSponge, Transcript,
-};
+use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512, Keccak, Transcript};
 use libfuzzer_sys::fuzz_target;
 use spongefish::DuplexSpongeInit;
 
@@ -110,5 +108,4 @@ fuzz_target!(|data: &[u8]| {
 
     check::<Blake2b512>(&ops, total_absorbed, position, mask);
     check::<Keccak>(&ops, total_absorbed, position, mask);
-    check::<PoseidonSponge>(&ops, total_absorbed, position, mask);
 });

@@ -351,19 +351,12 @@ pub trait SmallScalarLayout: MontConfig<N> {
     type Bucket: SmallScalarBucket<Self>;
 }
 
-#[cfg(feature = "bls12-381")]
-use ark_bls12_381::FrConfig as Bls12381FrConfig;
 #[cfg(feature = "bn254")]
 use ark_bn254::FrConfig as Bn254FrConfig;
 
 #[cfg(feature = "bn254")]
 impl SmallScalarLayout for Bn254FrConfig {
     type Bucket = Limbs<5>;
-}
-
-#[cfg(feature = "bls12-381")]
-impl SmallScalarLayout for Bls12381FrConfig {
-    type Bucket = Limbs<6>;
 }
 
 /// Unreduced sum of one sign's terms. Values are Montgomery limbs below p.
@@ -948,44 +941,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bls12-381")]
-    fn small_scalar_accumulator_reduces_beyond_six_limbs<F: Scalar>()
-    where
-        F::Config: SmallScalarLayout<Bucket = Limbs<6>>,
-    {
-        use ark_ff::PrimeField;
-
-        let raw = BigInt([u64::MAX; 6]);
-        let radix_inverse = InnerFr::<F::Config>::new_unchecked(BigInt::from(1u64));
-        let expected =
-            InnerFr::<F::Config>::from_le_bytes_mod_order(&raw.to_bytes_le()) * radix_inverse;
-        let full = FrSmallScalarAccumulator::<F> {
-            pos: Limbs(raw.0),
-            ..FrSmallScalarAccumulator::default()
-        };
-        let value = InnerFr::<F::Config>::from(23u64);
-        let x = F::from(value);
-
-        let mut added = full;
-        added.add(x);
-        assert_eq!(added.reduce().montgomery(), expected + value);
-
-        let mut multiplied = full;
-        multiplied.fmadd_u64(x, u64::MAX);
-        assert_eq!(
-            multiplied.reduce().montgomery(),
-            expected + value * InnerFr::<F::Config>::from(u64::MAX)
-        );
-
-        let mut merged = full;
-        let mut doubled = expected;
-        for _ in 0..130 {
-            merged.merge(merged);
-            doubled += doubled;
-            assert_eq!(merged.reduce().montgomery(), doubled);
-        }
-    }
-
     fn signed_product_accumulator_reduces_and_merges<F: Scalar>() {
         let terms = [
             (F::from_u64(3), S256::from_i128(17)),
@@ -1152,18 +1107,9 @@ mod tests {
         };
     }
 
-    #[cfg(feature = "bls12-381")]
-    use {crate::Bls12381Fr, ark_bls12_381::FrConfig as Bls12381Config};
     #[cfg(feature = "bn254")]
     use {crate::Fr, ark_bn254::FrConfig as Bn254Config};
 
     #[cfg(feature = "bn254")]
     scalar_tests!(bn254, Fr, Bn254Config);
-    #[cfg(feature = "bls12-381")]
-    scalar_tests!(
-        bls12_381,
-        Bls12381Fr,
-        Bls12381Config,
-        small_scalar_accumulator_reduces_beyond_six_limbs
-    );
 }

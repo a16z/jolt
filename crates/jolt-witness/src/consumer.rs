@@ -430,9 +430,9 @@ mod tests {
     use super::*;
     use crate::testing::with_sample_backend;
     use crate::witnesses::{Extract, NextUnexpandedPc, ToField, UnexpandedPc};
-    use crate::BundleSource;
+    use crate::{BundleSource, JoltWitnessOracle};
     use jolt_claims::protocols::jolt::JoltPolynomialId;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
     use std::sync::Arc;
 
     /// A hand-implemented bundle carrying a lookahead witness, so chunk
@@ -580,8 +580,8 @@ mod tests {
     fn bundle_columns_match_the_oracle_walk() {
         with_sample_backend(|backend| {
             let rows: Vec<WindowBundle> = backend.bundles().unwrap();
-            let column: Vec<Fr> = rows.iter().map(|bundle| bundle.pc.to_field()).collect();
-            let table = crate::JoltWitnessOracle::<Fr>::oracle_table(
+            let column: Vec<Fp128> = rows.iter().map(|bundle| bundle.pc.to_field()).collect();
+            let table = JoltWitnessOracle::<Fp128>::oracle_table(
                 backend,
                 JoltPolynomialId::Virtual(
                     jolt_claims::protocols::jolt::JoltVirtualPolynomial::UnexpandedPC,

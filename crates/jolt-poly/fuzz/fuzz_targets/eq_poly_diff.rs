@@ -1,10 +1,10 @@
 #![no_main]
 
-use jolt_field::{CanonicalEncoding, Fr};
+use jolt_field::{CanonicalEncoding, Prime128Offset6A23801F as Fp128};
 use jolt_poly::{eq_index_msb, EqPolynomial, TensorEqTable};
 use libfuzzer_sys::fuzz_target;
 
-const SCALAR_BYTES: usize = 32;
+const SCALAR_BYTES: usize = 16;
 const MAX_NUM_VARS: usize = 10;
 
 fuzz_target!(|data: &[u8]| {
@@ -15,10 +15,10 @@ fuzz_target!(|data: &[u8]| {
     if data.len() < 1 + num_vars * SCALAR_BYTES {
         return;
     }
-    let point: Vec<Fr> = (0..num_vars)
+    let point: Vec<Fp128> = (0..num_vars)
         .map(|i| {
             let start = 1 + i * SCALAR_BYTES;
-            <Fr as CanonicalEncoding>::from_bytes_le_reduced(&data[start..start + SCALAR_BYTES])
+            <Fp128 as CanonicalEncoding>::from_bytes_le_reduced(&data[start..start + SCALAR_BYTES])
         })
         .collect();
 

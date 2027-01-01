@@ -763,8 +763,6 @@ dependencies = [
 name = "jolt-transcript"
 version = "0.1.0"
 dependencies = [
- "ark-bn254",
- "ark-ff",
  "jolt-field",
  "sha3",
  "shake",

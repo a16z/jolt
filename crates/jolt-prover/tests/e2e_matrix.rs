@@ -552,9 +552,6 @@ mod matrix {
     // jolt-kernels-cuda builds its device kernels for BN254's scalar field on
     // the Dory path, and the Dory arm of `mode` proves over
     // `jolt_prover::dory::Curve`.
-    #[cfg(all(feature = "cuda", feature = "bls12-381"))]
-    compile_error!("the CUDA proof matrix cannot combine the `bls12-381` and `cuda` features");
-
     /// Proofs made under a subscriber that captures which kernel each batch
     /// member's prepare span reports, and whether its device slot declined.
     #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]

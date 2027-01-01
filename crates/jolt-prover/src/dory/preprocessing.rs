@@ -7,9 +7,6 @@ use jolt_claims::protocols::jolt::geometry::{
     claim_reductions::{bytecode, program_image},
     dimensions::{CommitmentMatrixShape, TracePolynomialOrder},
 };
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::Bls12381;
-#[cfg(not(feature = "bls12-381"))]
 use jolt_crypto::Bn254;
 #[cfg(feature = "zk")]
 use jolt_crypto::DeriveSetup;
@@ -36,14 +33,9 @@ use crate::{
     PreprocessingError,
 };
 
-/// The curve the aliases below name: BN254 by default, BLS12-381 under the
-/// `bls12-381` feature. The profile harness and the test suites prove over
-/// it. The functions of this module take any [`DoryCurve`], so a caller that
-/// selects its own curve does not depend on this feature.
-#[cfg(not(feature = "bls12-381"))]
+/// The curve the aliases below name (BN254). The functions of this module
+/// take any [`DoryCurve`].
 pub type Curve = Bn254;
-#[cfg(feature = "bls12-381")]
-pub type Curve = Bls12381;
 
 pub type DoryCurveScheme = DorySchemeOf<Curve>;
 pub type DoryCurveCommitment = DoryCommitmentOf<Curve>;
@@ -279,10 +271,6 @@ mod tests {
     use crate::PreprocessingError;
     use common::constants::RAM_START_ADDRESS;
     use common::jolt_device::{MemoryConfig, MemoryLayout};
-    #[cfg(feature = "bls12-381")]
-    use jolt_crypto::{Bls12381, Bn254};
-    #[cfg(feature = "bls12-381")]
-    use jolt_dory::DoryCurve;
     use jolt_field::CanonicalEncoding;
     use jolt_program::preprocess::JoltProgramPreprocessing;
     use jolt_riscv::{JoltInstructionKind, JoltInstructionRow, NormalizedOperands, RV64IMAC_JOLT};
@@ -290,52 +278,18 @@ mod tests {
     use super::{from_shared, preprocess_committed, Curve, DoryField, DoryProverPreprocessing};
     use crate::JoltSharedPreprocessing;
 
-    /// The published order of the scalar field the aliases must name, as
-    /// little-endian limbs: BN254's (EIP-197) or BLS12-381's.
-    #[cfg(not(feature = "bls12-381"))]
+    /// The published order of BN254's scalar field (EIP-197) as
+    /// little-endian limbs.
     const SCALAR_FIELD_ORDER: [u64; 4] = [
         0x43e1_f593_f000_0001,
         0x2833_e848_79b9_7091,
         0xb850_45b6_8181_585d,
         0x3064_4e72_e131_a029,
     ];
-    #[cfg(feature = "bls12-381")]
-    const SCALAR_FIELD_ORDER: [u64; 4] = [
-        0xffff_ffff_0000_0001,
-        0x53bd_a402_fffe_5bfe,
-        0x3339_d808_09a1_d805,
-        0x73ed_a753_299d_7d48,
-    ];
-
-    #[cfg(feature = "bls12-381")]
-    const BLS12_381_FULL_DIGEST: [u8; 32] = [
-        151, 96, 170, 153, 145, 92, 37, 76, 149, 150, 50, 42, 42, 213, 188, 206, 5, 243, 122, 69,
-        232, 152, 34, 26, 87, 209, 98, 215, 218, 95, 142, 47,
-    ];
 
     #[test]
     fn curve_aliases_name_the_selected_scalar_field() {
         assert_eq!(DoryField::CHALLENGE_SET_LIMBS, SCALAR_FIELD_ORDER);
-    }
-
-    /// Full preprocessing serializes no curve data, so only the scheme's
-    /// instance tag keeps a BLS12-381 key's digest apart from a BN254 key's.
-    /// The frozen bytes pin the tag. They also move with what moves
-    /// jolt-verifier's digest goldens (the digest hash, the domain, the
-    /// encoding) and with `single_instruction_program`.
-    #[cfg(feature = "bls12-381")]
-    #[test]
-    fn bls12_381_full_digest_is_stable_and_differs_from_bn254() {
-        fn digest<C: DoryCurve>() -> [u8; 32] {
-            let shared = JoltSharedPreprocessing::new(single_instruction_program()).unwrap();
-            from_shared::<C>(shared)
-                .unwrap()
-                .verifier
-                .preprocessing_digest
-        }
-        let bls12_381 = digest::<Bls12381>();
-        assert_ne!(digest::<Bn254>(), bls12_381);
-        assert_eq!(bls12_381, BLS12_381_FULL_DIGEST);
     }
 
     fn assert_prover_preprocessing_round_trips(preprocessing: &DoryProverPreprocessing) {

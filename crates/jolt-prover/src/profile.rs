@@ -14,10 +14,9 @@
 //!
 //! Pipeline: guest compile/decode, modular preprocessing and trace
 //! (`TracerBackend`), derived `ProverConfig`, `TraceBackend` witness, the
-//! compiled protocol's prove over the selected backend — `dory::prove` over
-//! BN254 by default or over BLS12-381 on the `bls12-381` build, or
-//! `akita::prove` on the Akita build (BLS12-381 and Akita artifact names gain
-//! a `_bls12_381` or `_akita` suffix so the protocols' runs never collide) —
+//! compiled protocol's prove over the selected backend — `dory::prove` on
+//! the Dory build or `akita::prove` on the Akita build (Akita artifact names
+//! gain an `_akita` suffix so the protocols' runs never collide) —
 //! and a full `jolt_verifier::verify` as the correctness gate. PCS setup, prove, and
 //! verifier latency under explicit host-parallel and single-threaded
 //! pools are measured separately. With a prebuilt ELF and fixed input file,
@@ -107,35 +106,27 @@ fn scale_to_target_ops(target_cycles: usize, cycles_per_op: f64) -> u32 {
 }
 
 /// The compiled protocol's artifact-name suffix: one compiled harness proves
-/// exactly one protocol, and the Akita and BLS12-381 Dory runs must never
-/// collide with the BN254 Dory runs' trace names, `latest_` links, or CSV rows
-/// (the BN254 Dory names stay unsuffixed — they are the paths existing
-/// consumers key on).
-#[cfg(not(any(feature = "akita", feature = "bls12-381")))]
+/// exactly one protocol, and Akita runs must never collide with Dory runs'
+/// trace names, `latest_` links, or CSV rows (Dory names stay unsuffixed —
+/// they are the paths existing consumers key on).
+#[cfg(not(feature = "akita"))]
 const PROTOCOL_SUFFIX: &str = "";
-#[cfg(all(feature = "bls12-381", not(feature = "akita")))]
-const PROTOCOL_SUFFIX: &str = "_bls12_381";
 #[cfg(feature = "akita")]
 const PROTOCOL_SUFFIX: &str = "_akita";
 
-/// The compiled protocol's name: `dory` (BN254 Dory), `dory-bls12-381`, or
-/// `akita`. It is `run.protocol` in `summary.json`, `pcs` in `--result-json`,
-/// and the `--protocol` value `scripts/benchmark_summary.py` selects its rows
-/// by. `scripts/bench/run.py` accepts only `dory` and `akita` suite cases, so
-/// BLS12-381 runs are local only.
-#[cfg(not(any(feature = "akita", feature = "bls12-381")))]
+/// The compiled protocol's name: `dory` or `akita`. It is `run.protocol` in
+/// `summary.json`, `pcs` in `--result-json`, and the `--protocol` value
+/// `scripts/benchmark_summary.py` and `scripts/bench/run.py` select rows by.
+#[cfg(not(feature = "akita"))]
 const PROTOCOL: &str = "dory";
-#[cfg(all(feature = "bls12-381", not(feature = "akita")))]
-const PROTOCOL: &str = "dory-bls12-381";
 #[cfg(feature = "akita")]
 const PROTOCOL: &str = "akita";
 
 /// The run identity `modular_{workload}{protocol}_{scale}{backend}` — the
 /// trace-name stem shared by the run directory, the `latest_` link (which
-/// the sweep's resume check reads), and the artifact lock. The BN254 reference
-/// Dory names stay bare `modular_{workload}_{scale}` — the deterministic
-/// paths `jolt-eval` telemetry reads; BLS12-381 Dory writes
-/// `modular_{workload}_bls12_381_{scale}`.
+/// the sweep's resume check reads), and the artifact lock. The reference Dory
+/// names stay bare `modular_{workload}_{scale}` — the deterministic paths
+/// `jolt-eval` telemetry reads.
 fn trace_name(workload: Workload, scale: u32, backend: BackendKind) -> String {
     format!(
         "modular_{}{PROTOCOL_SUFFIX}_{scale}{}",
@@ -274,11 +265,6 @@ impl OutputFormat {
         }
     }
 }
-
-// jolt-kernels-cuda builds its device kernels for BN254's scalar field on the
-// Dory path, so `CudaBackend::install` cannot take a BLS12-381 backend.
-#[cfg(all(feature = "cuda", feature = "bls12-381"))]
-compile_error!("the profile harness cannot combine the `bls12-381` and `cuda` features");
 
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Default, clap::Args)]

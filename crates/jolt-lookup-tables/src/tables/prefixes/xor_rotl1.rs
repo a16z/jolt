@@ -82,7 +82,7 @@ impl_prefix!(XorRotL1WrapPrefix, wrap);
 
 #[cfg(test)]
 mod tests {
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
     use rand::rngs::StdRng;
     use rand::{RngCore, SeedableRng};
 
@@ -96,7 +96,7 @@ mod tests {
     /// tests never reach this geometry.
     #[test]
     fn single_phase_acc_is_table_entry() {
-        let checkpoints: Vec<PrefixEval<Fr>> = ALL_PREFIXES
+        let checkpoints: Vec<PrefixEval<Fp128>> = ALL_PREFIXES
             .iter()
             .map(|prefix| prefix.default_checkpoint())
             .collect();
@@ -106,7 +106,7 @@ mod tests {
             let acc =
                 XorRotL1AccPrefix::evaluate(&checkpoints, LookupBits::new(index, 2 * XLEN), 0);
             let expected = VirtualXORROTL1Table::<XLEN>.materialize_entry(index);
-            assert_eq!(acc, Fr::from_u64(expected), "index {index:#034x}");
+            assert_eq!(acc, Fp128::from_u64(expected), "index {index:#034x}");
         }
     }
 }

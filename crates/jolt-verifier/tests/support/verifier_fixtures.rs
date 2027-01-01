@@ -32,10 +32,7 @@ static VERIFIER_FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 // Bump whenever cached proofs stop verifying: cached ZK fixtures load without an
 // acceptance check.
 const FIXTURE_MAGIC: &[u8; 8] = b"JVCF0022";
-#[cfg(not(feature = "bls12-381"))]
 const FIXTURE_CURVE_SUFFIX: &str = "";
-#[cfg(feature = "bls12-381")]
-const FIXTURE_CURVE_SUFFIX: &str = "-bls12-381";
 const REGENERATE_ARTIFACTS_ENV: &str = "JOLT_VERIFIER_REGENERATE_VERIFIER_FIXTURES";
 const VERIFIER_FIXTURE_LOCK_FILE: &str = "jolt-verifier-fixtures.lock";
 const FINISHED_RUN_AGE: Duration = Duration::from_hours(24);

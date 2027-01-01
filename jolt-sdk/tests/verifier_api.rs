@@ -8,25 +8,15 @@ mod tests {
         VerifierField, VerifierPCS, VerifierTranscript, VerifierVC,
     };
 
-    /// The published order of the scalar field the SDK's aliases must name, as
-    /// little-endian limbs: BN254's (EIP-197) or BLS12-381's.
-    #[cfg(not(feature = "bls12-381"))]
+    /// The published order of BN254's scalar field (EIP-197) as
+    /// little-endian limbs.
     const SCALAR_FIELD_ORDER: [u64; 4] = [
         0x43e1_f593_f000_0001,
         0x2833_e848_79b9_7091,
         0xb850_45b6_8181_585d,
         0x3064_4e72_e131_a029,
     ];
-    #[cfg(feature = "bls12-381")]
-    const SCALAR_FIELD_ORDER: [u64; 4] = [
-        0xffff_ffff_0000_0001,
-        0x53bd_a402_fffe_5bfe,
-        0x3339_d808_09a1_d805,
-        0x73ed_a753_299d_7d48,
-    ];
 
-    // Checked when this file is built: CI's BLS12-381 lint steps build it,
-    // and no CI job runs it on that curve.
     const _: () = {
         let [a0, a1, a2, a3] = <VerifierField as CanonicalEncoding>::CHALLENGE_SET_LIMBS;
         let [b0, b1, b2, b3] = SCALAR_FIELD_ORDER;

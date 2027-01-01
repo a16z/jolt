@@ -3,15 +3,14 @@
 //! Differential check of `Polynomial` evaluation paths against a naive
 //! per-index multilinear-extension reference.
 
-use jolt_field::{CanonicalEncoding, Fr, Ring};
+use jolt_field::{CanonicalEncoding, Prime128Offset6A23801F as Fp128, Ring};
 use jolt_poly::Polynomial;
 use libfuzzer_sys::fuzz_target;
 
-const SCALAR_BYTES: usize = 32;
+const SCALAR_BYTES: usize = 16;
 
-/// Largest variable count whose full encoding (`2^n` coefficients plus the
-/// point, one 32-byte window each) fits the runner's 4096-byte input cap;
-/// 7 variables would need 4321 bytes.
+/// Bounded so a full encoding (`2^n` coefficients plus the point, one 16-byte
+/// window each) fits well inside the runner's 4096-byte input cap.
 const MAX_NUM_VARS: usize = 6;
 
 fuzz_target!(|data: &[u8]| {
@@ -27,10 +26,10 @@ fuzz_target!(|data: &[u8]| {
 
     let scalar_at = |index: usize| {
         let start = 1 + index * SCALAR_BYTES;
-        <Fr as CanonicalEncoding>::from_bytes_le_reduced(&data[start..start + SCALAR_BYTES])
+        <Fp128 as CanonicalEncoding>::from_bytes_le_reduced(&data[start..start + SCALAR_BYTES])
     };
-    let evals: Vec<Fr> = (0..n).map(scalar_at).collect();
-    let point: Vec<Fr> = (0..num_vars).map(|i| scalar_at(n + i)).collect();
+    let evals: Vec<Fp128> = (0..n).map(scalar_at).collect();
+    let point: Vec<Fp128> = (0..num_vars).map(|i| scalar_at(n + i)).collect();
 
     let poly = Polynomial::new(evals.clone());
 
@@ -44,8 +43,8 @@ fuzz_target!(|data: &[u8]| {
     // ...and with a naive Σᵢ evals[i]·eq(bits(i), point) reference computed
     // without the shared eq-table machinery. The first point coordinate
     // corresponds to the most significant index bit.
-    let one = Fr::from_u64(1);
-    let mut reference = Fr::from_u64(0);
+    let one = Fp128::from_u64(1);
+    let mut reference = Fp128::from_u64(0);
     for (i, &coeff) in evals.iter().enumerate() {
         let mut weight = one;
         for (k, &p) in point.iter().enumerate() {

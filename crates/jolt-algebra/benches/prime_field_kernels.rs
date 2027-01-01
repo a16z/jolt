@@ -3,8 +3,6 @@ use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use jolt_algebra::signed::S256;
-#[cfg(feature = "bls12-381")]
-use jolt_algebra::Bls12381Fr;
 use jolt_algebra::Fr;
 use jolt_algebra::{Accumulator, Field, WithAccumulator};
 use rand::{Rng, SeedableRng};
@@ -116,8 +114,6 @@ fn bench_field<F: Field + WithAccumulator>(c: &mut Criterion, name: &str) {
 
 fn prime_fields(c: &mut Criterion) {
     bench_field::<Fr>(c, "bn254");
-    #[cfg(feature = "bls12-381")]
-    bench_field::<Bls12381Fr>(c, "bls12-381");
 }
 
 criterion_group! {

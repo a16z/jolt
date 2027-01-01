@@ -7,12 +7,11 @@
 //! those wrappers only contribute the `JoltG1Routines::msm`/
 //! `JoltG2Routines::msm` span labels the profiling telemetry grammar
 //! addresses. The remaining overrides are Jolt's GLV kernels (2D
-//! decomposition for G1, 4D Frobenius for G2): `jolt-optimizations` on BN254
-//! and `jolt_crypto::ec::bls12_381::glv` on BLS12-381. They replace the stock
-//! full-width scalar multiplications per element; on BN254, G2's fixed-base
-//! routine also builds one Shamir table for its base and shares it across
-//! the scalars. Group results are exact, so proofs are byte-identical to the
-//! stock routines'.
+//! decomposition for G1, 4D Frobenius for G2) from `jolt-optimizations`. They
+//! replace the stock full-width scalar multiplications per element; G2's
+//! fixed-base routine also builds one Shamir table for its base and shares it
+//! across the scalars. Group results are exact, so proofs are byte-identical
+//! to the stock routines'.
 //!
 //! The `DoryRoutines` impls for each curve live in `crate::curve`, next to
 //! the layout assertions their slice casts rely on.
@@ -117,14 +116,5 @@ mod tests {
         use jolt_crypto::Bn254;
         g1_routines_match_stock::<Bn254, G1Routines>();
         g2_routines_match_stock::<Bn254, G2Routines>();
-    }
-
-    #[cfg(feature = "bls12-381")]
-    #[test]
-    fn bls12_381_routines_match_stock() {
-        use dory::backends::arkworks::bls12_381::{G1Routines, G2Routines};
-        use jolt_crypto::Bls12381;
-        g1_routines_match_stock::<Bls12381, G1Routines>();
-        g2_routines_match_stock::<Bls12381, G2Routines>();
     }
 }

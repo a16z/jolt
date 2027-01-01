@@ -1,4 +1,4 @@
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 macro_rules! curve_pairing_tests {
     ($mod_name:ident, $curve:ty, $g1:ty, $g2:ty, $gt:ty, $fr:ty) => {
         mod $mod_name {
@@ -213,10 +213,3 @@ use jolt_crypto::{Bn254, Bn254G1, Bn254G2, Bn254GT};
 use jolt_field::Fr;
 #[cfg(feature = "bn254")]
 curve_pairing_tests!(bn254, Bn254, Bn254G1, Bn254G2, Bn254GT, Fr);
-
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::{Bls12381, Bls12381G1, Bls12381G2, Bls12381GT};
-#[cfg(feature = "bls12-381")]
-use jolt_field::Bls12381Fr;
-#[cfg(feature = "bls12-381")]
-curve_pairing_tests!(bls12_381, Bls12381, Bls12381G1, Bls12381G2, Bls12381GT, Bls12381Fr);

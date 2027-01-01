@@ -16,7 +16,6 @@ ignored = ["getrandom_v04"]
 workspace = true
 
 [features]
-# Keccak is the stock sponge; Blake2b and Poseidon are opt-in.
 default = ["transcript-keccak"]
 # The prover's proof-of-work nonce search. It copies the sponge state, which
 # spongefish 0.8.0 exposes only under `yolocrypto`. Dory verifier builds leave
@@ -32,8 +31,7 @@ prover-entropy = ["spongefish/getrandom", "dep:getrandom_v04", "shake/zeroize"]
 prover-coins = ["prover-entropy", "dep:rand_core", "dep:zeroize"]
 solinas = ["jolt-field/solinas"]
 binary = ["jolt-field/binary"]
-bn254 = ["dep:ark-bn254", "dep:ark-ff", "jolt-field/bn254"]
-bls12-381 = ["jolt-field/bls12-381"]
+bn254 = ["jolt-field/bn254"]
 transcript-blake2b = ["dep:blake2"]
 # Identical BLAKE2b-512 bytes through the existing RISC-V inline.
 blake2-inline = [
@@ -42,7 +40,6 @@ blake2-inline = [
   "jolt-inlines-blake2/digest",
 ]
 transcript-keccak = ["spongefish/keccak"]
-transcript-poseidon = ["bn254", "dep:light-poseidon"]
 # Keccak-256 (`0x01` pad) instead of SHA3-256 for every digest a statement or
 # key binds (`DigestHasher`). Names itself in `PROTOCOL_ID`.
 keccak256-digests = []
@@ -51,9 +48,6 @@ test-utils = []
 
 [dependencies]
 jolt-inlines-blake2 = { workspace = true, optional = true }
-ark-bn254 = { workspace = true, optional = true }
-ark-ff = { workspace = true, optional = true }
-light-poseidon = { workspace = true, optional = true }
 spongefish.workspace = true
 shake.workspace = true
 rand_core = { workspace = true, optional = true }
@@ -82,11 +76,7 @@ num-bigint = { workspace = true }
 [[bench]]
 name = "transcript_ops"
 harness = false
-required-features = [
-  "transcript-blake2b",
-  "transcript-keccak",
-  "transcript-poseidon",
-]
+required-features = ["bn254", "transcript-blake2b", "transcript-keccak"]
 
 [[test]]
 name = "blake2b_tests"
@@ -101,13 +91,8 @@ name = "pow_tests"
 required-features = [
   "transcript-keccak",
   "transcript-blake2b",
-  "transcript-poseidon",
   "prover-grinding",
   "bn254",
   "solinas",
   "binary",
 ]
-
-[[test]]
-name = "poseidon_tests"
-required-features = ["transcript-poseidon"]

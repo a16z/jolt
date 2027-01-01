@@ -3,7 +3,7 @@
 //! Covers gaps in GT, GLV/GLS (2D/4D), Dory vector ops, fixed-base MSM, and
 //! HomomorphicCommitment for every enabled curve backend.
 
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 macro_rules! curve_coverage_tests {
     ($mod_name:ident, $curve:ty, $g1:ty, $g2:ty, $gt:ty, $fr:ty, $glv:path) => {
         mod $mod_name {
@@ -254,19 +254,4 @@ curve_coverage_tests!(
     Bn254GT,
     Fr,
     jolt_crypto::ec::bn254::glv
-);
-
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::{Bls12381, Bls12381G1, Bls12381G2, Bls12381GT};
-#[cfg(feature = "bls12-381")]
-use jolt_field::Bls12381Fr;
-#[cfg(feature = "bls12-381")]
-curve_coverage_tests!(
-    bls12_381,
-    Bls12381,
-    Bls12381G1,
-    Bls12381G2,
-    Bls12381GT,
-    Bls12381Fr,
-    jolt_crypto::ec::bls12_381::glv
 );
