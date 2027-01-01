@@ -1,6 +1,7 @@
 //! Arithmetic benchmark coverage for the 63-bit carry-preserving scalar and
-//! packed kernels introduced by the Akita #427 port, and for quadratic
-//! extension multiplication over the full-word prime `2^64 - 59`.
+//! packed kernels introduced by the Akita #427 port, quadratic extension
+//! multiplication and `dot_base` over the full-word prime `2^64 - 59`, and
+//! `dot_base` over the generic non-residue prime `2^62 - 143`.
 //!
 //! Run with:
 //! `cargo bench -p jolt-algebra --no-default-features --features solinas --bench fp64_kernels`

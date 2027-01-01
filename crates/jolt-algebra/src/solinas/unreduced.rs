@@ -660,7 +660,12 @@ macro_rules! unreduced_identity {
             }
         }
 
-        impl<$($g)*> MulBaseUnreduced<$base> for $ty {}
+        impl<$($g)*> MulBaseUnreduced<$base> for $ty {
+            #[inline]
+            fn mul_base_unreduced(self, x: $base) -> Self {
+                self.mul_base(x)
+            }
+        }
     };
 }
 
