@@ -1,8 +1,5 @@
 # Clear binary HyperKZG
 
-> [!WARNING]
-> **Deprecated:** `jolt-hyperkzg` (pairing-based HyperKZG over BN254) is deprecated and scheduled for removal in [a16z/jolt#2675](https://github.com/a16z/jolt/issues/2675). The December 30, 2026 USG Follow-Up Joint Statement on Post-Quantum Cryptography (ODNI, ONCD, NSA, CISA, and NIST) advises immediate mitigation of pairing-based cryptography and deprecation of elliptic curves below 384 bits, alongside NIST's accelerated transition schedule ("Accelerating Cryptographic Algorithm Transition Timelines"). Jolt is migrating to prove exclusively with the post-quantum Akita lattice PCS and Whiteout zero knowledge. Use `jolt-akita` for new work.
-
 This crate implements ordinary BN254 multilinear commitment/opening through
 `jolt_openings::CommitmentScheme`. The `jolt-spartan-prover` tests exercise it
 as one of two PCS backends (Dory is the other); no workspace crate links it in

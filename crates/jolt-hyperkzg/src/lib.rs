@@ -1,18 +1,5 @@
 //! Clear binary HyperKZG over BN254, implementing the ordinary opening API.
 //!
-//! # Deprecation
-//!
-//! **Deprecated:** `jolt-hyperkzg` (pairing-based HyperKZG over BN254) is
-//! deprecated and scheduled for removal in
-//! [a16z/jolt#2675](https://github.com/a16z/jolt/issues/2675). The
-//! December 30, 2026 USG Follow-Up Joint Statement on Post-Quantum
-//! Cryptography (ODNI, ONCD, NSA, CISA, and NIST) advises immediate mitigation
-//! of pairing-based cryptography and deprecation of elliptic curves below
-//! 384 bits, alongside NIST's accelerated transition schedule ("Accelerating
-//! Cryptographic Algorithm Transition Timelines"). Jolt is migrating to prove
-//! exclusively with the post-quantum Akita lattice PCS and Whiteout zero
-//! knowledge. Use `jolt-akita` for new work.
-//!
 //! The scheme owns the complete opening transcript prefix. Setup imports
 //! authenticated ceremony powers; it never generates a toxic-waste scalar.
 //! See the crate README for the statement, source map, and security boundaries.
