@@ -14,14 +14,14 @@ Authors: Quang Dao
 import MathLib
 
 /-!
-  # The BN254 scalar prime field
+  # The Fp128 (`Prime128Offset6A23801F`) scalar prime field
 -/
 
-namespace BN254
+namespace Fp128
 
 @[reducible]
 def scalarFieldSize : Nat :=
-  21888242871839275222246405745257275088548364400416034343698204186575808495617
+  340282366920938463463374607429987500001
 
 abbrev ScalarField := ZMod scalarFieldSize
 
@@ -31,4 +31,4 @@ instance : Fact (Nat.Prime scalarFieldSize) := ⟨ScalarField_is_prime⟩
 
 instance : Field ScalarField := ZMod.instField scalarFieldSize
 
-end BN254
+end Fp128

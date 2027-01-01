@@ -6,7 +6,7 @@
 //! ## Module Structure
 //!
 //! - `mle_ast`: Core AST types (MleAst, Node, Atom, Edge) and JoltField implementation
-//! - `scalar_ops`: Modular arithmetic for BN254 scalar field elements
+//! - `scalar_ops`: Modular arithmetic for Fp128 scalar field elements
 //! - `ast_bundle`: Serializable IR types for transpilation (AstBundle, AstCommitment)
 
 pub mod constants;
