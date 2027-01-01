@@ -16,6 +16,7 @@ jolt-poly = { path = "../jolt-poly", default-features = false, features = [
 ] }
 jolt-transcript = { path = "../jolt-transcript", default-features = false }
 serde.workspace = true
+spongefish.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -28,6 +29,7 @@ parallel = ["jolt-crypto/parallel", "jolt-poly/parallel"]
 jolt-dory.workspace = true
 jolt-crypto = { workspace = true, features = ["bn254"] }
 jolt-transcript = { workspace = true, features = [
+  "prover-entropy",
   "bn254",
   "transcript-blake2b",
 ] }

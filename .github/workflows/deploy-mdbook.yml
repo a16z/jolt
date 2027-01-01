@@ -49,9 +49,12 @@ jobs:
 
       - run: mdbook build ./book
 
-      - uses: FirebaseExtended/action-hosting-deploy@500ac625ca2dd40cbd15f7659af953801858032a # v0
+      - uses: FirebaseExtended/action-hosting-deploy@29553fc0f0df023a63adbadd02d89f8e4011932a # v0
         with:
           repoToken: "${{ secrets.GITHUB_TOKEN }}"
           firebaseServiceAccount: "${{ secrets.GCP_SA_KEY }}"
           projectId: "${{ secrets.FIREBASE_PROJECT_ID }}"
           channelId: live
+          # 15.34.1+ checks the Hosting API via serviceusage.services.get, which the
+          # deploy service account lacks; unpin once it has roles/serviceusage.serviceUsageViewer
+          firebaseToolsVersion: 15.34.0

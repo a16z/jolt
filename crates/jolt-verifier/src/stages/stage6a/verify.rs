@@ -3,7 +3,7 @@ use jolt_claims::protocols::composed::ComposedClaims;
 
 use jolt_claims::protocols::jolt::{geometry::dimensions::JoltFormulaDimensions, JoltRelationId};
 use jolt_crypto::VectorCommitment;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_transcript::FieldTranscript;
 
 #[cfg(feature = "field-inline")]
@@ -51,7 +51,7 @@ pub fn verify<PCS, VC, T, ZkProof>(
     stage5: &Stage5Output<PCS::Field, VC::Output>,
 ) -> Result<Stage6aOutput<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {
@@ -327,7 +327,7 @@ mod tests {
             want.append(&value);
         }
 
-        assert_eq!(got.absorbed(), want.absorbed());
+        assert_eq!(got.absorbed().concat(), want.absorbed().concat());
     }
 
     /// The `stage_gamma_powers` expansion of a drawn scalar must equal

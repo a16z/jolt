@@ -96,7 +96,7 @@ pub struct RamValCheck<F: JoltField> {
     /// staged on the stage-4 wire but consumed by this relation's *input* `Expr`
     /// (the init-eval decomposition) and the stage-6/7 reductions, so they extend
     /// [`wire_output_openings`](ConcreteSumcheck::wire_output_openings) beyond the
-    /// output-`Expr` set.
+    /// output-expression set.
     contribution_openings: Vec<JoltOpeningId>,
 }
 
@@ -168,7 +168,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for RamValCheck<F> {
     }
 
     fn wire_output_openings(&self) -> std::collections::BTreeSet<JoltOpeningId> {
-        // Wire openings beyond the output-`Expr` set (`ram_ra`/`ram_inc`): the
+        // Wire openings beyond the output-expression set (`ram_ra`/`ram_inc`): the
         // present staged `Val_init` contribution openings (advice /
         // program-image), consumed by this relation's input `Expr` and the
         // stage-6/7 reductions rather than its own output fold.

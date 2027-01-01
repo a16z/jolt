@@ -6,9 +6,10 @@
 //! `cargo nextest run -p jolt-verifier --features prover-fixtures \
 //!   --test generate_fuzz_fixture --run-ignored ignored-only`
 
+// The fuzz workspace consumes BN254 bundles, so BLS12-381 builds skip the generator.
 #![cfg(all(
     feature = "prover-fixtures",
-    not(any(feature = "akita", feature = "field-inline"))
+    not(any(feature = "akita", feature = "bls12-381", feature = "field-inline"))
 ))]
 #![expect(
     clippy::expect_used,

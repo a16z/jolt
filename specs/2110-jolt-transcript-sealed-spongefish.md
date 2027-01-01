@@ -42,8 +42,20 @@ Key abstractions:
   the NARG string).
 - **`FieldTranscript<F>`**: challenges in `F` through `F`'s sealed
   `ChallengeCodec`: `challenge`, `challenge_vector` and `challenge_powers`.
-  It exposes `CHALLENGE_SET`, the exact
-  size of one challenge's range, for proof-of-work pricing.
+  It exposes `CHALLENGE_SET` for proof-of-work pricing: the exact size of one
+  challenge's range on production proving and verifying transcripts
+  (`ProverState` and `VerifierState`), or a saturated `2^256` on
+  `ShapeTranscript` (and `ScriptedTranscript` with an unpriced script) so
+  layout replays request 0 proof-of-work bits.
+- **`CheckedTranscript`** (`src/transcript.rs`): sealed marker subtrait of
+  `Transcript` that carries the "checks enforced" guarantee (`require` is not
+  bypassed). Implemented for `ProverState`, `VerifierState`, and
+  `ScriptedTranscript<T, _, _>` when `T: CheckedTranscript`; implied by
+  `ProverTranscript` and `VerifierTranscript`. `ShapeTranscript` does not
+  implement it, so checked verifiers (`VerifierInit`-bound Jolt verifiers,
+  `SpartanKey::verify`, `BlindFoldProtocol::verify`, and
+  `ZkBackend::verify` / `ZkBackend::verify_residual`) reject `ShapeTranscript`
+  at compile time.
 - **`ProverTranscript`** (`src/prover.rs`): `send` (a prover message written
   to the NARG string), `narg_string`, and, under `prover-grinding`,
   `verifier_message_oracle`, `grind` and `public_grind`.
@@ -54,20 +66,28 @@ Key abstractions:
   32-byte session tag and the public statement.
 - **Sealing**: `Transcript` has the private supertrait `sealed::Sealed`, with
   three primitives: `absorb`, `squeeze` and `require`. `Sealed` is implemented
-  only for `spongefish::ProverState`, `spongefish::VerifierState`, and the
-  test-only `ScriptedTranscript` (`test-utils`). `ChallengeCodec` and
-  `UniformBytes` are sealed too.
+  only for `spongefish::ProverState`, `spongefish::VerifierState`,
+  `ShapeTranscript` (a production layout-replay transcript whose `require`
+  always succeeds and whose `CHALLENGE_SET` is saturated to `2^256` to price
+  dummy PoW to 0 bits), and the test-only `ScriptedTranscript` (`test-utils`).
+  `ChallengeCodec` and `UniformBytes` are sealed too.
 
 ### Invariants
 
-1. **Prover/verifier symmetry.** Every `Transcript` and `FieldTranscript`
+1. **Prover/verifier symmetry and checked enforcement.** Every `Transcript`
    method is a provided method or a blanket implementation over the three
-   `Sealed` primitives. `ProverState` and `VerifierState` differ only in those
-   primitives: `require` returns an error on the prover and poisons the state
-   on the verifier. A prover and a verifier that run the same schedule from
-   the same session and statement absorb identical bytes and draw identical
-   challenges. Checked by the jolt-eval invariant
-   `transcript_prover_verifier_consistency`
+   `Sealed` primitives, and `FieldTranscript` draws through the shared codec
+   path. `ProverState` and `VerifierState` differ only in those primitives
+   (`require` returns an error on the prover and poisons the state on the
+   verifier) and share `CHALLENGE_SET = F::CHALLENGE_SET_SIZE`, so a prover and
+   a verifier that run the same schedule from the same session and statement
+   absorb identical bytes and draw identical challenges. `ShapeTranscript` is a
+   production layout-replay implementor whose `require` always returns `Ok(())`
+   and whose `CHALLENGE_SET` is saturated to `2^256`; `CheckedTranscript` (not
+   `FieldTranscript`) is what carries the "checks enforced" guarantee, so
+   checked proof verifiers require `CheckedTranscript` (directly or via
+   `VerifierTranscript` / `VerifierInit`). Symmetry is checked by the jolt-eval
+   invariant `transcript_prover_verifier_consistency`
    (`jolt-eval/src/invariant/transcript_symmetry.rs`), which uses all three
    sponges, and end to end by every clear, ZK and Akita proof that verifies.
 2. **Positional, word-aligned framing.** No message carries a label. A
@@ -140,11 +160,11 @@ Key abstractions:
 - **Protocol proof-of-work sites.** In this PR, no Jolt protocol step calls
   `grind`, `check_grind` or `public_grind`. #2108 adds the sumcheck-round and
   stage-site nonces; the book chapter's *Where Jolt grinds* describes them.
-- **Moving Akita's opening into Jolt's sponge.** Akita's opening still runs
-  its own nested Fiat-Shamir session. That session's tag is extended with one
-  Jolt challenge (`bridged_akita_session` in `crates/jolt-akita/src/adapters.rs`).
-  Running the opening in Jolt's sponge with `GroupBatchOpening` and
-  `check_eof` is #2111.
+- **Moving Akita's opening into Jolt's sponge.** In this PR, Akita's opening
+  runs its own nested Fiat-Shamir session, whose tag is extended with one Jolt
+  challenge. #2111 runs the opening in Jolt's sponge through
+  `GroupBatchOpening` and `check_eof`, so the Akita opening proof is carried
+  in the NARG string.
 - **A protocol Poseidon transcript.** `PoseidonSponge` is kept for symmetry
   tests and absorb-only use. A native-`Fr` Poseidon sponge is #2113.
 - **Wire compatibility with earlier proofs.** Every challenge changes, and
@@ -158,10 +178,13 @@ Key abstractions:
 - [ ] `jolt-transcript` exports no label-based API. `Transcript`,
       `AppendToTranscript`, `SpongeTranscript`, `DigestTranscript`, `Label`,
       `LabelWithCount` and `U64Word` are deleted.
-- [ ] `Transcript`, `FieldTranscript<F>`, `ProverTranscript` and
-      `VerifierTranscript` are implemented only on spongefish's `ProverState`
-      and `VerifierState`, plus `ScriptedTranscript` under `test-utils`. The
-      supertrait `Sealed` is crate-private.
+- [ ] `ProverTranscript`, `VerifierTranscript` and `CheckedTranscript` are
+      implemented only on spongefish's `ProverState` and `VerifierState`, plus
+      `ScriptedTranscript` under `test-utils`. `Transcript` and
+      `FieldTranscript<F>` additionally have the production layout-replay
+      implementor `ShapeTranscript` (which omits `CheckedTranscript`, bypasses
+      `require`, and sets `CHALLENGE_SET` to `2^256`). The supertrait `Sealed`
+      is crate-private.
 - [ ] `PROTOCOL_ID` and `session_id()` match the known answers in
       `src/setup.rs` under both digest features.
 - [ ] Every absorb in the verifier's dependency closure appears in
@@ -254,12 +277,12 @@ spongefish::ProverState<H, Shake128>      spongefish::VerifierState<'_, H>
   and writes nothing to the NARG string. A prover message (`send` and
   `prover_message`) is absorbed the same way and written to the NARG string.
   `JoltProof` is a serialized structure: every field the verifier reads is
-  absorbed as a public message, so `proof.narg` is empty for the current
-  protocol, and the verifier still requires it to be read to the end.
+  absorbed as a public message. `proof.narg` is empty for Dory proofs and,
+  after #2111, holds the Akita opening proof. The verifier requires it to be
+  read to the end.
 - **Challenges.** `draw_challenges` squeezes `challenge_bytes(len)` bytes and
-  decodes them with the field's codec. Requests
-  over `MAX_CHALLENGE_BYTES` (16 MiB) are rejected before any sponge
-  operation.
+  decodes them with the field's codec. Requests over `MAX_CHALLENGE_BYTES`
+  (16 MiB) are rejected before any sponge operation.
 - **Proof of work.** `SpongePow` (`src/pow.rs`) owns the layout.
   `verifier_message_oracle` clones the public sponge state into an owned
   closure; it holds no private coins and no proof bytes. `grind` scans nonces

@@ -38,6 +38,7 @@
 //! homomorphism does the rest), and the wire assembly reuses the
 //! reference's own `jolt-poly` interpolation path.
 
+use crate::optimized::support::eq_round_error;
 #[cfg(feature = "field-inline")]
 use core::cmp::Ordering;
 #[cfg(feature = "field-inline")]
@@ -46,7 +47,7 @@ use jolt_claims::protocols::composed::ComposedOpeningId;
 use jolt_claims::protocols::field_inline::geometry::spartan::outer_output_openings as field_outer_output_openings;
 use jolt_verifier::stages::relations::OpeningIdOf;
 use std::collections::BTreeMap;
-use std::ops::{Add, Sub};
+use std::ops::{Add, Range, Sub};
 
 #[cfg(feature = "field-inline")]
 use jolt_claims::protocols::composed::r1cs::field_constraints::limb_radix;
@@ -56,7 +57,6 @@ use jolt_claims::protocols::composed::r1cs::field_constraints::{
     ROW_LOAD_ACCUMULATE_FROM_MEMORY, ROW_LOAD_ACCUMULATE_FROM_REGISTER, ROW_LOAD_IMM,
 };
 use jolt_claims::protocols::composed::r1cs::rv64::NUM_EQ_CONSTRAINTS as RV64_NUM_EQ_CONSTRAINTS;
-#[cfg(feature = "field-inline")]
 use jolt_claims::protocols::composed::r1cs::{
     SPARTAN_OUTER_FIRST_GROUP_ROWS, SPARTAN_OUTER_SECOND_GROUP_ROWS,
 };
@@ -82,7 +82,10 @@ use jolt_claims::protocols::composed::r1cs::{
     spartan_outer_constraints, spartan_outer_opening_columns, spartan_outer_row_weights,
     SPARTAN_OUTER_SECOND_GROUP_ROW_COUNT, SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE,
 };
-use jolt_riscv::{CircuitFlags, InstructionFlags, JoltTraceRow as TraceRow};
+use jolt_riscv::{
+    CircuitFlagSet, CircuitFlags, InstructionFlags, JoltTraceRow as TraceRow, CIRCUIT_FLAGS,
+    NUM_CIRCUIT_FLAGS,
+};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_verifier::stages::relations::{
@@ -94,11 +97,11 @@ use jolt_verifier::stages::stage1::outer_remainder::OuterRemainder;
 use jolt_witness::field_inline::FieldInlineSpartanRow;
 use jolt_witness::witnesses::{
     lookup_values, Imm, LeftInstructionInput, LeftLookupOperand, LookupOutput,
-    NextIsFirstInSequence, NextIsVirtual, NextPc, NextUnexpandedPc, OpFlag, Pc, Product,
-    RamAddress, RamReadValue, RamWriteValue, RdWriteValue, RightInstructionInput,
-    RightLookupOperand, Rs1Value, Rs2Value, ShouldBranch, ShouldJump, UnexpandedPc, WitnessEnv,
+    NextIsFirstInSequence, NextIsVirtual, NextPc, NextUnexpandedPc, Pc, Product, RamAddress,
+    RamReadValue, RamWriteValue, RdWriteValue, RightInstructionInput, RightLookupOperand, Rs1Value,
+    Rs2Value, ShouldBranch, UnexpandedPc, WitnessEnv,
 };
-use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
+use jolt_witness::{JoltWitnessPlane, RandomAccessRows, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -106,16 +109,35 @@ use super::prefix_product::PrefixColumn;
 #[cfg(feature = "field-inline")]
 use super::support::map_reduce_chunks;
 use super::support::{
-    pin_derived_term_if_derived, prefix_cycle_weights, try_par_sum_vecs, BundleAccess, BundleStore,
-    GruenRoundMessage, RoundChallenges,
+    pin_derived_term_if_derived, try_par_sum_vecs, BundleAccess, BundleStore, GruenRoundMessage,
+    PrefixCycleWeights, RepeatCache, RoundChallenges,
 };
 use crate::uniskip::UniskipKernel;
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
+#[cfg(not(feature = "field-inline"))]
+mod b_folds;
 mod guard_groups;
+#[cfg(not(feature = "field-inline"))]
+mod input_groups;
+#[cfg(not(feature = "field-inline"))]
+use b_folds::PreparedBFolds;
+#[cfg(feature = "field-inline")]
 use guard_groups::GuardGroups;
+use guard_groups::{GuardEndpointGroup, GuardEndpoints, GUARD_ENDPOINT_ENTRIES};
+#[cfg(not(feature = "field-inline"))]
+use input_groups::{input_forms, InputGroups};
+
+#[cfg(not(feature = "field-inline"))]
+pub(crate) mod device;
+#[cfg(not(feature = "field-inline"))]
+use super::prefix_product::SpartanRound;
+#[cfg(not(feature = "field-inline"))]
+use device::OuterScanner;
+mod streaming;
+pub use streaming::StreamingOuterRemainder;
 
 const DOMAIN: usize = SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE;
 const SECOND_GROUP_LEN: usize = SPARTAN_OUTER_SECOND_GROUP_ROW_COUNT;
@@ -160,75 +182,122 @@ const _: () = {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SpartanOuterRow {
-    left_instruction_input: LeftInstructionInput,
-    right_instruction_input: RightInstructionInput,
-    product: Product,
-    should_branch: ShouldBranch,
-    pc: Pc,
-    unexpanded_pc: UnexpandedPc,
-    imm: Imm,
-    ram_address: RamAddress,
-    rs1_value: Rs1Value,
-    rs2_value: Rs2Value,
-    rd_write_value: RdWriteValue,
-    ram_read_value: RamReadValue,
-    ram_write_value: RamWriteValue,
-    left_lookup_operand: LeftLookupOperand,
-    right_lookup_operand: RightLookupOperand,
-    next_unexpanded_pc: NextUnexpandedPc,
-    next_pc: NextPc,
-    next_is_virtual: NextIsVirtual,
-    next_is_first_in_sequence: NextIsFirstInSequence,
-    lookup_output: LookupOutput,
-    should_jump: ShouldJump,
-    add_operands: OpFlag,
-    subtract_operands: OpFlag,
-    multiply_operands: OpFlag,
-    load: OpFlag,
-    store: OpFlag,
-    jump: OpFlag,
-    write_lookup_output_to_rd: OpFlag,
-    virtual_instruction: OpFlag,
-    assert_flag: OpFlag,
-    do_not_update_unexpanded_pc: OpFlag,
-    advice: OpFlag,
-    is_compressed: OpFlag,
-    is_first_in_sequence: OpFlag,
-    is_last_in_sequence: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_add: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_sub: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_mul: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_inv: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_assert_eq: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_load_accumulate_from_register: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_assert_zero: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_load_imm: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_load_accumulate_from_memory: OpFlag,
-    #[cfg(feature = "field-inline")]
-    field_advice_limb: OpFlag,
+pub(crate) struct SpartanOuterRow {
+    pub(crate) left_instruction_input: LeftInstructionInput,
+    pub(crate) right_instruction_input: RightInstructionInput,
+    pub(crate) product: Product,
+    pub(crate) should_branch: ShouldBranch,
+    pub(crate) pc: Pc,
+    pub(crate) unexpanded_pc: UnexpandedPc,
+    pub(crate) imm: Imm,
+    pub(crate) ram_address: RamAddress,
+    pub(crate) rs1_value: Rs1Value,
+    pub(crate) rs2_value: Rs2Value,
+    pub(crate) rd_write_value: RdWriteValue,
+    pub(crate) ram_read_value: RamReadValue,
+    pub(crate) ram_write_value: RamWriteValue,
+    pub(crate) left_lookup_operand: LeftLookupOperand,
+    pub(crate) right_lookup_operand: RightLookupOperand,
+    pub(crate) next_unexpanded_pc: NextUnexpandedPc,
+    pub(crate) next_pc: NextPc,
+    pub(crate) next_is_virtual: NextIsVirtual,
+    pub(crate) next_is_first_in_sequence: NextIsFirstInSequence,
+    pub(crate) lookup_output: LookupOutput,
+    pub(crate) circuit_flags: CircuitFlagSet,
+}
+
+/// Sees every row the outer uni-skip pass extracts, and may take the sums
+/// of whole blocks of cycles off the pass.
+pub(crate) trait OuterRowObserver<F>: Sync {
+    /// Receives each individually extracted prefix row; worker threads may call this concurrently.
+    fn row(&self, cycle: usize, row: &SpartanOuterRow);
+
+    /// The row every cycle from `start` on repeats.
+    fn suffix(&self, start: usize, row: &SpartanOuterRow);
+
+    /// How the pass treats `cycles`, one full `x_out` block. Asked once per
+    /// block, before its rows.
+    #[cfg(not(feature = "field-inline"))]
+    fn plan(&self, _cycles: Range<usize>) -> BlockPlan {
+        BlockPlan::default()
+    }
+
+    /// A row of a block the observer [holds](BlockPlan::held).
+    fn held_row(&self, cycle: usize) -> Result<SpartanOuterRow, WitnessError> {
+        Err(WitnessError::InvalidDimensions {
+            label: "Spartan outer row observer",
+            reason: format!("the observer holds no row for cycle {cycle}"),
+        })
+    }
+
+    /// Packs a deferred block's rows directly from compact trace storage when
+    /// the observer supports it. Returning `true` skips per-cycle bundle
+    /// extraction (`row()`) for `cycles`.
+    fn pack_deferred_block(&self, _cycles: Range<usize>, _access: &RandomAccessRows) -> bool {
+        false
+    }
+
+    /// A deferred block is complete: the observer has every row of it.
+    fn deferred_block_shown(&self, _cycles: Range<usize>) {}
+
+    /// Deferred blocks the observer gives back, once every block has been
+    /// visited: the pass sums them from the rows the observer holds. Asked
+    /// until `None`.
+    fn reclaim(&self) -> Option<Range<usize>> {
+        None
+    }
+
+    /// The deferred blocks' weighted sums at the extended nodes, in
+    /// [`EXTENDED_POSITIONS`] order, once every block has been visited.
+    /// `None` when no block was deferred.
+    fn deferred_sums(&self) -> Result<Option<Vec<F>>, WitnessError> {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BlockPlan {
+    /// The observer already has the block's rows ([`OuterRowObserver::held_row`]):
+    /// the pass neither extracts nor shows them.
+    pub(crate) held: bool,
+    /// The observer forms the block's sums
+    /// ([`OuterRowObserver::deferred_sums`]); the pass leaves them out.
+    pub(crate) deferred: bool,
 }
 
 impl SpartanOuterRow {
     fn folded_groups<F: JoltField>(&self, lagrange: &[F]) -> ([F; 2], [F; 2]) {
         let values = self.group_values();
-        let (a0, b0) = fold_group(lagrange, &values.a_first, &values.b_first, &[0; DOMAIN]);
-        let (a1, b1) = fold_group(
-            lagrange,
-            &values.a_second,
-            &values.b_second_lo,
-            &values.b_second_hi,
-        );
-        ([a0, a1], [b0, b1])
+        (
+            [
+                fold_guards(lagrange, &values.a_first),
+                fold_guards(lagrange, &values.a_second),
+            ],
+            values.fold_b([lagrange, lagrange]),
+        )
+    }
+
+    fn fold_streams<F: JoltField>(
+        &self,
+        #[cfg(feature = "field-inline")] field_row: Option<&FieldInlineSpartanRow<F>>,
+        first: &[F],
+        second: &[F],
+    ) -> [(F, F); 2] {
+        #[cfg(feature = "field-inline")]
+        if let Some(field_row) = field_row {
+            let values = self.field_group_values(field_row);
+            let [b_first, b_second] = values.fold_b([first, second]);
+            return [
+                (fold_guards(first, &values.integer.a_first), b_first),
+                (fold_guards(second, &values.integer.a_second), b_second),
+            ];
+        }
+        let values = self.group_values();
+        let [b_first, b_second] = values.fold_b([first, second]);
+        [
+            (fold_guards(first, &values.a_first), b_first),
+            (fold_guards(second, &values.a_second), b_second),
+        ]
     }
 }
 
@@ -247,7 +316,6 @@ impl WitnessBundle for SpartanOuterRow {
             lookup_output,
         ) = lookup_values(row);
         let next_flags = next.map(TraceRow::circuit_flags);
-        let flag = |flag| OpFlag(circuit_flags[flag]);
 
         Ok(Self {
             left_instruction_input: LeftInstructionInput(left_instruction_input),
@@ -279,45 +347,7 @@ impl WitnessBundle for SpartanOuterRow {
                 next_flags.is_some_and(|flags| flags[CircuitFlags::IsFirstInSequence]),
             ),
             lookup_output: LookupOutput(lookup_output),
-            should_jump: ShouldJump(
-                circuit_flags[CircuitFlags::Jump] && !next.is_some_and(|row| row.is_noop()),
-            ),
-            add_operands: flag(CircuitFlags::AddOperands),
-            subtract_operands: flag(CircuitFlags::SubtractOperands),
-            multiply_operands: flag(CircuitFlags::MultiplyOperands),
-            load: flag(CircuitFlags::Load),
-            store: flag(CircuitFlags::Store),
-            jump: flag(CircuitFlags::Jump),
-            write_lookup_output_to_rd: flag(CircuitFlags::WriteLookupOutputToRD),
-            virtual_instruction: flag(CircuitFlags::VirtualInstruction),
-            assert_flag: flag(CircuitFlags::Assert),
-            do_not_update_unexpanded_pc: flag(CircuitFlags::DoNotUpdateUnexpandedPC),
-            advice: flag(CircuitFlags::Advice),
-            is_compressed: flag(CircuitFlags::IsCompressed),
-            is_first_in_sequence: flag(CircuitFlags::IsFirstInSequence),
-            is_last_in_sequence: flag(CircuitFlags::IsLastInSequence),
-            #[cfg(feature = "field-inline")]
-            field_add: flag(CircuitFlags::FieldAdd),
-            #[cfg(feature = "field-inline")]
-            field_sub: flag(CircuitFlags::FieldSub),
-            #[cfg(feature = "field-inline")]
-            field_mul: flag(CircuitFlags::FieldMul),
-            #[cfg(feature = "field-inline")]
-            field_inv: flag(CircuitFlags::FieldInv),
-            #[cfg(feature = "field-inline")]
-            field_assert_eq: flag(CircuitFlags::FieldAssertEq),
-            #[cfg(feature = "field-inline")]
-            field_load_accumulate_from_register: flag(
-                CircuitFlags::FieldLoadAccumulateFromRegister,
-            ),
-            #[cfg(feature = "field-inline")]
-            field_assert_zero: flag(CircuitFlags::FieldAssertZero),
-            #[cfg(feature = "field-inline")]
-            field_load_imm: flag(CircuitFlags::FieldLoadImm),
-            #[cfg(feature = "field-inline")]
-            field_load_accumulate_from_memory: flag(CircuitFlags::FieldLoadAccumulateFromMemory),
-            #[cfg(feature = "field-inline")]
-            field_advice_limb: flag(CircuitFlags::FieldAdviceLimb),
+            circuit_flags,
         })
     }
 
@@ -348,6 +378,15 @@ struct RowGroupValues {
     b_first: [i128; DOMAIN],
     b_second_lo: [i128; SECOND_GROUP_LEN],
     b_second_hi: [i128; SECOND_GROUP_LEN],
+}
+
+impl RowGroupValues {
+    fn fold_b<F: JoltField>(&self, weights: [&[F]; 2]) -> [F; 2] {
+        [
+            fold_values(weights[0], &self.b_first, &[0; DOMAIN]),
+            fold_values(weights[1], &self.b_second_lo, &self.b_second_hi),
+        ]
+    }
 }
 
 /// One active field-inline cycle's composed group values, in field form: the
@@ -393,34 +432,20 @@ impl<F: JoltField> FieldGroupValues<F> {
         })
     }
 
-    fn fold_first(&self, weights: &[F]) -> (F, F) {
-        let (a, b) = fold_group(
-            weights,
-            &self.integer.a_first,
-            &self.integer.b_first,
-            &[0; DOMAIN],
-        );
-        let correction: F = weights[RV64_FIRST_GROUP_LEN..]
+    /// Only B carries field corrections; the A folds are `self.integer`'s.
+    fn fold_b(&self, weights: [&[F]; 2]) -> [F; 2] {
+        let [first, second] = self.integer.fold_b(weights);
+        let first_correction: F = weights[0][RV64_FIRST_GROUP_LEN..]
             .iter()
             .zip(self.b_first)
             .map(|(c, b)| *c * b)
             .sum();
-        (a, b + correction)
-    }
-
-    fn fold_second(&self, weights: &[F]) -> (F, F) {
-        let (a, b) = fold_group(
-            weights,
-            &self.integer.a_second,
-            &self.integer.b_second_lo,
-            &self.integer.b_second_hi,
-        );
-        let correction: F = weights[RV64_SECOND_GROUP_LEN..SECOND_GROUP_LEN]
+        let second_correction: F = weights[1][RV64_SECOND_GROUP_LEN..SECOND_GROUP_LEN]
             .iter()
             .zip(self.b_second)
             .map(|(c, b)| *c * b)
             .sum();
-        (a, b + correction)
+        [first + first_correction, second + second_correction]
     }
 }
 
@@ -471,18 +496,26 @@ impl<'a, F> FieldInlineRowCursor<'a, F> {
 }
 
 impl SpartanOuterRow {
-    /// Evaluate the ordinary constraint rows and inactive field rows with exact integer
-    /// arithmetic. Formulas transcribe `jolt-claims`'s `rv64_eq_constraint_rows`
-    /// verbatim (matrix semantics, not satisfied-witness shortcuts), grouped as
-    /// `SPARTAN_OUTER_{FIRST,SECOND}_GROUP_ROWS` orders them.
-    fn group_values(&self) -> RowGroupValues {
+    /// Every field [`Self::guard_values`] reads, packed: rows with equal
+    /// sources have equal guards.
+    #[cfg(not(feature = "field-inline"))]
+    #[inline(always)]
+    fn guard_source(&self) -> u64 {
+        u64::from(self.circuit_flags.bits())
+            | u64::from(self.should_branch.0) << 32
+            | u64::from(self.next_is_virtual.0) << 33
+            | u64::from(self.next_is_first_in_sequence.0) << 34
+    }
+
+    #[inline(always)]
+    fn guard_values(&self) -> ([i64; DOMAIN], [i64; SECOND_GROUP_LEN]) {
         let flag = |value: bool| i64::from(value);
-        let load = flag(self.load.0);
-        let store = flag(self.store.0);
-        let add = flag(self.add_operands.0);
-        let sub = flag(self.subtract_operands.0);
-        let mul = flag(self.multiply_operands.0);
-        let jump = flag(self.jump.0);
+        let load = flag(self.circuit_flags[CircuitFlags::Load]);
+        let store = flag(self.circuit_flags[CircuitFlags::Store]);
+        let add = flag(self.circuit_flags[CircuitFlags::AddOperands]);
+        let sub = flag(self.circuit_flags[CircuitFlags::SubtractOperands]);
+        let mul = flag(self.circuit_flags[CircuitFlags::MultiplyOperands]);
+        let jump = flag(self.circuit_flags[CircuitFlags::Jump]);
         let should_branch = flag(self.should_branch.0);
 
         // Rows 1, 2, 3, 4, 5, 6, 11, 14, 17, 18.
@@ -493,9 +526,10 @@ impl SpartanOuterRow {
             store,
             add + sub + mul,
             1 - add - sub - mul,
-            flag(self.assert_flag.0),
-            flag(self.should_jump.0),
-            flag(self.virtual_instruction.0) - flag(self.is_last_in_sequence.0),
+            flag(self.circuit_flags[CircuitFlags::Assert]),
+            jump,
+            flag(self.circuit_flags[CircuitFlags::VirtualInstruction])
+                - flag(self.circuit_flags[CircuitFlags::IsLastInSequence]),
             flag(self.next_is_virtual.0) - flag(self.next_is_first_in_sequence.0),
         ];
         // Rows 0, 7, 8, 9, 10, 12, 13, 15, 16.
@@ -504,13 +538,44 @@ impl SpartanOuterRow {
             add,
             sub,
             mul,
-            1 - add - sub - mul - flag(self.advice.0),
-            flag(self.write_lookup_output_to_rd.0),
+            1 - add - sub - mul - flag(self.circuit_flags[CircuitFlags::Advice]),
+            flag(self.circuit_flags[CircuitFlags::WriteLookupOutputToRD]),
             jump,
             should_branch,
             1 - should_branch - jump,
         ];
 
+        let mut first = [0; DOMAIN];
+        let mut second = [0; SECOND_GROUP_LEN];
+        first[..RV64_FIRST_GROUP_LEN].copy_from_slice(&rv64_a_first);
+        second[..RV64_SECOND_GROUP_LEN].copy_from_slice(&rv64_a_second);
+        #[cfg(feature = "field-inline")]
+        {
+            first[RV64_FIRST_GROUP_LEN..].copy_from_slice(&[
+                flag(self.circuit_flags[CircuitFlags::FieldAdd]),
+                flag(self.circuit_flags[CircuitFlags::FieldSub]),
+                flag(self.circuit_flags[CircuitFlags::FieldMul]),
+                flag(self.circuit_flags[CircuitFlags::FieldInv]),
+                flag(self.circuit_flags[CircuitFlags::FieldLoadAccumulateFromMemory]),
+            ]);
+            second[RV64_SECOND_GROUP_LEN..].copy_from_slice(&[
+                flag(self.circuit_flags[CircuitFlags::FieldAssertEq]),
+                flag(self.circuit_flags[CircuitFlags::FieldLoadAccumulateFromRegister]),
+                flag(self.circuit_flags[CircuitFlags::FieldAssertZero]),
+                flag(self.circuit_flags[CircuitFlags::FieldLoadImm]),
+                flag(self.circuit_flags[CircuitFlags::FieldAdviceLimb]),
+            ]);
+        }
+        (first, second)
+    }
+
+    /// Evaluate the ordinary constraint rows and inactive field rows with exact integer
+    /// arithmetic. Formulas transcribe `jolt-claims`'s `rv64_eq_constraint_rows`
+    /// verbatim (matrix semantics, not satisfied-witness shortcuts), grouped as
+    /// `SPARTAN_OUTER_{FIRST,SECOND}_GROUP_ROWS` orders them.
+    fn group_values(&self) -> RowGroupValues {
+        let flag = |value: bool| i64::from(value);
+        let (a_first, a_second) = self.guard_values();
         let word = |value: u64| i128::from(value);
         let diff = |a: u64, b: u64| word(a) - word(b);
         let rv64_b_first = [
@@ -523,7 +588,7 @@ impl SpartanOuterRow {
             word(self.lookup_output.0) - 1,
             diff(self.next_unexpanded_pc.0, self.lookup_output.0),
             diff(self.next_pc.0, self.pc.0) - 1,
-            i128::from(1 - flag(self.do_not_update_unexpanded_pc.0)),
+            i128::from(1 - flag(self.circuit_flags[CircuitFlags::DoNotUpdateUnexpandedPC])),
         ];
 
         let halves = |value: i128| (value >> 64, word(value as u64));
@@ -539,7 +604,7 @@ impl SpartanOuterRow {
             product_sign * word(product_lo),
         );
         let left_input = word(self.left_instruction_input.0);
-        let compressed = 2 * i128::from(self.is_compressed.0);
+        let compressed = 2 * i128::from(self.circuit_flags[CircuitFlags::IsCompressed]);
         let pc_step = diff(self.next_unexpanded_pc.0, self.unexpanded_pc.0);
         let rv64_b_second_lo = [
             diff(self.ram_address.0, self.rs1_value.0) - imm_lo + word(self.lookup_output.0),
@@ -550,7 +615,9 @@ impl SpartanOuterRow {
             diff(self.rd_write_value.0, self.lookup_output.0),
             diff(self.rd_write_value.0, self.unexpanded_pc.0) - 4 + compressed,
             pc_step - imm_lo,
-            pc_step - 4 + 4 * i128::from(self.do_not_update_unexpanded_pc.0) + compressed,
+            pc_step - 4
+                + 4 * i128::from(self.circuit_flags[CircuitFlags::DoNotUpdateUnexpandedPC])
+                + compressed,
         ];
         let rv64_b_second_hi = [
             -imm_hi,
@@ -565,14 +632,12 @@ impl SpartanOuterRow {
         ];
 
         let mut values = RowGroupValues {
-            a_first: [0; DOMAIN],
-            a_second: [0; SECOND_GROUP_LEN],
+            a_first,
+            a_second,
             b_first: [0; DOMAIN],
             b_second_lo: [0; SECOND_GROUP_LEN],
             b_second_hi: [0; SECOND_GROUP_LEN],
         };
-        values.a_first[..RV64_FIRST_GROUP_LEN].copy_from_slice(&rv64_a_first);
-        values.a_second[..RV64_SECOND_GROUP_LEN].copy_from_slice(&rv64_a_second);
         values.b_first[..RV64_FIRST_GROUP_LEN].copy_from_slice(&rv64_b_first);
         values.b_second_lo[..RV64_SECOND_GROUP_LEN].copy_from_slice(&rv64_b_second_lo);
         values.b_second_hi[..RV64_SECOND_GROUP_LEN].copy_from_slice(&rv64_b_second_hi);
@@ -581,20 +646,6 @@ impl SpartanOuterRow {
         // Nonzero field magnitudes are supplied by `field_group_values` below.
         #[cfg(feature = "field-inline")]
         {
-            values.a_first[RV64_FIRST_GROUP_LEN..].copy_from_slice(&[
-                flag(self.field_add.0),
-                flag(self.field_sub.0),
-                flag(self.field_mul.0),
-                flag(self.field_inv.0),
-                flag(self.field_load_accumulate_from_memory.0),
-            ]);
-            values.a_second[RV64_SECOND_GROUP_LEN..].copy_from_slice(&[
-                flag(self.field_assert_eq.0),
-                flag(self.field_load_accumulate_from_register.0),
-                flag(self.field_assert_zero.0),
-                flag(self.field_load_imm.0),
-                flag(self.field_advice_limb.0),
-            ]);
             let rd_write_value = word(self.rd_write_value.0);
             values.b_first[RV64_FIRST_GROUP_LEN + 3] = -1;
             values.b_first[RV64_FIRST_GROUP_LEN + 4] = -rd_write_value;
@@ -791,19 +842,35 @@ fn wide_value(top: i128, low: u64) -> S256 {
     S256::new([low, top as u64, (top >> 64) as u64, 0], is_positive)
 }
 
-fn fold_group<F: JoltField>(weights: &[F], guards: &[i64], lo: &[i128], hi: &[i128]) -> (F, F) {
+fn fold_guards<F: JoltField>(weights: &[F], guards: &[i64]) -> F {
     let mut az = <F as WithAccumulator>::SmallScalarAccumulator::default();
-    let mut bz = <F as WithAccumulator>::SignedProductAccumulator::default();
-    for (((&weight, &guard), &lo), &hi) in weights.iter().zip(guards).zip(lo).zip(hi) {
+    for (&weight, &guard) in weights.iter().zip(guards) {
         az.fmadd_i64(weight, guard);
-        let (top, low) = (hi + (lo >> 64), lo as u64);
-        match top {
-            0 => bz.fmadd_signed_u64(weight, low, true),
-            -1 if low != 0 => bz.fmadd_signed_u64(weight, low.wrapping_neg(), false),
-            _ => bz.fmadd_s256(weight, &wide_value(top, low)),
-        }
     }
-    (az.reduce(), bz.reduce())
+    az.reduce()
+}
+
+fn fold_values<F: JoltField>(weights: &[F], lo: &[i128], hi: &[i128]) -> F {
+    let mut bz = <F as WithAccumulator>::SignedProductAccumulator::default();
+    for ((&weight, &lo), &hi) in weights.iter().zip(lo).zip(hi) {
+        accumulate_group_value(&mut bz, weight, lo, hi);
+    }
+    bz.reduce()
+}
+
+#[inline]
+fn accumulate_group_value<F: JoltField>(
+    sum: &mut F::SignedProductAccumulator,
+    weight: F,
+    lo: i128,
+    hi: i128,
+) {
+    let (top, low) = (hi + (lo >> 64), lo as u64);
+    match top {
+        0 => sum.fmadd_signed_u64(weight, low, true),
+        -1 if low != 0 => sum.fmadd_signed_u64(weight, low.wrapping_neg(), false),
+        _ => sum.fmadd_s256(weight, &wide_value(top, low)),
+    }
 }
 
 /// The uni-skip carry: everything the uni-skip front computes that the
@@ -849,7 +916,20 @@ impl OptimizedOuterUniskip {
             BundleStore::Retained(rows),
             #[cfg(feature = "field-inline")]
             field_rows,
+            None,
         )
+    }
+
+    #[cfg(feature = "field-inline")]
+    fn field_rows<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+    ) -> Result<Vec<(usize, FieldInlineSpartanRow<F>)>, KernelError<F>> {
+        Ok(witness
+            .field_inline()
+            .ok_or(KernelError::Witness(WitnessError::UnavailableView {
+                label: "composed Spartan outer field-inline oracle",
+            }))?
+            .field_inline_spartan_rows()?)
     }
 
     fn prepare_from_store<F: JoltField>(
@@ -858,6 +938,7 @@ impl OptimizedOuterUniskip {
         tau: &[F],
         rows: BundleStore<SpartanOuterRow>,
         #[cfg(feature = "field-inline")] field_rows: Vec<(usize, FieldInlineSpartanRow<F>)>,
+        observer: Option<&dyn OuterRowObserver<F>>,
     ) -> Result<(), KernelError<F>> {
         if tau.len() != log_t + 2 {
             return Err(KernelError::InvariantViolation {
@@ -877,6 +958,7 @@ impl OptimizedOuterUniskip {
             tau_low,
             #[cfg(feature = "field-inline")]
             &field_rows,
+            observer,
         )?;
         session.park(SpartanOuterCarry {
             log_t,
@@ -895,6 +977,7 @@ impl OptimizedOuterUniskip {
         prefix_cycles: usize,
         tau_low: &[F],
         #[cfg(feature = "field-inline")] field_rows: &[(usize, FieldInlineSpartanRow<F>)],
+        observer: Option<&dyn OuterRowObserver<F>>,
     ) -> Result<Vec<F>, WitnessError> {
         let split = tau_low.len() / 2;
         let (out_point, in_point) = tau_low.split_at(split);
@@ -903,87 +986,195 @@ impl OptimizedOuterUniskip {
         // `in_point` always covers the stream bit (τ_low's last entry), so every
         // (cycle, stream) pair sits inside one `x_out` block.
         let pairs_per_block = e_in.len() / 2;
+        #[cfg(not(feature = "field-inline"))]
+        let (cycle_point, stream) = in_point.split_at(in_point.len() - 1);
+        #[cfg(not(feature = "field-inline"))]
+        let (e_cycle, stream) = (EqPolynomial::<F>::evals(cycle_point, None), stream[0]);
         let two_pow_64 = F::from_u128(1 << 64);
 
-        let mut extended = try_par_sum_vecs(
-            prefix_cycles.div_ceil(pairs_per_block),
-            EXTENDED_NODE_COUNT,
-            |x_out| {
-                // At most e_in.len() fmadds per accumulator: on 64-bit hosts the
-                // split gives ≤ 2^32 terms. BN254 slots grow by < 2^66 per i128
-                // term; fp128 slots by < 2^65, leaving ample carry headroom.
-                let mut sums = [(
-                    <F as WithAccumulator>::SignedProductAccumulator::default(),
-                    <F as WithAccumulator>::SignedProductAccumulator::default(),
-                ); EXTENDED_NODE_COUNT];
-                let mut first_groups = GuardGroups::<F, DOMAIN, 1>::new();
-                let mut second_groups = GuardGroups::<F, SECOND_GROUP_LEN, 2>::new();
-                #[cfg(feature = "field-inline")]
-                let mut field_sums = [F::zero(); EXTENDED_NODE_COUNT];
-                #[cfg(feature = "field-inline")]
-                let mut field_cursor =
-                    FieldInlineRowCursor::seek(field_rows, x_out * pairs_per_block);
-                for pair in 0..pairs_per_block.min(prefix_cycles - x_out * pairs_per_block) {
-                    let t = x_out * pairs_per_block + pair;
-                    let row = rows.row(t)?;
-                    let (e_first, e_second) = (e_in[2 * pair], e_in[2 * pair + 1]);
-                    #[cfg(feature = "field-inline")]
-                    if let Some(field_row) = field_cursor.advance(t) {
-                        let values = row.field_group_values(field_row);
-                        let products = values.extended_products();
-                        for (sum, (first, second)) in field_sums.iter_mut().zip(&products) {
-                            *sum += e_first * *first + e_second * *second;
+        #[cfg(not(feature = "field-inline"))]
+        let (first_forms, second_forms) = {
+            let matrices = spartan_outer_constraints::<F>();
+            let unsupported = WitnessError::InvalidDimensions {
+                label: "Spartan outer constraint rows",
+                reason: "a uni-skip B row reads a column the native sums do not cover".to_owned(),
+            };
+            (
+                input_forms::<F, DOMAIN>(&matrices.b, &SPARTAN_OUTER_FIRST_GROUP_ROWS)
+                    .ok_or_else(|| unsupported.clone())?,
+                input_forms::<F, SECOND_GROUP_LEN>(&matrices.b, &SPARTAN_OUTER_SECOND_GROUP_ROWS)
+                    .ok_or(unsupported)?,
+            )
+        };
+        let block_sums = |x_out: usize, reclaimed: bool| {
+            let block_pairs = pairs_per_block.min(prefix_cycles - x_out * pairs_per_block);
+            let block = x_out * pairs_per_block..x_out * pairs_per_block + block_pairs;
+            #[cfg(feature = "field-inline")]
+            let plan = {
+                let _ = reclaimed;
+                BlockPlan::default()
+            };
+            #[cfg(not(feature = "field-inline"))]
+            let plan = if reclaimed {
+                BlockPlan {
+                    held: true,
+                    deferred: false,
+                }
+            } else {
+                observer
+                    .filter(|_| block_pairs == pairs_per_block)
+                    .map(|observer| observer.plan(block.clone()))
+                    .unwrap_or_default()
+            };
+            if plan.deferred {
+                if let Some(observer) = observer {
+                    if !plan.held {
+                        let packed = match rows {
+                            BundleAccess::View(access) => {
+                                observer.pack_deferred_block(block.clone(), access)
+                            }
+                            BundleAccess::Retained(_) => false,
+                        };
+                        if !packed {
+                            for t in block.clone() {
+                                observer.row(t, &rows.row(t)?);
+                            }
                         }
-                        continue;
                     }
+                    observer.deferred_block_shown(block);
+                }
+                return Ok(Vec::new());
+            }
+            let mut sums = [(
+                <F as WithAccumulator>::SignedProductAccumulator::default(),
+                <F as WithAccumulator>::SignedProductAccumulator::default(),
+            ); EXTENDED_NODE_COUNT];
+            #[cfg(feature = "field-inline")]
+            let mut first_groups = GuardGroups::<F, DOMAIN, 1>::new();
+            #[cfg(feature = "field-inline")]
+            let mut second_groups = GuardGroups::<F, SECOND_GROUP_LEN, 2>::new();
+            #[cfg(not(feature = "field-inline"))]
+            let mut groups = InputGroups::new(&first_forms, &second_forms);
+            #[cfg(feature = "field-inline")]
+            let mut field_sums = [F::zero(); EXTENDED_NODE_COUNT];
+            #[cfg(feature = "field-inline")]
+            let mut field_cursor = FieldInlineRowCursor::seek(field_rows, x_out * pairs_per_block);
+            let held = observer.filter(|_| plan.held);
+            for pair in 0..block_pairs {
+                let t = x_out * pairs_per_block + pair;
+                let row = if let Some(observer) = held {
+                    observer.held_row(t)?
+                } else {
+                    let row = rows.row(t)?;
+                    if let Some(observer) = observer {
+                        observer.row(t, &row);
+                    }
+                    row
+                };
+                let (e_first, e_second) = (e_in[2 * pair], e_in[2 * pair + 1]);
+                #[cfg(feature = "field-inline")]
+                if let Some(field_row) = field_cursor.advance(t) {
+                    let values = row.field_group_values(field_row);
+                    let products = values.extended_products();
+                    for (sum, (first, second)) in field_sums.iter_mut().zip(&products) {
+                        *sum += e_first * *first + e_second * *second;
+                    }
+                    continue;
+                }
+                #[cfg(feature = "field-inline")]
+                let values = row.group_values();
+                #[cfg(feature = "field-inline")]
+                let first_added = first_groups.try_add(&values.a_first, [&values.b_first], e_first);
+                #[cfg(feature = "field-inline")]
+                let second_added = second_groups.try_add(
+                    &values.a_second,
+                    [&values.b_second_lo, &values.b_second_hi],
+                    e_second,
+                );
+                #[cfg(not(feature = "field-inline"))]
+                let (first_added, second_added) = {
+                    let added = groups.try_add(&row, e_cycle[pair]);
+                    (added, added)
+                };
+                if !first_added || !second_added {
+                    #[cfg(not(feature = "field-inline"))]
                     let values = row.group_values();
-                    let first_added =
-                        first_groups.try_add(&values.a_first, [&values.b_first], e_first);
-                    let second_added = second_groups.try_add(
-                        &values.a_second,
-                        [&values.b_second_lo, &values.b_second_hi],
-                        e_second,
-                    );
-                    if !first_added || !second_added {
-                        let products = extended_products(&values);
-                        for ((low, high), product) in sums.iter_mut().zip(products) {
-                            if !first_added {
-                                low.fmadd_i128(e_first, product.first);
-                            }
-                            if !second_added {
-                                low.fmadd_i128(e_second, product.second_lo);
-                                high.fmadd_i128(e_second, product.second_hi);
-                            }
+                    let products = extended_products(&values);
+                    for ((low, high), product) in sums.iter_mut().zip(products) {
+                        if !first_added {
+                            low.fmadd_i128(e_first, product.first);
+                        }
+                        if !second_added {
+                            low.fmadd_i128(e_second, product.second_lo);
+                            high.fmadd_i128(e_second, product.second_hi);
                         }
                     }
                 }
-                let first = first_groups.finish(two_pow_64);
-                let second = second_groups.finish(two_pow_64);
-                let grouped = first.into_iter().zip(second).map(|(a, b)| a + b);
-                #[cfg(feature = "field-inline")]
-                return Ok(sums
-                    .into_iter()
-                    .zip(field_sums)
-                    .zip(grouped)
-                    .map(|(((low, high), field_sum), grouped)| {
-                        e_out[x_out]
-                            * (low.reduce() + two_pow_64 * high.reduce() + field_sum + grouped)
-                    })
-                    .collect());
-                #[cfg(not(feature = "field-inline"))]
-                Ok(sums
-                    .into_iter()
-                    .zip(grouped)
-                    .map(|((low, high), grouped)| {
-                        e_out[x_out] * (low.reduce() + two_pow_64 * high.reduce() + grouped)
-                    })
-                    .collect())
-            },
-        )?;
-
+            }
+            #[cfg(feature = "field-inline")]
+            let (first, second) = (
+                first_groups.finish(two_pow_64),
+                second_groups.finish(two_pow_64),
+            );
+            #[cfg(feature = "field-inline")]
+            let grouped = first.into_iter().zip(second).map(|(a, b)| a + b);
+            #[cfg(not(feature = "field-inline"))]
+            let grouped = groups.finish(stream);
+            #[cfg(feature = "field-inline")]
+            return Ok(sums
+                .into_iter()
+                .zip(field_sums)
+                .zip(grouped)
+                .map(|(((low, high), field_sum), grouped)| {
+                    e_out[x_out] * (low.reduce() + two_pow_64 * high.reduce() + field_sum + grouped)
+                })
+                .collect());
+            #[cfg(not(feature = "field-inline"))]
+            Ok(sums
+                .into_iter()
+                .zip(grouped)
+                .map(|((low, high), grouped)| {
+                    e_out[x_out] * (low.reduce() + two_pow_64 * high.reduce() + grouped)
+                })
+                .collect())
+        };
         let cycles = 1usize << (tau_low.len() - 1);
-        if prefix_cycles < cycles {
-            let products = extended_products(&rows.row(prefix_cycles)?.group_values());
+        let tail_row = (prefix_cycles < cycles)
+            .then(|| rows.row(prefix_cycles))
+            .transpose()?;
+        let mut extended = try_par_sum_vecs(
+            prefix_cycles.div_ceil(pairs_per_block),
+            EXTENDED_NODE_COUNT,
+            |x_out| block_sums(x_out, false),
+        )?;
+        if extended.is_empty() {
+            extended.resize(EXTENDED_NODE_COUNT, F::zero());
+        }
+        if let Some((tail, observer)) = tail_row.as_ref().zip(observer) {
+            observer.suffix(prefix_cycles, tail);
+        }
+        while let Some(cycles) = observer.and_then(|observer| observer.reclaim()) {
+            let first = cycles.start / pairs_per_block;
+            let reclaimed = try_par_sum_vecs(
+                cycles.len() / pairs_per_block,
+                EXTENDED_NODE_COUNT,
+                |block| block_sums(first + block, true),
+            )?;
+            for (value, reclaimed) in extended.iter_mut().zip(reclaimed) {
+                *value += reclaimed;
+            }
+        }
+        if let Some(deferred) = observer
+            .map(|observer| observer.deferred_sums())
+            .transpose()?
+            .flatten()
+        {
+            for (value, deferred) in extended.iter_mut().zip(deferred) {
+                *value += deferred;
+            }
+        }
+        if let Some(tail) = &tail_row {
+            let products = extended_products(&tail.group_values());
             let stream = tau_low[tau_low.len() - 1];
             let mass = EqPolynomial::suffix_sum(&tau_low[..tau_low.len() - 1], prefix_cycles);
             for (value, product) in extended.iter_mut().zip(products) {
@@ -995,16 +1186,19 @@ impl OptimizedOuterUniskip {
             }
         }
 
+        Ok(Self::node_values(extended))
+    }
+
+    fn node_values<F: JoltField>(extended: impl IntoIterator<Item = F>) -> Vec<F> {
         let mut t1_values = vec![F::zero(); EXTENDED_SIZE];
         for (position, value) in EXTENDED_POSITIONS.into_iter().zip(extended) {
             t1_values[position] = value;
         }
-        Ok(t1_values)
+        t1_values
     }
 }
 
 impl<F: JoltField> UniskipKernel<F, OuterRemainder<F>> for OptimizedOuterUniskip {
-    #[tracing::instrument(skip_all, name = "SpartanOuterUniskip::prepare")]
     fn prepare(
         &self,
         session: &mut ProofSession,
@@ -1014,12 +1208,7 @@ impl<F: JoltField> UniskipKernel<F, OuterRemainder<F>> for OptimizedOuterUniskip
     ) -> Result<(), KernelError<F>> {
         let rows = BundleStore::resolve(witness, 1usize << log_t)?;
         #[cfg(feature = "field-inline")]
-        let field_rows = witness
-            .field_inline()
-            .ok_or(KernelError::Witness(WitnessError::UnavailableView {
-                label: "composed Spartan outer field-inline oracle",
-            }))?
-            .field_inline_spartan_rows()?;
+        let field_rows = Self::field_rows(witness)?;
         Self::prepare_from_store(
             session,
             log_t,
@@ -1027,10 +1216,10 @@ impl<F: JoltField> UniskipKernel<F, OuterRemainder<F>> for OptimizedOuterUniskip
             rows,
             #[cfg(feature = "field-inline")]
             field_rows,
+            None,
         )
     }
 
-    #[tracing::instrument(skip_all, name = "SpartanOuterUniskip::first_round_poly")]
     fn first_round_poly(
         &self,
         session: &mut ProofSession,
@@ -1059,6 +1248,40 @@ impl<F: JoltField> UniskipKernel<F, OuterRemainder<F>> for OptimizedOuterUniskip
 /// linear-time round kernel.
 pub struct OptimizedOuterRemainder;
 
+impl OptimizedOuterRemainder {
+    /// Peak bytes of the remainder over `prefix_cycles` cycles before the
+    /// trace's constant suffix, or `None` past `usize::MAX`: `Az` and `Bz` at
+    /// their `2 · prefix_cycles` allocated entries each, which binding never
+    /// grows, plus a `prefix_cycles + 1`-entry allowance that bounds any
+    /// binding shrink copy. Not counted: the row store, a handle on the
+    /// witness's rows when it has one; the uni-skip carry; the split-eq
+    /// tables; the opening walk's eq factors and per-block sums; the
+    /// field-inline rows.
+    pub fn peak_bytes<F: JoltField>(prefix_cycles: usize) -> Option<usize> {
+        let len = prefix_cycles.checked_mul(2)?;
+        let transient = prefix_cycles.checked_add(1)?;
+        len.checked_mul(2)?
+            .checked_add(transient)?
+            .checked_mul(size_of::<F>())
+    }
+}
+
+fn take_carry<F: JoltField>(
+    session: &mut ProofSession,
+) -> Result<SpartanOuterCarry<F>, KernelError<F>> {
+    session
+        .take::<SpartanOuterCarry<F>>()
+        .ok_or(KernelError::InvariantViolation {
+            reason: "the outer uni-skip slot parked no carry for the remainder member",
+        })
+}
+
+fn rows_unavailable<F: JoltField>(_: WitnessError) -> SumcheckError<F> {
+    SumcheckError::MissingEvaluationSource {
+        kind: "Spartan outer trace rows",
+    }
+}
+
 impl<F: JoltField> PrepareKernel<F, OuterRemainder<F>> for OptimizedOuterRemainder {
     fn prepare(
         &self,
@@ -1066,12 +1289,7 @@ impl<F: JoltField> PrepareKernel<F, OuterRemainder<F>> for OptimizedOuterRemaind
         _witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, OuterRemainder<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = OuterRemainder<F>>>, KernelError<F>> {
-        let carry =
-            session
-                .take::<SpartanOuterCarry<F>>()
-                .ok_or(KernelError::InvariantViolation {
-                    reason: "the outer uni-skip slot parked no carry for the remainder member",
-                })?;
+        let carry = take_carry(session)?;
         Ok(Box::new(OuterRemainderKernel::prepare(carry, &inputs)?))
     }
 }
@@ -1089,12 +1307,24 @@ struct DerivedWeights<F> {
     bz_constant: [F; 2],
 }
 
-/// The linear-time outer remainder rounds over the joint `(cycle ‖ stream)`
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum OuterTables<F: JoltField> {
+    Streamed {
+        dense_round: usize,
+    },
+    Dense {
+        az: PrefixColumn<F>,
+        bz: PrefixColumn<F>,
+    },
+}
+
+/// The outer remainder rounds over the joint `(cycle ‖ stream)`
 /// domain (stream = index LSB, bound `LowToHigh`).
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct OuterRemainderKernel<F: JoltField> {
-    az: PrefixColumn<F>,
-    bz: PrefixColumn<F>,
+    tables: OuterTables<F>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    lagrange: [F; DOMAIN],
     prefix_cycles: usize,
     purged: bool,
     split_eq: GruenSplitEqPolynomial<F>,
@@ -1109,8 +1339,10 @@ struct OuterRemainderKernel<F: JoltField> {
     opening_ids: Vec<JoltOpeningId>,
     derived: DerivedWeights<F>,
 }
+type FilledGroupTables<F> = ((F, F), [F; 2], [F; 2]);
+
 impl<F: JoltField> OuterRemainderKernel<F> {
-    fn prepare(
+    fn unfilled(
         carry: SpartanOuterCarry<F>,
         inputs: &ProverInputs<'_, F, OuterRemainder<F>>,
     ) -> Result<Self, KernelError<F>> {
@@ -1132,7 +1364,11 @@ impl<F: JoltField> OuterRemainderKernel<F> {
         let uniskip_challenge = inputs.relation.uniskip_challenge();
         let tau_high = tau[log_t + 1];
         let tau_low = &tau[..=log_t];
-        let lagrange_r0 = centered_lagrange_evals::<F>(DOMAIN, uniskip_challenge)?;
+        let lagrange: [F; DOMAIN] = centered_lagrange_evals::<F>(DOMAIN, uniskip_challenge)?
+            .try_into()
+            .map_err(|_| KernelError::InvariantViolation {
+                reason: "centered Lagrange weights must span the uni-skip domain",
+            })?;
         let kernel = centered_lagrange_kernel::<F>(DOMAIN, tau_high, uniskip_challenge)?;
         let split_eq = GruenSplitEqPolynomial::new_with_scaling(
             tau_low,
@@ -1147,100 +1383,15 @@ impl<F: JoltField> OuterRemainderKernel<F> {
             .map(|&variable| outer_opening(variable))
             .collect();
         let derived = Self::derived_weights(uniskip_challenge)?;
-
-        let cycles = 1usize << log_t;
-        let mut az: Vec<F> = unsafe_allocate_zero_vec(2 * prefix_cycles);
-        let mut bz: Vec<F> = unsafe_allocate_zero_vec(2 * prefix_cycles);
-        let e_out = split_eq.e_out_current();
-        let e_in = split_eq.e_in_current();
-        let in_len = e_in.len();
-        let width = 2 * in_len;
-        let access = rows.access();
-        let lagrange = &lagrange_r0;
-        let (az_tail, bz_tail) = if prefix_cycles < cycles {
-            access.row(prefix_cycles)?.folded_groups(lagrange)
-        } else {
-            ([F::zero(); 2], [F::zero(); 2])
-        };
-        #[cfg(feature = "field-inline")]
-        let field_rows_ref: &[(usize, FieldInlineSpartanRow<F>)] = &field_rows;
-        let block = |x_out: usize,
-                     az_chunk: &mut [F],
-                     bz_chunk: &mut [F]|
-         -> Result<(F, F), WitnessError> {
-            let mut inner_zero = F::zero();
-            let mut inner_infinity = F::zero();
-            #[cfg(feature = "field-inline")]
-            let mut field_cursor = FieldInlineRowCursor::seek(field_rows_ref, x_out * in_len);
-            for x_in in 0..az_chunk.len() / 2 {
-                let t = x_out * in_len + x_in;
-                let row = access.row(t)?;
-                let integer_fold = || {
-                    let ([az_zero, az_one], [bz_zero, bz_one]) = row.folded_groups(lagrange);
-                    (az_zero, bz_zero, az_one, bz_one)
-                };
-                #[cfg(feature = "field-inline")]
-                let (az_zero, bz_zero, az_one, bz_one) =
-                    if let Some(field_row) = field_cursor.advance(t) {
-                        let values = row.field_group_values(field_row);
-                        let (az_zero, bz_zero) = values.fold_first(lagrange);
-                        let (az_one, bz_one) = values.fold_second(lagrange);
-                        (az_zero, bz_zero, az_one, bz_one)
-                    } else {
-                        integer_fold()
-                    };
-                #[cfg(not(feature = "field-inline"))]
-                let (az_zero, bz_zero, az_one, bz_one) = integer_fold();
-                az_chunk[2 * x_in] = az_zero;
-                az_chunk[2 * x_in + 1] = az_one;
-                bz_chunk[2 * x_in] = bz_zero;
-                bz_chunk[2 * x_in + 1] = bz_one;
-                let e = e_in[x_in];
-                inner_zero += e * (az_zero * bz_zero);
-                inner_infinity += e * ((az_one - az_zero) * (bz_one - bz_zero));
-            }
-            Ok((e_out[x_out] * inner_zero, e_out[x_out] * inner_infinity))
-        };
-        let add = |left: (F, F), right: (F, F)| (left.0 + right.0, left.1 + right.1);
-
-        #[cfg(feature = "parallel")]
-        let endpoints = az
-            .par_chunks_mut(width)
-            .zip(bz.par_chunks_mut(width))
-            .enumerate()
-            .map(|(x_out, (az_chunk, bz_chunk))| block(x_out, az_chunk, bz_chunk))
-            .try_reduce(
-                || (F::zero(), F::zero()),
-                |left, right| Ok(add(left, right)),
-            )?;
-        #[cfg(not(feature = "parallel"))]
-        let endpoints = {
-            let mut folded = (F::zero(), F::zero());
-            for (x_out, (az_chunk, bz_chunk)) in
-                az.chunks_mut(width).zip(bz.chunks_mut(width)).enumerate()
-            {
-                folded = add(folded, block(x_out, az_chunk, bz_chunk)?);
-            }
-            folded
-        };
-        let tail_mass = split_eq.suffix_weight(prefix_cycles);
-        let endpoints = (
-            endpoints.0 + tail_mass * az_tail[0] * bz_tail[0],
-            endpoints.1 + tail_mass * (az_tail[1] - az_tail[0]) * (bz_tail[1] - bz_tail[0]),
-        );
         Ok(Self {
-            az: PrefixColumn {
-                values: az,
-                tail: az_tail,
+            tables: OuterTables::Streamed {
+                dense_round: rounds,
             },
-            bz: PrefixColumn {
-                values: bz,
-                tail: bz_tail,
-            },
+            lagrange,
             prefix_cycles,
             purged: false,
             split_eq,
-            pending_endpoints: Some(endpoints),
+            pending_endpoints: None,
             challenges: RoundChallenges::new(rounds),
             rows,
             #[cfg(feature = "field-inline")]
@@ -1250,9 +1401,152 @@ impl<F: JoltField> OuterRemainderKernel<F> {
         })
     }
 
+    /// `Az` and `Bz` at both stream values on the rows' constant suffix;
+    /// zero, and never read, when the trace fills its cycle domain.
+    fn suffix_groups(&self) -> Result<([F; 2], [F; 2]), WitnessError> {
+        if self.prefix_cycles < 1 << (self.challenges.total() - 1) {
+            Ok(self
+                .rows
+                .access()
+                .row(self.prefix_cycles)?
+                .folded_groups(&self.lagrange))
+        } else {
+            Ok(([F::zero(); 2], [F::zero(); 2]))
+        }
+    }
+
+    fn fill_eager_tables(&mut self) -> Result<(), KernelError<F>> {
+        let mut az: Vec<F> = unsafe_allocate_zero_vec(2 * self.prefix_cycles);
+        let mut bz: Vec<F> = unsafe_allocate_zero_vec(2 * self.prefix_cycles);
+        let (endpoints, az_tail, bz_tail) = self.fill_group_tables(&mut az, &mut bz)?;
+        self.tables = OuterTables::Dense {
+            az: PrefixColumn {
+                values: az,
+                tail: az_tail,
+            },
+            bz: PrefixColumn {
+                values: bz,
+                tail: bz_tail,
+            },
+        };
+        self.pending_endpoints = Some(endpoints);
+        Ok(())
+    }
+
+    /// Writes `Az` and `Bz` at both stream values for the cycles before the
+    /// constant suffix into `az` and `bz` (`2 · prefix_cycles` entries each).
+    /// Returns round 0's endpoints over the whole domain and each table's
+    /// two-periodic suffix.
+    fn fill_group_tables(
+        &self,
+        az: &mut [F],
+        bz: &mut [F],
+    ) -> Result<FilledGroupTables<F>, KernelError<F>> {
+        let prefix_cycles = self.prefix_cycles;
+        let rows = &self.rows;
+        let split_eq = &self.split_eq;
+        #[cfg(not(feature = "field-inline"))]
+        let b_folds = PreparedBFolds::new(&self.derived)?;
+        let e_out = split_eq.e_out_current();
+        let e_in = split_eq.e_in_current();
+        let in_len = e_in.len();
+        let width = 2 * in_len;
+        let access = rows.access();
+        let lagrange = &self.lagrange;
+        let (az_tail, bz_tail) = self.suffix_groups()?;
+        #[cfg(feature = "field-inline")]
+        let field_rows_ref: &[(usize, FieldInlineSpartanRow<F>)] = &self.field_rows;
+        // `try_reduce` discards every block result once one block fails, so
+        // groups an aborted block leaves in a reused cache never reach a result.
+        let block = |groups: &mut RepeatCache<GuardEndpointGroup<F>>,
+                     x_out: usize,
+                     az_chunk: &mut [F],
+                     bz_chunk: &mut [F]|
+         -> Result<(F, F), WitnessError> {
+            let mut guard_endpoints = GuardEndpoints::new(lagrange, groups);
+            #[cfg(feature = "field-inline")]
+            let mut field_cursor = FieldInlineRowCursor::seek(field_rows_ref, x_out * in_len);
+            for x_in in 0..az_chunk.len() / 2 {
+                let t = x_out * in_len + x_in;
+                let row = access.row(t)?;
+                #[cfg(feature = "field-inline")]
+                let (values, [bz_zero, bz_one]) = if let Some(field_row) = field_cursor.advance(t) {
+                    let values = row.field_group_values(field_row);
+                    let bz = values.fold_b([lagrange, lagrange]);
+                    (values.integer, bz)
+                } else {
+                    let values = row.group_values();
+                    let bz = values.fold_b([lagrange, lagrange]);
+                    (values, bz)
+                };
+                #[cfg(feature = "field-inline")]
+                let (a_first, a_second) = (values.a_first, values.a_second);
+                #[cfg(feature = "field-inline")]
+                let [az_zero, az_one] =
+                    guard_endpoints.add(&a_first, &a_second, [bz_zero, bz_one], e_in[x_in]);
+                #[cfg(not(feature = "field-inline"))]
+                let [bz_zero, bz_one] = b_folds.fold(&row);
+                #[cfg(not(feature = "field-inline"))]
+                let [az_zero, az_one] = guard_endpoints.add_from(
+                    row.guard_source(),
+                    || row.guard_values(),
+                    [bz_zero, bz_one],
+                    e_in[x_in],
+                );
+                az_chunk[2 * x_in] = az_zero;
+                az_chunk[2 * x_in + 1] = az_one;
+                bz_chunk[2 * x_in] = bz_zero;
+                bz_chunk[2 * x_in + 1] = bz_one;
+            }
+            let [inner_zero, inner_infinity] = guard_endpoints.finish();
+            Ok((e_out[x_out] * inner_zero, e_out[x_out] * inner_infinity))
+        };
+        let add = |left: (F, F), right: (F, F)| (left.0 + right.0, left.1 + right.1);
+
+        #[cfg(feature = "parallel")]
+        let endpoints = az
+            .par_chunks_mut(width)
+            .zip(bz.par_chunks_mut(width))
+            .enumerate()
+            .map_init(
+                || RepeatCache::new(GUARD_ENDPOINT_ENTRIES),
+                |groups, (x_out, (az_chunk, bz_chunk))| block(groups, x_out, az_chunk, bz_chunk),
+            )
+            .try_reduce(
+                || (F::zero(), F::zero()),
+                |left, right| Ok(add(left, right)),
+            )?;
+        #[cfg(not(feature = "parallel"))]
+        let endpoints = {
+            let mut folded = (F::zero(), F::zero());
+            let mut groups = RepeatCache::new(GUARD_ENDPOINT_ENTRIES);
+            for (x_out, (az_chunk, bz_chunk)) in
+                az.chunks_mut(width).zip(bz.chunks_mut(width)).enumerate()
+            {
+                folded = add(folded, block(&mut groups, x_out, az_chunk, bz_chunk)?);
+            }
+            folded
+        };
+        let tail_mass = split_eq.suffix_weight(prefix_cycles);
+        let endpoints = (
+            endpoints.0 + tail_mass * az_tail[0] * bz_tail[0],
+            endpoints.1 + tail_mass * (az_tail[1] - az_tail[0]) * (bz_tail[1] - bz_tail[0]),
+        );
+        Ok((endpoints, az_tail, bz_tail))
+    }
+
+    fn prepare(
+        carry: SpartanOuterCarry<F>,
+        inputs: &ProverInputs<'_, F, OuterRemainder<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let mut kernel = Self::unfilled(carry, inputs)?;
+        kernel.fill_eager_tables()?;
+        Ok(kernel)
+    }
+
     /// Az/Bz column weights at both stream values over the composed opening-column
     /// selection, from the same `jolt-claims` sources the verifier's coefficient build
-    /// uses (35 rv64 columns without field-inline; the non-contiguous 45 + 5 selection
+    /// uses (36 rv64 columns without field-inline; the non-contiguous 46 + 5 selection
     /// under `field-inline`).
     fn derived_weights(uniskip_challenge: F) -> Result<DerivedWeights<F>, KernelError<F>> {
         let matrices = spartan_outer_constraints::<F>();
@@ -1278,50 +1572,79 @@ impl<F: JoltField> OuterRemainderKernel<F> {
         })
     }
 
-    fn bind(&mut self, challenge: F) {
-        let shrunk = self.az.bind(challenge);
-        let _ = self.bz.bind(challenge);
-        if shrunk && !self.purged {
-            self.purged = true;
-            crate::mem::purge_retained_memory(self.challenges.total() - 1);
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        let round = self.challenges.bound();
+        let gruen_round = self
+            .split_eq
+            .round_mut()
+            .ok_or_else(|| eq_round_error(round))?;
+        if let OuterTables::Dense { az, bz } = &mut self.tables {
+            az.bind_pair(bz, challenge, self.challenges.total() - 1, &mut self.purged);
         }
-        self.split_eq.bind(challenge);
+        gruen_round.bind(challenge);
         self.challenges.push(challenge);
         self.pending_endpoints = None;
+        Ok(())
     }
 
-    fn cycle_weights(&self) -> Vec<F> {
-        let reversed: Vec<F> = self.challenges.as_slice()[1..]
+    /// The output claims from the R1CS inputs' values at the bound cycle
+    /// point, in `SPARTAN_OUTER_R1CS_INPUTS` order.
+    fn claims_from(
+        &self,
+        claimed: Vec<F>,
+        inputs: &SumcheckInputClaims<F, OuterRemainder<F>>,
+    ) -> Result<SumcheckOutputClaims<F, OuterRemainder<F>>, SumcheckKernelError<F>> {
+        let ids = self.opening_ids.iter().copied();
+        #[cfg(feature = "field-inline")]
+        let ids = ids.map(ComposedOpeningId::from);
+        let claims: BTreeMap<OpeningIdOf<F, OuterRemainder<F>>, F> = ids.zip(claimed).collect();
+        #[cfg(feature = "field-inline")]
+        let claims: BTreeMap<_, _> = claims
+            .into_iter()
+            .chain(
+                field_outer_output_openings()
+                    .into_iter()
+                    .map(ComposedOpeningId::from)
+                    .zip(self.field_claimed_inputs(&self.cycle_weights())),
+            )
+            .collect();
+        SumcheckOutputClaims::<F, OuterRemainder<F>>::from_opening_values(|id| {
+            claims.get(id).copied().or_else(|| inputs.resolve_input(id))
+        })
+        .map_err(SumcheckKernelError::from)
+    }
+
+    fn cycle_weights(&self) -> PrefixCycleWeights<F> {
+        let reversed = self.cycle_point();
+        let _span = tracing::info_span!("SpartanOuter::claimed_input_weights").entered();
+        PrefixCycleWeights::new(&reversed, self.prefix_cycles)
+    }
+
+    fn cycle_point(&self) -> Vec<F> {
+        self.challenges.as_slice()[1..]
             .iter()
             .rev()
             .copied()
-            .collect();
-        let _span = tracing::info_span!("SpartanOuter::claimed_input_weights").entered();
-        prefix_cycle_weights(&reversed, self.prefix_cycles)
+            .collect()
     }
 
     #[tracing::instrument(skip_all, name = "SpartanOuter::claimed_inputs")]
-    fn claimed_inputs(&self, weights: &[F]) -> Result<Vec<F>, WitnessError> {
-        let cycles = weights.len();
+    fn claimed_inputs(&self, weights: &PrefixCycleWeights<F>) -> Result<Vec<F>, WitnessError> {
         let access = self.rows.access();
-
-        let block_size = 1usize << 12;
-        let blocks = cycles.div_ceil(block_size);
+        let blocks = weights.blocks();
         let block = |index: usize| -> Result<Vec<F>, WitnessError> {
-            let start = index * block_size;
-            let end = (start + block_size).min(cycles);
+            let block = weights.block(index);
             let mut accumulator = ClaimAccumulator::<F>::default();
-            for (t, &weight) in (start..end).zip(&weights[start..end]) {
+            for (t, &weight) in (block.start..).zip(block.inner) {
                 let row = access.row(t)?;
                 accumulator.add_row(weight, &row);
             }
-            Ok(accumulator.finish())
+            let mut values = accumulator.finish();
+            block.scale(&mut values);
+            Ok(values)
         };
-        let claimed = {
-            let _span = tracing::info_span!("SpartanOuter::claimed_input_walk").entered();
-            try_par_sum_vecs(blocks, VARIABLE_COUNT, block)
-        };
-        claimed
+        let _span = tracing::info_span!("SpartanOuter::claimed_input_walk").entered();
+        try_par_sum_vecs(blocks, VARIABLE_COUNT, block)
     }
 
     /// The field-inline opening values at the bound cycle point: one eq-weighted walk
@@ -1329,14 +1652,14 @@ impl<F: JoltField> OuterRemainderKernel<F> {
     /// `FIELD_INLINE_SPARTAN_OUTER_R1CS_INPUTS` order — the appendage order the
     /// composed remainder relation folds).
     #[cfg(feature = "field-inline")]
-    fn field_claimed_inputs(&self, weights: &[F]) -> Vec<F> {
+    fn field_claimed_inputs(&self, weights: &PrefixCycleWeights<F>) -> Vec<F> {
         map_reduce_chunks(
             self.field_rows.len(),
             1 << 12,
             |range| {
                 let mut values = [F::zero(); FIELD_INLINE_SPARTAN_OUTER_R1CS_INPUT_COUNT];
                 for (cycle, row) in &self.field_rows[range] {
-                    let weight = weights[*cycle];
+                    let weight = weights.evaluate(*cycle);
                     for (value, column) in values.iter_mut().zip(row.columns()) {
                         *value += weight * column;
                     }
@@ -1351,6 +1674,8 @@ impl<F: JoltField> OuterRemainderKernel<F> {
 }
 
 const VARIABLE_COUNT: usize = SPARTAN_OUTER_R1CS_INPUTS.len();
+/// The circuit flags close `SPARTAN_OUTER_R1CS_INPUTS`, in `CIRCUIT_FLAGS` order.
+const FLAG_INPUT_BASE: usize = VARIABLE_COUNT - NUM_CIRCUIT_FLAGS;
 
 /// Which canonical inputs are boolean-valued: those stay on the small-scalar
 /// accumulator, whose 5-limb (320-bit) window only has headroom when the
@@ -1362,8 +1687,7 @@ const BOOLEAN_INPUT: [bool; VARIABLE_COUNT] = {
     mask[3] = true; // ShouldBranch
     mask[17] = true; // NextIsVirtual
     mask[18] = true; // NextIsFirstInSequence
-    mask[20] = true; // ShouldJump
-    let mut flag = 21; // the circuit flags
+    let mut flag = FLAG_INPUT_BASE;
     while flag < VARIABLE_COUNT {
         mask[flag] = true;
         flag += 1;
@@ -1393,33 +1717,8 @@ impl<F: JoltField> ClaimAccumulator<F> {
         flag(3, row.should_branch.0);
         flag(17, row.next_is_virtual.0);
         flag(18, row.next_is_first_in_sequence.0);
-        flag(20, row.should_jump.0);
-        flag(21, row.add_operands.0);
-        flag(22, row.subtract_operands.0);
-        flag(23, row.multiply_operands.0);
-        flag(24, row.load.0);
-        flag(25, row.store.0);
-        flag(26, row.jump.0);
-        flag(27, row.write_lookup_output_to_rd.0);
-        flag(28, row.virtual_instruction.0);
-        flag(29, row.assert_flag.0);
-        flag(30, row.do_not_update_unexpanded_pc.0);
-        flag(31, row.advice.0);
-        flag(32, row.is_compressed.0);
-        flag(33, row.is_first_in_sequence.0);
-        flag(34, row.is_last_in_sequence.0);
-        #[cfg(feature = "field-inline")]
-        {
-            flag(35, row.field_add.0);
-            flag(36, row.field_sub.0);
-            flag(37, row.field_mul.0);
-            flag(38, row.field_inv.0);
-            flag(39, row.field_assert_eq.0);
-            flag(40, row.field_load_accumulate_from_register.0);
-            flag(41, row.field_assert_zero.0);
-            flag(42, row.field_load_imm.0);
-            flag(43, row.field_load_accumulate_from_memory.0);
-            flag(44, row.field_advice_limb.0);
+        for (offset, circuit_flag) in CIRCUIT_FLAGS.into_iter().enumerate() {
+            flag(FLAG_INPUT_BASE + offset, row.circuit_flags[circuit_flag]);
         }
 
         let mut word = |index: usize, magnitude: u128, is_positive: bool| {
@@ -1480,7 +1779,76 @@ impl<F: JoltField> ClaimAccumulator<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for OuterRemainderKernel<F> {
+impl<F: JoltField> OuterRemainderKernel<F> {
+    fn advance(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+        #[cfg(not(feature = "field-inline"))] scanner: Option<&dyn OuterScanner<F>>,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if let Some(challenge) = bind {
+            self.bind(challenge)?;
+        }
+        if let OuterTables::Streamed { dense_round } = self.tables {
+            if self.challenges.bound() == dense_round {
+                self.pending_endpoints = Some(self.fill_tables().map_err(rows_unavailable)?);
+            }
+            #[cfg(not(feature = "field-inline"))]
+            if let Some(scanner) = scanner {
+                let eq = &self.split_eq;
+                let gruen = eq.round().ok_or_else(|| eq_round_error(round))?;
+                let need_one = gruen.linear_evals().1.is_zero();
+                let pairs = eq.e_in_current_len() * eq.e_out_current_len();
+                match scanner.round(bind, pairs, need_one)? {
+                    SpartanRound::Endpoints {
+                        zero,
+                        infinity,
+                        one,
+                    } => {
+                        return gruen.checked_scanned_cubic(
+                            zero,
+                            infinity,
+                            one,
+                            previous_claim,
+                            round,
+                            "outer scanner must return q(1) exactly for a singular hint",
+                        );
+                    }
+                    SpartanRound::Dense(values) => {
+                        let [az, bz] = PrefixColumn::scanned(values, eq)?;
+                        self.tables = OuterTables::Dense { az, bz };
+                    }
+                }
+            }
+        }
+        match &self.tables {
+            OuterTables::Streamed { .. } => Ok(self.streamed_round(round, previous_claim)?),
+            OuterTables::Dense { az, bz } => {
+                let endpoints = self
+                    .pending_endpoints
+                    .take()
+                    .unwrap_or_else(|| az.product_endpoints(bz, &self.split_eq));
+                self.message(round, previous_claim, endpoints, || {
+                    az.product_at_one(bz, &self.split_eq)
+                })
+            }
+        }
+    }
+
+    fn message(
+        &self,
+        round: usize,
+        previous_claim: F,
+        (zero, infinity): (F, F),
+        at_one: impl FnOnce() -> F,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        let gruen = self.split_eq.round().ok_or_else(|| eq_round_error(round))?;
+        Ok(gruen.checked_cubic(zero, infinity, previous_claim, round, at_one)?)
+    }
+}
+
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OuterRemainderKernel<F> {
     fn num_rounds(&self) -> usize {
         self.challenges.total()
     }
@@ -1490,23 +1858,18 @@ impl<F: JoltField> ProveRounds<F> for OuterRemainderKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        if let Some(challenge) = bind {
-            self.bind(challenge);
-        }
-        let (q_zero, q_infinity) = match self.pending_endpoints.take() {
-            Some(endpoints) => endpoints,
-            None => self.az.product_endpoints(&self.bz, &self.split_eq),
-        };
-        self.split_eq
-            .checked_cubic(q_zero, q_infinity, previous_claim, round, || {
-                self.az.product_at_one(&self.bz, &self.split_eq)
-            })
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.advance(
+            bind,
+            round,
+            previous_claim,
+            #[cfg(not(feature = "field-inline"))]
+            None,
+        )
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
@@ -1519,13 +1882,6 @@ impl<F: JoltField> SumcheckKernel<F> for OuterRemainderKernel<F> {
         crate::mem::drop_in_background_thread(self);
     }
 
-    #[cfg_attr(
-        not(feature = "field-inline"),
-        expect(
-            clippy::useless_conversion,
-            reason = "field-inline selects composed claims and opening ids"
-        )
-    )]
     fn output_claims(
         &mut self,
         inputs: &SumcheckInputClaims<F, Self::Relation>,
@@ -1537,27 +1893,7 @@ impl<F: JoltField> SumcheckKernel<F> for OuterRemainderKernel<F> {
                 .map_err(|_| SumcheckKernelError::InvariantViolation {
                     reason: "outer opening walk re-extraction failed after the rounds",
                 })?;
-        let claims: BTreeMap<OpeningIdOf<F, Self::Relation>, F> = self
-            .opening_ids
-            .iter()
-            .copied()
-            .map(Into::into)
-            .zip(claimed)
-            .collect();
-        #[cfg(feature = "field-inline")]
-        let claims: BTreeMap<_, _> = claims
-            .into_iter()
-            .chain(
-                field_outer_output_openings()
-                    .into_iter()
-                    .map(ComposedOpeningId::from)
-                    .zip(self.field_claimed_inputs(&weights)),
-            )
-            .collect();
-        SumcheckOutputClaims::<F, Self::Relation>::from_opening_values(|id| {
-            claims.get(id).copied().or_else(|| inputs.resolve_input(id))
-        })
-        .map_err(SumcheckKernelError::from)
+        self.claims_from(claimed, inputs)
     }
 
     fn validate_derived_tables(
@@ -1615,749 +1951,4 @@ impl<F: JoltField> SumcheckKernel<F> for OuterRemainderKernel<F> {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
-mod tests {
-    use crate::optimized::parity::ExceptionalEq;
-    #[cfg(feature = "field-inline")]
-    use jolt_claims::protocols::field_inline::{
-        geometry::spartan::FIELD_INLINE_SPARTAN_OUTER_R1CS_INPUTS, FieldInlinePolynomialId,
-    };
-    use jolt_claims::protocols::jolt::geometry::spartan::SPARTAN_OUTER_R1CS_INPUTS;
-    use jolt_claims::protocols::jolt::JoltPolynomialId;
-    use jolt_claims::NoChallenges;
-    use jolt_field::signed::S128;
-    use jolt_field::{Fr, Ring};
-    use jolt_verifier::stages::stage1::outer_remainder::outer_remainder_input_values_from_uniskip_output;
-    use jolt_witness::testing::with_sample_backend;
-    use jolt_witness::witnesses::ToField;
-    #[cfg(feature = "field-inline")]
-    use jolt_witness::FixedFieldInline;
-    use jolt_witness::{BundleSource, JoltWitnessOracle};
-    use jolt_witness::{FixedBackend, PolynomialEncoding, Shape, TraceBackend};
-
-    use super::*;
-    use crate::reference::spartan_outer::{ReferenceOuterRemainder, SpartanOuterKernel};
-    use crate::ReferenceBackend;
-
-    fn variable_field_value(row: &SpartanOuterRow, index: usize) -> Fr {
-        match index {
-            0 => row.left_instruction_input.to_field(),
-            1 => row.right_instruction_input.to_field(),
-            2 => row.product.to_field(),
-            3 => row.should_branch.to_field(),
-            4 => row.pc.to_field(),
-            5 => row.unexpanded_pc.to_field(),
-            6 => row.imm.to_field(),
-            7 => row.ram_address.to_field(),
-            8 => row.rs1_value.to_field(),
-            9 => row.rs2_value.to_field(),
-            10 => row.rd_write_value.to_field(),
-            11 => row.ram_read_value.to_field(),
-            12 => row.ram_write_value.to_field(),
-            13 => row.left_lookup_operand.to_field(),
-            14 => row.right_lookup_operand.to_field(),
-            15 => row.next_unexpanded_pc.to_field(),
-            16 => row.next_pc.to_field(),
-            17 => row.next_is_virtual.to_field(),
-            18 => row.next_is_first_in_sequence.to_field(),
-            19 => row.lookup_output.to_field(),
-            20 => row.should_jump.to_field(),
-            21 => row.add_operands.to_field(),
-            22 => row.subtract_operands.to_field(),
-            23 => row.multiply_operands.to_field(),
-            24 => row.load.to_field(),
-            25 => row.store.to_field(),
-            26 => row.jump.to_field(),
-            27 => row.write_lookup_output_to_rd.to_field(),
-            28 => row.virtual_instruction.to_field(),
-            29 => row.assert_flag.to_field(),
-            30 => row.do_not_update_unexpanded_pc.to_field(),
-            31 => row.advice.to_field(),
-            32 => row.is_compressed.to_field(),
-            33 => row.is_first_in_sequence.to_field(),
-            34 => row.is_last_in_sequence.to_field(),
-            #[cfg(feature = "field-inline")]
-            35 => row.field_add.to_field(),
-            #[cfg(feature = "field-inline")]
-            36 => row.field_sub.to_field(),
-            #[cfg(feature = "field-inline")]
-            37 => row.field_mul.to_field(),
-            #[cfg(feature = "field-inline")]
-            38 => row.field_inv.to_field(),
-            #[cfg(feature = "field-inline")]
-            39 => row.field_assert_eq.to_field(),
-            #[cfg(feature = "field-inline")]
-            40 => row.field_load_accumulate_from_register.to_field(),
-            #[cfg(feature = "field-inline")]
-            41 => row.field_assert_zero.to_field(),
-            #[cfg(feature = "field-inline")]
-            42 => row.field_load_imm.to_field(),
-            #[cfg(feature = "field-inline")]
-            43 => row.field_load_accumulate_from_memory.to_field(),
-            #[cfg(feature = "field-inline")]
-            44 => row.field_advice_limb.to_field(),
-            _ => unreachable!("canonical R1CS inputs"),
-        }
-    }
-
-    /// Structured pseudo-random rows: full-range `u64`s, mixed-sign `i128`s,
-    /// two-limb `u128`/`S128` values (both wide B-row paths), diverse flags.
-    /// No satisfying-witness structure — parity must hold pointwise on any
-    /// witness.
-    fn synthetic_rows(log_t: usize, seed: u64) -> Vec<SpartanOuterRow> {
-        let mut state = seed | 1;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        (0..1usize << log_t)
-            .map(|_| {
-                let mut bit = {
-                    let value = next();
-                    let mut position = 0;
-                    move || {
-                        position += 1;
-                        (value >> position) & 1 == 1
-                    }
-                };
-                let wide = |low: u64, high: u64| (u128::from(high) << 64) | u128::from(low);
-                let signed = |value: u64| match value & 3 {
-                    0 => i128::MIN,
-                    1 => i128::MAX,
-                    2 => -(i128::from(value) << 63),
-                    _ => i128::from(value) << 63,
-                };
-                SpartanOuterRow {
-                    left_instruction_input: LeftInstructionInput(next()),
-                    right_instruction_input: RightInstructionInput(signed(next())),
-                    product: Product(S128::new([next() | 1, next()], next() & 1 == 1)),
-                    should_branch: ShouldBranch(bit()),
-                    pc: Pc(next() >> 20),
-                    unexpanded_pc: UnexpandedPc(next()),
-                    imm: Imm(signed(next())),
-                    ram_address: RamAddress(next()),
-                    rs1_value: Rs1Value(next()),
-                    rs2_value: Rs2Value(next()),
-                    rd_write_value: RdWriteValue(next()),
-                    ram_read_value: RamReadValue(next()),
-                    ram_write_value: RamWriteValue(next()),
-                    left_lookup_operand: LeftLookupOperand(next()),
-                    right_lookup_operand: RightLookupOperand(wide(next(), next())),
-                    next_unexpanded_pc: NextUnexpandedPc(next()),
-                    next_pc: NextPc(next() >> 20),
-                    next_is_virtual: NextIsVirtual(bit()),
-                    next_is_first_in_sequence: NextIsFirstInSequence(bit()),
-                    lookup_output: LookupOutput(next()),
-                    should_jump: ShouldJump(bit()),
-                    add_operands: OpFlag(bit()),
-                    subtract_operands: OpFlag(bit()),
-                    multiply_operands: OpFlag(bit()),
-                    load: OpFlag(bit()),
-                    store: OpFlag(bit()),
-                    jump: OpFlag(bit()),
-                    write_lookup_output_to_rd: OpFlag(bit()),
-                    virtual_instruction: OpFlag(bit()),
-                    assert_flag: OpFlag(bit()),
-                    do_not_update_unexpanded_pc: OpFlag(bit()),
-                    advice: OpFlag(bit()),
-                    is_compressed: OpFlag(bit()),
-                    is_first_in_sequence: OpFlag(bit()),
-                    is_last_in_sequence: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_add: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_sub: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_mul: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_inv: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_assert_eq: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_load_accumulate_from_register: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_assert_zero: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_load_imm: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_load_accumulate_from_memory: OpFlag(bit()),
-                    #[cfg(feature = "field-inline")]
-                    field_advice_limb: OpFlag(bit()),
-                }
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "field-inline")]
-    fn synthetic_field_rows(log_t: usize, seed: u64) -> Vec<(usize, FieldInlineSpartanRow<Fr>)> {
-        let mut state = seed | 1;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let base = Fr::from_u64(state);
-            base * base + base
-        };
-        (0..1usize << log_t)
-            .filter(|cycle| cycle % 3 == 1 || log_t == 1)
-            .map(|cycle| {
-                (
-                    cycle,
-                    FieldInlineSpartanRow {
-                        rs1_value: next(),
-                        rs2_value: next(),
-                        rd_value: next(),
-                        product: next(),
-                        inv_product: next(),
-                    },
-                )
-            })
-            .collect()
-    }
-
-    /// The dense image of the sparse field-inline rows for one field-inline column
-    /// index (the `FIELD_INLINE_SPARTAN_OUTER_R1CS_INPUTS` position) — what the fixed
-    /// backend's field-inline view serves the reference kernel.
-    #[cfg(feature = "field-inline")]
-    fn field_column_table(
-        field_rows: &[(usize, FieldInlineSpartanRow<Fr>)],
-        cycles: usize,
-        index: usize,
-    ) -> Vec<Fr> {
-        let mut table = vec![Fr::from_u64(0); cycles];
-        for (cycle, row) in field_rows {
-            table[*cycle] = row.columns()[index];
-        }
-        table
-    }
-
-    fn fixed_backend_from_rows(
-        log_t: usize,
-        rows: &[SpartanOuterRow],
-        #[cfg(feature = "field-inline")] field_rows: &[(usize, FieldInlineSpartanRow<Fr>)],
-    ) -> FixedBackend<Fr> {
-        let mut backend = FixedBackend::new();
-        for (index, variable) in SPARTAN_OUTER_R1CS_INPUTS.iter().enumerate() {
-            let values: Vec<Fr> = rows
-                .iter()
-                .map(|row| variable_field_value(row, index))
-                .collect();
-            backend
-                .insert(
-                    JoltPolynomialId::Virtual(*variable),
-                    Shape::new(log_t, PolynomialEncoding::Dense),
-                    values,
-                )
-                .unwrap();
-        }
-        #[cfg(feature = "field-inline")]
-        {
-            let mut field_inline = FixedFieldInline::default();
-            for (index, id) in FIELD_INLINE_SPARTAN_OUTER_R1CS_INPUTS.iter().enumerate() {
-                field_inline
-                    .insert(
-                        FieldInlinePolynomialId::Virtual(*id),
-                        Shape::new(log_t, PolynomialEncoding::Dense),
-                        field_column_table(field_rows, 1 << log_t, index),
-                    )
-                    .unwrap();
-            }
-            backend.set_field_inline(field_inline);
-        }
-        backend
-    }
-
-    /// The remainder's true input claim
-    /// `Σ_{t,s} kernel · eq(τ_low, (t,s)) · Az(t,s) · Bz(t,s)`, computed
-    /// through the public `jolt-claims` column-weight path over the COMPOSED
-    /// opening selection (independent of both kernels' row-value pipelines).
-    fn true_input_claim(
-        rows: &[SpartanOuterRow],
-        #[cfg(feature = "field-inline")] field_rows: &[(usize, FieldInlineSpartanRow<Fr>)],
-        tau: &[Fr],
-        r0: Fr,
-        log_t: usize,
-    ) -> Fr {
-        let tau_low = &tau[..=log_t];
-        let tau_high = tau[log_t + 1];
-        let eq = EqPolynomial::new(tau_low.to_vec()).evaluations();
-        let kernel = centered_lagrange_kernel::<Fr>(DOMAIN, tau_high, r0).unwrap();
-        let matrices = spartan_outer_constraints::<Fr>();
-        let columns: Vec<usize> = spartan_outer_opening_columns();
-        let value = |t: usize, position: usize| -> Fr {
-            if position < VARIABLE_COUNT {
-                return variable_field_value(&rows[t], position);
-            }
-            #[cfg(feature = "field-inline")]
-            {
-                field_rows
-                    .iter()
-                    .find(|(cycle, _)| *cycle == t)
-                    .map_or_else(
-                        || Fr::from_u64(0),
-                        |(_, row)| row.columns()[position - VARIABLE_COUNT],
-                    )
-            }
-            #[cfg(not(feature = "field-inline"))]
-            unreachable!("the rv64 selection has exactly 35 columns")
-        };
-        let mut total = Fr::from_u64(0);
-        for (s, stream) in [Fr::from_u64(0), Fr::from_u64(1)].into_iter().enumerate() {
-            let weights = spartan_outer_row_weights(r0, stream).unwrap();
-            let weighted = matrices.weighted_columns(&weights, &columns).unwrap();
-            let constants = matrices
-                .public_column_contributions(&weights, 0, Fr::from_u64(1))
-                .unwrap();
-            for t in 0..rows.len() {
-                let mut az = constants.a;
-                let mut bz = constants.b;
-                for (index, (&a, &b)) in weighted.a.iter().zip(&weighted.b).enumerate() {
-                    let value = value(t, index);
-                    az += a * value;
-                    bz += b * value;
-                }
-                total += eq[(t << 1) | s] * az * bz;
-            }
-        }
-        kernel * total
-    }
-
-    fn parity_case(dummy_plane: &dyn JoltWitnessPlane<Fr>, log_t: usize, seed: u64) {
-        parity_case_with_eq(dummy_plane, log_t, seed, None, false, None);
-    }
-
-    fn parity_case_with_eq(
-        dummy_plane: &dyn JoltWitnessPlane<Fr>,
-        log_t: usize,
-        seed: u64,
-        exceptional: Option<ExceptionalEq>,
-        zero_scale: bool,
-        prefix: Option<usize>,
-    ) {
-        let mut rows = synthetic_rows(log_t, seed);
-        if let Some(prefix) = prefix {
-            let tail = rows[rows.len() - 1];
-            rows[prefix..].fill(tail);
-        }
-        #[cfg(feature = "field-inline")]
-        let mut field_rows = synthetic_field_rows(log_t, seed ^ 0xF1E1D);
-        #[cfg(feature = "field-inline")]
-        if let Some(prefix) = prefix {
-            // Odd seeds keep field rows past the integer suffix boundary.
-            crate::optimized::testing::trim_field_rows(
-                &mut field_rows,
-                log_t,
-                prefix,
-                seed % 2 == 1,
-            );
-        }
-        let mut tau: Vec<Fr> = exceptional.map_or_else(
-            || {
-                (0..log_t + 2)
-                    .map(|i| Fr::from_u64(3 + seed + 7 * i as u64))
-                    .collect()
-            },
-            |case| {
-                let mut point = case.point(log_t + 1, Fr::from_u64(7919 + seed));
-                point.push(Fr::from_u64(3 + seed + 7 * (log_t + 1) as u64));
-                point
-            },
-        );
-        if zero_scale {
-            tau[log_t + 1] = Fr::from_u64(0);
-        }
-        let backend = fixed_backend_from_rows(
-            log_t,
-            &rows,
-            #[cfg(feature = "field-inline")]
-            &field_rows,
-        );
-
-        let mut reference_session = ProofSession::default();
-        reference_session.park(SpartanOuterKernel::<Fr>::prepare(log_t, &tau, &backend).unwrap());
-        let reference_uniskip =
-            <ReferenceBackend as UniskipKernel<Fr, OuterRemainder<Fr>>>::first_round_poly(
-                &ReferenceBackend,
-                &mut reference_session,
-                &[],
-                &(),
-            )
-            .unwrap();
-
-        let mut optimized_session = ProofSession::default();
-        OptimizedOuterUniskip::prepare_from_rows(
-            &mut optimized_session,
-            log_t,
-            &tau,
-            rows.clone(),
-            #[cfg(feature = "field-inline")]
-            field_rows.clone(),
-        )
-        .unwrap();
-        let optimized_uniskip =
-            <OptimizedOuterUniskip as UniskipKernel<Fr, OuterRemainder<Fr>>>::first_round_poly(
-                &OptimizedOuterUniskip,
-                &mut optimized_session,
-                &[],
-                &(),
-            )
-            .unwrap();
-        assert_eq!(
-            optimized_uniskip, reference_uniskip,
-            "uni-skip first-round polynomial, log_t = {log_t}"
-        );
-
-        let r0 = Fr::from_u64(if zero_scale { 1 } else { 40961 + seed });
-        let input_claim = true_input_claim(
-            &rows,
-            #[cfg(feature = "field-inline")]
-            &field_rows,
-            &tau,
-            r0,
-            log_t,
-        );
-        let relation = OuterRemainder::new(SpartanOuterDimensions::rv64(log_t), tau.clone(), r0);
-        let claims = outer_remainder_input_values_from_uniskip_output(input_claim);
-        let points = SumcheckInputPoints::<Fr, OuterRemainder<Fr>>::default();
-        let no_challenges = NoChallenges::<Fr>::default();
-
-        let mut reference_kernel = ReferenceOuterRemainder
-            .prepare(
-                &mut reference_session,
-                dummy_plane,
-                ProverInputs {
-                    relation: &relation,
-                    claims: &claims,
-                    points: &points,
-                    challenges: &no_challenges,
-                },
-            )
-            .unwrap();
-        let mut optimized_kernel = OptimizedOuterRemainder
-            .prepare(
-                &mut optimized_session,
-                dummy_plane,
-                ProverInputs {
-                    relation: &relation,
-                    claims: &claims,
-                    points: &points,
-                    challenges: &no_challenges,
-                },
-            )
-            .unwrap();
-
-        let rounds = log_t + 1;
-        let challenges: Vec<Fr> = (0..rounds)
-            .map(|i| {
-                if prefix.is_some() && seed.is_multiple_of(2) && i < 2 {
-                    Fr::from_u64(i as u64)
-                } else {
-                    Fr::from_u64(7919 + seed + 31 * i as u64)
-                }
-            })
-            .collect();
-        let mut bind = None;
-        let mut previous = input_claim;
-        for (round, &challenge) in challenges.iter().enumerate() {
-            let reference_round = reference_kernel.prove_round(bind, round, previous).unwrap();
-            let optimized_round = optimized_kernel.prove_round(bind, round, previous).unwrap();
-            assert_eq!(
-                optimized_round, reference_round,
-                "round {round} polynomial, log_t = {log_t}"
-            );
-            previous = reference_round.evaluate(challenge);
-            bind = Some(challenge);
-        }
-        let last = bind.unwrap();
-        reference_kernel.finish_rounds(last).unwrap();
-        optimized_kernel.finish_rounds(last).unwrap();
-
-        let reference_outputs = reference_kernel.output_claims(&claims).unwrap();
-        let optimized_outputs = optimized_kernel.output_claims(&claims).unwrap();
-        assert_eq!(
-            optimized_outputs, reference_outputs,
-            "typed output claims, log_t = {log_t}"
-        );
-
-        let output_points = relation
-            .derive_opening_points(&challenges, &points)
-            .unwrap();
-        reference_kernel
-            .validate_derived_tables(&relation, &points, &output_points, &no_challenges)
-            .unwrap();
-        optimized_kernel
-            .validate_derived_tables(&relation, &points, &output_points, &no_challenges)
-            .unwrap();
-    }
-
-    #[test]
-    fn remainder_matches_reference_at_exceptional_eq_and_zero_scaling() {
-        with_sample_backend(|dummy| {
-            for case in ExceptionalEq::ALL {
-                parity_case_with_eq(dummy, 4, 389, Some(case), false, None);
-            }
-            parity_case_with_eq(dummy, 4, 389, None, true, None);
-        });
-    }
-
-    #[test]
-    fn constant_stream_tails_match_reference_rounds_and_openings() {
-        with_sample_backend(|dummy| {
-            for prefix in [0, 1, 3, 7, 8, 9, 15, 16] {
-                for seed in [389, 390] {
-                    parity_case_with_eq(dummy, 4, seed, None, false, Some(prefix));
-                    for case in ExceptionalEq::ALL {
-                        parity_case_with_eq(dummy, 4, seed, Some(case), false, Some(prefix));
-                    }
-                }
-                parity_case_with_eq(dummy, 4, 389, None, true, Some(prefix));
-            }
-        });
-    }
-
-    #[test]
-    fn uniskip_matches_reference_with_many_guard_patterns() {
-        let log_t = 12;
-        let rows = synthetic_rows(log_t, 0x6a_726f_7773);
-        #[cfg(feature = "field-inline")]
-        let field_rows = synthetic_field_rows(log_t, 0x6a_6669_656c);
-        let tau: Vec<Fr> = (0..log_t + 2)
-            .map(|i| Fr::from_u64(991 + 17 * i as u64))
-            .collect();
-        let backend = fixed_backend_from_rows(
-            log_t,
-            &rows,
-            #[cfg(feature = "field-inline")]
-            &field_rows,
-        );
-        let mut reference = ProofSession::default();
-        reference.park(SpartanOuterKernel::<Fr>::prepare(log_t, &tau, &backend).unwrap());
-        let expected =
-            <ReferenceBackend as UniskipKernel<Fr, OuterRemainder<Fr>>>::first_round_poly(
-                &ReferenceBackend,
-                &mut reference,
-                &[],
-                &(),
-            )
-            .unwrap();
-        let mut optimized = ProofSession::default();
-        OptimizedOuterUniskip::prepare_from_rows(
-            &mut optimized,
-            log_t,
-            &tau,
-            rows,
-            #[cfg(feature = "field-inline")]
-            field_rows,
-        )
-        .unwrap();
-        let actual =
-            <OptimizedOuterUniskip as UniskipKernel<Fr, OuterRemainder<Fr>>>::first_round_poly(
-                &OptimizedOuterUniskip,
-                &mut optimized,
-                &[],
-                &(),
-            )
-            .unwrap();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn synthetic_parity_with_reference_kernels() {
-        with_sample_backend(|dummy| {
-            for (log_t, seed) in [(1usize, 111u64), (2, 222), (3, 333), (4, 444)] {
-                parity_case(dummy, log_t, seed);
-            }
-        });
-    }
-
-    /// The trait-path parity body over a real trace backend: the optimized
-    /// bundle walk against the reference's oracle tables, with the remainder
-    /// driven by the true joint-domain sum. The trace fixtures are
-    /// witness-extraction fixtures, not constraint-satisfying traces, so the
-    /// uni-skip reduction at r0 need not equal the joint-domain sum here; the
-    /// remainder runs on the true sum, which is what the naive reference
-    /// self-checks against.
-    fn sample_case(backend: &TraceBackend, log_t: usize) {
-        let tau: Vec<Fr> = (0..log_t + 2)
-            .map(|i| Fr::from_u64(29 + 13 * i as u64))
-            .collect();
-
-        let mut reference_session = ProofSession::default();
-        <ReferenceBackend as UniskipKernel<Fr, OuterRemainder<Fr>>>::prepare(
-            &ReferenceBackend,
-            &mut reference_session,
-            log_t,
-            &tau,
-            backend,
-        )
-        .unwrap();
-        let reference_uniskip =
-            <ReferenceBackend as UniskipKernel<Fr, OuterRemainder<Fr>>>::first_round_poly(
-                &ReferenceBackend,
-                &mut reference_session,
-                &[],
-                &(),
-            )
-            .unwrap();
-
-        let mut optimized_session = ProofSession::default();
-        <OptimizedOuterUniskip as UniskipKernel<Fr, OuterRemainder<Fr>>>::prepare(
-            &OptimizedOuterUniskip,
-            &mut optimized_session,
-            log_t,
-            &tau,
-            backend,
-        )
-        .unwrap();
-        let optimized_uniskip =
-            <OptimizedOuterUniskip as UniskipKernel<Fr, OuterRemainder<Fr>>>::first_round_poly(
-                &OptimizedOuterUniskip,
-                &mut optimized_session,
-                &[],
-                &(),
-            )
-            .unwrap();
-        assert_eq!(optimized_uniskip, reference_uniskip);
-
-        let r0 = Fr::from_u64(9173);
-        let rows: Vec<SpartanOuterRow> = backend.bundles().unwrap();
-        #[cfg(feature = "field-inline")]
-        let field_rows = JoltWitnessOracle::<Fr>::field_inline(backend)
-            .unwrap()
-            .field_inline_spartan_rows()
-            .unwrap();
-        let input_claim = true_input_claim(
-            &rows,
-            #[cfg(feature = "field-inline")]
-            &field_rows,
-            &tau,
-            r0,
-            log_t,
-        );
-
-        let relation = OuterRemainder::new(SpartanOuterDimensions::rv64(log_t), tau.clone(), r0);
-        let claims = outer_remainder_input_values_from_uniskip_output(input_claim);
-        let points = SumcheckInputPoints::<Fr, OuterRemainder<Fr>>::default();
-        let no_challenges = NoChallenges::<Fr>::default();
-        let mut reference_kernel = ReferenceOuterRemainder
-            .prepare(
-                &mut reference_session,
-                backend,
-                ProverInputs {
-                    relation: &relation,
-                    claims: &claims,
-                    points: &points,
-                    challenges: &no_challenges,
-                },
-            )
-            .unwrap();
-        let mut optimized_kernel = OptimizedOuterRemainder
-            .prepare(
-                &mut optimized_session,
-                backend,
-                ProverInputs {
-                    relation: &relation,
-                    claims: &claims,
-                    points: &points,
-                    challenges: &no_challenges,
-                },
-            )
-            .unwrap();
-
-        let challenges: Vec<Fr> = (0..=log_t)
-            .map(|i| Fr::from_u64(523 + 17 * i as u64))
-            .collect();
-        let mut bind = None;
-        let mut previous = input_claim;
-        for (round, &challenge) in challenges.iter().enumerate() {
-            let reference_round = reference_kernel.prove_round(bind, round, previous).unwrap();
-            let optimized_round = optimized_kernel.prove_round(bind, round, previous).unwrap();
-            assert_eq!(optimized_round, reference_round, "round {round}");
-            previous = reference_round.evaluate(challenge);
-            bind = Some(challenge);
-        }
-        let last = bind.unwrap();
-        reference_kernel.finish_rounds(last).unwrap();
-        optimized_kernel.finish_rounds(last).unwrap();
-        assert_eq!(
-            optimized_kernel.output_claims(&claims).unwrap(),
-            reference_kernel.output_claims(&claims).unwrap()
-        );
-    }
-
-    /// Full trait-path parity: without field-inline on the canned sample trace; with
-    /// field-inline enabled over a field-inline fixture trace (the sample backend
-    /// carries no field-inline view), exercising the trace-backed sparse field-inline
-    /// row seam.
-    #[test]
-    fn sample_trace_parity_through_the_trait_path() {
-        #[cfg(not(feature = "field-inline"))]
-        with_sample_backend(|backend| sample_case(backend, 2));
-        #[cfg(feature = "field-inline")]
-        crate::optimized::field_registers_testing::structured_field_register_fixture(12)
-            .with_plane(4, |backend| sample_case(backend, 4));
-    }
-
-    /// The integer extension of each base-window basis vector is exactly the
-    /// field Lagrange basis evaluated at every extended node — by linearity,
-    /// the fact that ties the integer pipeline to the reference's field
-    /// pipeline.
-    #[test]
-    fn extension_matches_field_lagrange() {
-        for i in 0..DOMAIN {
-            let mut basis = [0i128; DOMAIN];
-            basis[i] = 1;
-            for (position, value) in EXTENDED_POSITIONS.into_iter().zip(extend(&basis)) {
-                let node = EXTENDED_START + position as i64;
-                let expected = centered_lagrange_evals::<Fr>(DOMAIN, Fr::from_i64(node)).unwrap();
-                assert_eq!(Fr::from_i128(value), expected[i], "node {node}, basis {i}");
-            }
-        }
-    }
-
-    /// The [`RowGroupValues`] ranges the [`EXTENSION_GAIN`] assertions
-    /// assume: guards of magnitude ≤ 1 except one ≤ 2 and one ≤ 3 per group,
-    /// B values (or halves) below 2^65.
-    #[test]
-    fn group_values_within_extension_ranges() {
-        for row in synthetic_rows(8, 0xB0_0D) {
-            let values = row.group_values();
-            for guards in [values.a_first.as_slice(), values.a_second.as_slice()] {
-                let excess: u64 = guards
-                    .iter()
-                    .map(|guard| guard.unsigned_abs().saturating_sub(1))
-                    .sum();
-                assert!(excess <= 3);
-            }
-            assert!(values.b_first.iter().all(|b| b.unsigned_abs() <= 1 << 64));
-            assert!(values
-                .b_second_lo
-                .iter()
-                .chain(&values.b_second_hi)
-                .all(|b| b.unsigned_abs() < 1 << 65));
-        }
-    }
-
-    /// The typed bundle's columns equal the oracle tables the reference
-    /// kernel materializes — the two witness paths meeting at the shared
-    /// `Extract` impls, for all ordinary R1CS inputs.
-    #[test]
-    fn bundle_columns_match_oracle_tables() {
-        with_sample_backend(|backend| {
-            let rows: Vec<SpartanOuterRow> = backend.bundles().unwrap();
-            for (index, variable) in SPARTAN_OUTER_R1CS_INPUTS.iter().enumerate() {
-                let table: Vec<Fr> = JoltWitnessOracle::<Fr>::oracle_table(
-                    backend,
-                    JoltPolynomialId::Virtual(*variable),
-                )
-                .unwrap();
-                let column: Vec<Fr> = rows
-                    .iter()
-                    .map(|row| variable_field_value(row, index))
-                    .collect();
-                assert_eq!(column, table, "{variable:?}");
-            }
-        });
-    }
-}
+mod tests;

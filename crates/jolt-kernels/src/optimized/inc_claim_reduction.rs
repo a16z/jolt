@@ -12,11 +12,15 @@
 use jolt_claims::protocols::jolt::geometry::claim_reductions::increments::{
     ram_inc_reduced, rd_inc_reduced,
 };
-use jolt_claims::protocols::jolt::JoltOpeningId;
+use jolt_claims::protocols::jolt::{IncClaimReductionPublic, JoltDerivedId, JoltOpeningId};
 use jolt_field::JoltField;
 use jolt_poly::{Polynomial, UnivariatePoly};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
-use jolt_verifier::stages::relations::{ConcreteSumcheck, SumcheckInputClaims};
+use jolt_utils::unsafe_allocate_zero_vec;
+use jolt_verifier::stages::relations::{
+    ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints,
+    SumcheckOutputPoints,
+};
 use jolt_verifier::stages::stage6b::inc_claim_reduction::{
     IncClaimReduction, IncClaimReductionOutputClaims,
 };
@@ -25,11 +29,12 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use super::cycle_reduction::{CycleReduction, CycleScanner};
 #[cfg(feature = "parallel")]
 use super::support::merge_evals;
 use super::support::{
-    bind_all, eq_table, pair, par_sum_pair_groups, round_poly_from_skipped_evals, scaled_eq_table,
-    BundleStore, RoundProgress,
+    bind_all, eq_table, gamma_powers_array, pair, par_sum_pair_groups, pin_derived_term,
+    round_poly_from_skipped_evals, scaled_eq_table, BundleStore, RoundProgress,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -52,36 +57,102 @@ impl<F: JoltField> PrepareKernel<F, IncClaimReduction<F>> for OptimizedIncClaimR
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, IncClaimReduction<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = IncClaimReduction<F>>>, KernelError<F>> {
-        let relation = inputs.relation;
-        let cycle_points = relation.cycle_points();
-        for point in cycle_points {
-            if point.len() != relation.rounds() {
-                return Err(KernelError::InvariantViolation {
-                    reason: "increment reduction cycle point has the wrong variable count",
-                });
-            }
-        }
-        let cycles = 1usize << relation.rounds();
-        for id in [ram_inc_reduced(), rd_inc_reduced()] {
-            let rows = witness.shape(id.polynomial_id())?.rows();
-            if rows != cycles {
-                return Err(KernelError::TableSizeMismatch {
-                    table: format!("{id:?}"),
-                    expected: cycles,
-                    got: rows,
-                });
-            }
-        }
+        Ok(Box::new(IncKernel::new(witness, inputs)?))
+    }
+}
 
-        let gamma = inputs.challenges.gamma;
-        let gamma_squared = gamma * gamma;
-        let ram_weights = PairedEq::new(cycle_points[0], F::one(), cycle_points[1], gamma);
-        let rd_weights = PairedEq::new(
-            cycle_points[2],
-            gamma_squared,
-            cycle_points[3],
-            gamma_squared * gamma,
-        );
+fn validate_shape<F: JoltField>(
+    witness: &dyn JoltWitnessPlane<F>,
+    relation: &IncClaimReduction<F>,
+) -> Result<usize, KernelError<F>> {
+    let cycle_points = relation.cycle_points();
+    for point in cycle_points {
+        if point.len() != relation.rounds() || point.len() >= usize::BITS as usize {
+            return Err(KernelError::InvariantViolation {
+                reason: "increment reduction cycle point has the wrong variable count",
+            });
+        }
+    }
+    let cycles = 1usize << relation.rounds();
+    for id in [ram_inc_reduced(), rd_inc_reduced()] {
+        let rows = witness.shape(id.polynomial_id())?.rows();
+        if rows != cycles {
+            return Err(KernelError::TableSizeMismatch {
+                table: format!("{id:?}"),
+                expected: cycles,
+                got: rows,
+            });
+        }
+    }
+
+    Ok(cycles)
+}
+
+impl OptimizedIncClaimReduction {
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: CycleScanner<F, 4, 2>>(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, IncClaimReduction<F>>,
+        scanner: S,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = IncClaimReduction<F>>>, KernelError<F>> {
+        let _ = validate_shape(witness, inputs.relation)?;
+        Ok(Box::new(CycleReduction::new(
+            inputs.relation.cycle_points(),
+            inputs.challenges.gamma,
+            scanner,
+        )?))
+    }
+}
+
+impl<F: JoltField, S: CycleScanner<F, 4, 2>> SumcheckKernel<F> for CycleReduction<F, S, 4, 2> {
+    type Relation = IncClaimReduction<F>;
+
+    fn output_claims(
+        &mut self,
+        _inputs: &SumcheckInputClaims<F, Self::Relation>,
+    ) -> Result<IncClaimReductionOutputClaims<F>, SumcheckKernelError<F>> {
+        let [ram_inc, rd_inc] = self.outputs()?;
+        Ok(IncClaimReductionOutputClaims { ram_inc, rd_inc })
+    }
+
+    fn validate_derived_tables(
+        &self,
+        relation: &Self::Relation,
+        input_points: &SumcheckInputPoints<F, Self::Relation>,
+        output_points: &SumcheckOutputPoints<F, Self::Relation>,
+        challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
+    ) -> Result<(), SumcheckKernelError<F>> {
+        let ids = [
+            IncClaimReductionPublic::EqRamReadWrite,
+            IncClaimReductionPublic::EqRamValCheck,
+            IncClaimReductionPublic::EqRegistersReadWrite,
+            IncClaimReductionPublic::EqRegistersValEvaluation,
+        ];
+        for (id, bound) in ids.into_iter().zip(self.bound_eq()?) {
+            pin_derived_term(
+                relation,
+                JoltDerivedId::from(id),
+                input_points,
+                output_points,
+                challenges,
+                bound,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl<F: JoltField> IncKernel<F> {
+    fn new(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, IncClaimReduction<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let relation = inputs.relation;
+        let cycles = validate_shape(witness, relation)?;
+        let cycle_points = relation.cycle_points();
+        let [a, b, c, d] = gamma_powers_array(inputs.challenges.gamma);
+        let ram_weights = PairedEq::new(cycle_points[0], a, cycle_points[1], b);
+        let rd_weights = PairedEq::new(cycle_points[2], c, cycle_points[3], d);
 
         let incs = if relation.rounds() == 0 {
             // No bind occurs on a single-cycle domain.
@@ -94,12 +165,12 @@ impl<F: JoltField> PrepareKernel<F, IncClaimReduction<F>> for OptimizedIncClaimR
             IncState::Rows(BundleStore::resolve(witness, cycles)?)
         };
 
-        Ok(Box::new(IncKernel {
+        Ok(Self {
             progress: RoundProgress::new(relation.rounds()),
             incs,
             ram_weights,
             rd_weights,
-        }))
+        })
     }
 }
 
@@ -254,22 +325,26 @@ impl<F: JoltField> IncKernel<F> {
                 rd_even + challenge * (rd_odd - rd_even),
             ))
         };
-        #[cfg(feature = "parallel")]
-        let (ram, rd) = (0..half)
-            .into_par_iter()
-            .map(bound)
-            .collect::<Result<(Vec<F>, Vec<F>), _>>()?;
-        #[cfg(not(feature = "parallel"))]
-        let (ram, rd) = {
-            let mut ram = Vec::with_capacity(half);
-            let mut rd = Vec::with_capacity(half);
-            for y in 0..half {
-                let (ram_y, rd_y) = bound(y)?;
-                ram.push(ram_y);
-                rd.push(rd_y);
-            }
-            (ram, rd)
+        // Both tables are written in place, in one row pass, into allocations
+        // of their length. A fallible parallel collect is unindexed: every
+        // split stages its entries in vectors of its own, which stay live
+        // beside the tables until a serial append copies them in.
+        let mut ram: Vec<F> = unsafe_allocate_zero_vec(half);
+        let mut rd: Vec<F> = unsafe_allocate_zero_vec(half);
+        let write = |(y, (ram_y, rd_y)): (usize, (&mut F, &mut F))| {
+            (*ram_y, *rd_y) = bound(y)?;
+            Ok::<_, SumcheckError<F>>(())
         };
+        #[cfg(feature = "parallel")]
+        ram.par_iter_mut()
+            .zip(rd.par_iter_mut())
+            .enumerate()
+            .try_for_each(write)?;
+        #[cfg(not(feature = "parallel"))]
+        ram.iter_mut()
+            .zip(rd.iter_mut())
+            .enumerate()
+            .try_for_each(write)?;
         Ok((Polynomial::new(ram), Polynomial::new(rd)))
     }
 
@@ -285,7 +360,7 @@ impl<F: JoltField> IncKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for IncKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for IncKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -295,7 +370,7 @@ impl<F: JoltField> ProveRounds<F> for IncKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -351,8 +426,8 @@ impl<F: JoltField> ProveRounds<F> for IncKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
@@ -380,80 +455,204 @@ impl<F: JoltField> SumcheckKernel<F> for IncKernel<F> {
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
     use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
-    use jolt_claims::protocols::jolt::{JoltCommittedPolynomial, JoltPolynomialId};
     use jolt_field::{Fr, Ring};
+    use jolt_riscv::JoltTraceRow;
     use jolt_verifier::stages::stage6b::inc_claim_reduction::{
         IncClaimReductionChallenges, IncClaimReductionInputClaims,
     };
     use jolt_witness::testing::with_sample_backend;
-    use jolt_witness::JoltWitnessOracle;
+    use jolt_witness::TraceBackend;
 
     use super::*;
+    use crate::optimized::booleanity::testing::{
+        alu_row, load_row, no_op_row, store_row, with_trace_backend,
+    };
+    use crate::optimized::heap_peak::peak_above_start;
     use crate::optimized::parity::{probe_input_claim, run_lockstep, synthetic_point};
+    use crate::optimized::testing::assert_parity;
     use crate::ReferenceBackend;
 
+    /// The relation over a `2^log_t`-cycle domain, with its inputs.
+    struct Case {
+        relation: IncClaimReduction<Fr>,
+        challenges: IncClaimReductionChallenges<Fr>,
+        claims: IncClaimReductionInputClaims<Fr>,
+        points: IncClaimReductionInputClaims<Vec<Fr>>,
+    }
+
+    impl Case {
+        fn new(log_t: usize) -> Self {
+            Self {
+                relation: IncClaimReduction::new(
+                    TraceDimensions::new(log_t),
+                    synthetic_point(log_t, 3),
+                    synthetic_point(log_t, 5),
+                    synthetic_point(log_t, 7),
+                    synthetic_point(log_t, 11),
+                ),
+                challenges: IncClaimReductionChallenges {
+                    gamma: Fr::from_u64(29),
+                },
+                claims: IncClaimReductionInputClaims::default(),
+                points: IncClaimReductionInputClaims::default(),
+            }
+        }
+
+        fn inputs(&self) -> ProverInputs<'_, Fr, IncClaimReduction<Fr>> {
+            ProverInputs {
+                relation: &self.relation,
+                claims: &self.claims,
+                points: &self.points,
+                challenges: &self.challenges,
+            }
+        }
+    }
+
+    /// `len` rows whose RAM and register increments follow no period: loads,
+    /// stores, register writes and no-ops in a pseudo-random order.
+    fn rows(len: usize) -> Vec<JoltTraceRow> {
+        (0..len as u64)
+            .map(
+                |cycle| match cycle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62 {
+                    0 => load_row(0x8000_1000),
+                    1 => store_row(0x8000_1008),
+                    2 => alu_row(cycle),
+                    _ => no_op_row(),
+                },
+            )
+            .collect()
+    }
+
+    /// The kernel proves the reference kernel's rounds and openings over
+    /// `backend`'s trace.
+    fn assert_matches_reference(backend: &TraceBackend) {
+        let log_t = backend.config.log_t;
+        let case = Case::new(log_t);
+        let mut session = ProofSession::default();
+        let mut reference =
+            <ReferenceBackend as PrepareKernel<Fr, IncClaimReduction<Fr>>>::prepare(
+                &ReferenceBackend,
+                &mut session,
+                backend,
+                case.inputs(),
+            )
+            .unwrap();
+        let mut optimized = OptimizedIncClaimReduction
+            .prepare(&mut session, backend, case.inputs())
+            .unwrap();
+        let claim = probe_input_claim(reference.as_mut());
+        run_lockstep(
+            reference.as_mut(),
+            optimized.as_mut(),
+            claim,
+            &synthetic_point(log_t, 401),
+        );
+        assert_eq!(
+            reference.output_claims(&case.claims).unwrap(),
+            optimized.output_claims(&case.claims).unwrap()
+        );
+    }
+
+    /// On the canned trace, and on a trace that ends inside its domain and
+    /// one that fills it, whose first bind fills its tables across parallel
+    /// splits.
     #[test]
     fn inc_claim_reduction_matches_reference() {
-        with_sample_backend(|backend| {
-            let log_t = JoltWitnessOracle::<Fr>::shape(
-                backend,
-                JoltPolynomialId::Committed(JoltCommittedPolynomial::RdInc),
-            )
-            .unwrap()
-            .rows()
-            .ilog2() as usize;
+        with_sample_backend(assert_matches_reference);
+        for len in [1500, 2048] {
+            with_trace_backend(11, 8, rows(len), |backend, _| {
+                assert_matches_reference(backend);
+            });
+        }
+    }
 
-            let relation = IncClaimReduction::new(
-                TraceDimensions::new(log_t),
-                synthetic_point(log_t, 3),
-                synthetic_point(log_t, 5),
-                synthetic_point(log_t, 7),
-                synthetic_point(log_t, 11),
-            );
-            let challenges = IncClaimReductionChallenges {
-                gamma: Fr::from_u64(29),
-            };
-            let claims = IncClaimReductionInputClaims::<Fr>::default();
-            let input_points = IncClaimReductionInputClaims::<Vec<Fr>>::default();
+    /// Projects the dense increment columns. Only the CUDA scanner serves
+    /// these rounds in production.
+    #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+    struct DenseIncScanner([Vec<Fr>; 2]);
 
-            let mut session = ProofSession::default();
+    impl CycleScanner<Fr, 4, 2> for DenseIncScanner {
+        fn build_q(
+            &self,
+            eq_hi: &[Vec<Fr>; 4],
+            width: usize,
+        ) -> Result<[Vec<Fr>; 4], KernelError<Fr>> {
+            Ok(core::array::from_fn(|term| {
+                let column = &self.0[term / 2];
+                (0..width)
+                    .map(|low| {
+                        eq_hi[term]
+                            .iter()
+                            .enumerate()
+                            .map(|(high, &weight)| weight * column[high * width + low])
+                            .sum::<Fr>()
+                    })
+                    .collect()
+            }))
+        }
+
+        fn fold(
+            self,
+            eq_prefix: &[Fr],
+            _height: usize,
+        ) -> Result<[Vec<Fr>; 2], SumcheckKernelError<Fr>> {
+            Ok(self.0.map(|column| {
+                column
+                    .chunks(eq_prefix.len())
+                    .map(|cycles| {
+                        cycles
+                            .iter()
+                            .zip(eq_prefix)
+                            .map(|(&value, &weight)| value * weight)
+                            .sum::<Fr>()
+                    })
+                    .collect()
+            }))
+        }
+    }
+
+    /// The shared two-column cycle rounds prove the reference kernel's
+    /// rounds and openings, and pin all four bound equality factors.
+    #[test]
+    fn shared_cycle_rounds_match_reference() {
+        const LOG_T: usize = 11;
+        with_trace_backend(LOG_T, 8, rows(1500), |backend, _| {
+            let case = Case::new(LOG_T);
+            let witness: &dyn JoltWitnessPlane<Fr> = backend;
+            let dense = |id: JoltOpeningId| witness.oracle_table(id.polynomial_id()).unwrap();
+            let scanner = DenseIncScanner([dense(ram_inc_reduced()), dense(rd_inc_reduced())]);
             let mut reference =
                 <ReferenceBackend as PrepareKernel<Fr, IncClaimReduction<Fr>>>::prepare(
                     &ReferenceBackend,
-                    &mut session,
+                    &mut ProofSession::default(),
                     backend,
-                    ProverInputs {
-                        relation: &relation,
-                        claims: &claims,
-                        points: &input_points,
-                        challenges: &challenges,
-                    },
+                    case.inputs(),
                 )
                 .unwrap();
-            let mut optimized = OptimizedIncClaimReduction
-                .prepare(
-                    &mut session,
-                    backend,
-                    ProverInputs {
-                        relation: &relation,
-                        claims: &claims,
-                        points: &input_points,
-                        challenges: &challenges,
-                    },
-                )
-                .unwrap();
-
             let claim = probe_input_claim(reference.as_mut());
-            let sumcheck_challenges = synthetic_point(log_t, 401);
-            run_lockstep(
-                reference.as_mut(),
-                optimized.as_mut(),
-                claim,
-                &sumcheck_challenges,
-            );
-            assert_eq!(
-                reference.output_claims(&claims).unwrap(),
-                optimized.output_claims(&claims).unwrap()
+            let shared =
+                OptimizedIncClaimReduction::with_scanner(backend, case.inputs(), scanner).unwrap();
+            assert_parity(reference, shared, claim, &case.inputs(), 41);
+        });
+    }
+
+    /// The first bind holds its two `T/2`-entry tables and no vector of a
+    /// collect's beside them.
+    #[test]
+    fn first_bind_holds_only_its_tables() {
+        const LOG_T: usize = 12;
+        with_trace_backend(LOG_T, 8, rows(1 << LOG_T), |backend, _| {
+            let case = Case::new(LOG_T);
+            let kernel = || IncKernel::new(backend, case.inputs()).unwrap();
+            let challenge = Fr::from_u64(31);
+            // Keeps a first bind's one-time allocations out of the measurement.
+            kernel().bind(challenge).unwrap();
+            let mut kernel = kernel();
+            let ((), peak) = peak_above_start(|| kernel.bind(challenge).unwrap()).unwrap();
+            let tables = 2 * (1 << (LOG_T - 1)) * size_of::<Fr>();
+            assert!(
+                (tables..tables + tables / 8).contains(&peak),
+                "the first bind held {peak} bytes for {tables} bytes of tables"
             );
         });
     }

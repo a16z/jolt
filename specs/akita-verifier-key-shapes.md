@@ -5,29 +5,29 @@
 | Author(s) | Quang Dao  |
 | Created   | 2026-10-30 |
 | Status    | proposed   |
-| PR        |            |
+| PR        | #2223      |
 
 ## Summary
 
-On `main`, an Akita verifier setup verifies exactly one trace shape, and a
-verifier that loads its preprocessing from bytes does all setup derivation
-inside its first `verify` call. Both problems trace back to one cause: the
-setup is built after the guest runs, from that run's padded trace length and
-RAM domain. A verifier key is therefore specific to one execution. It rejects a
-valid proof of the same program at a different trace length or RAM size, and
-its first verification costs 80–180× a warm verification. This spec makes the
-Akita verifier preprocessing a function of the program alone. Preprocessing
-provisions every shape the verifier's input validation admits into one catalog
-and stores the setup-prefix commitments those shapes need. Key load prepares
-the backend verifier once. Verification selects the proof's shape and derives
-nothing.
+One Akita verifier key covers every trace shape that a program and its
+schedule artifacts admit. The key depends on the program, catalog bundle,
+chunk profile, one-hot policy and advice configuration. It is independent of
+the trace length and RAM domain of the execution used for preprocessing.
+The prover builds a catalog for the admitted shapes and stores their prefix
+commitments in `setup_prefixes`. Key load prepares the backend once. Stage 8
+selects the proof's shape without deriving verifier material.
+
+The measurements below compare the original #2223 implementation with its
+historical baseline (`main` at `17a945908`). They predate the verifier split
+and #2586, which already stores prefix commitments for a single shape.
+They do not measure the port.
 
 ## Problem
 
-### What fixes a trace shape
+### Trace shape inputs
 
-The Jolt verifier accepts any proof whose declared dimensions pass
-`validate_inputs` (`crates/jolt-verifier/src/verifier.rs`):
+Before checking the proof, the Jolt verifier bounds two declared dimensions
+in `validate_inputs` (`crates/jolt-verifier/src/verifier.rs`).
 
 - **Padded trace length `T`**: a power of two in
   `[MIN_PADDED_TRACE_LENGTH, max_padded_trace_length]`. The minimum is `2^12`
@@ -43,7 +43,8 @@ The Jolt verifier accepts any proof whose declared dimensions pass
   the highest address the execution touches
   (`ProverConfig::derive_from_dimensions`), so it varies with the input.
 
-Neither `T` nor `K` is known at preprocessing time. Each `(T, K)` pair, together
+Executions of the same program can differ in both `T` and `K`.
+Each `(T, K)` pair, together
 with the one-hot policy for `log T`, fixes the Akita one-hot trace shape
 (`one_hot_trace_setup_shape`, `crates/jolt-prover/src/akita/setup.rs`):
 
@@ -57,7 +58,7 @@ with the one-hot policy for `log T`, fixes the Akita one-hot trace shape
 
 ### Exact-shape setups
 
-`main` builds one setup for the configured shape and enforces an exact match in
+The exact-shape implementation builds one setup for the configured shape and enforces an exact match in
 three places:
 
 1. `WitnessCommitRequest::new` (`crates/jolt-kernels/src/akita/commitment.rs`)
@@ -66,10 +67,8 @@ three places:
 2. `validate_commit_shape` (`crates/jolt-akita/src/scheme.rs`) rejects any
    other dimension.
 3. The verifier's native-batching statement check
-   (`crates/jolt-akita/src/native_batching.rs`) requires the trace commitment's
-   shape to equal the setup's, and `append_verifier_setup`
-   (`crates/jolt-akita/src/adapters.rs`) binds the setup's dimensions, layout
-   digest and catalog digest into the transcript.
+   (`crates/jolt-akita-verifier/src/native_batching.rs`) checks the trace
+   commitment against the exact dimensions and layout digest of the setup.
 
 So a verifier key built from one execution rejects a valid proof of the same
 program whose trace pads to a different `T` or whose memory use lands in a
@@ -77,7 +76,7 @@ different `K` bucket. Relaxing one check moves the failure to the next.
 
 ### Verify-time derivation
 
-`AkitaVerifierSetup` serializes only the schedule catalog and shape metadata;
+In the historical baseline, `AkitaVerifierSetup` serializes only the schedule catalog and shape metadata;
 the derived backend verifier is `#[serde(skip)]`. A deserialized setup builds
 it on the first `verify`: it decodes the catalog, derives the public matrix
 prefix from the seed, and commits to every setup prefix its catalog rows need.
@@ -102,23 +101,22 @@ shape cannot serve another, so every new shape pays again.
 
 ### Goal
 
-Make one Akita verifier preprocessing per program (and per schedule artifacts,
-chunk profile, advice configuration and one-hot override) that verifies every
-proof the program admits. Building it is a preprocessing cost; loading it is a
-bounded key-load cost; verification derives nothing.
+Build one Akita verifier key for all shapes the program and catalogs admit
+under a fixed chunk profile, advice configuration and one-hot policy.
+Preprocessing builds the catalog and prefix commitments. Loading the key
+prepares the shared backend before verification.
 
 Abstractions introduced or changed:
 
-- `AkitaSetupShape` (`jolt-akita`, crate-private): one admitted shape's
-  `max_num_vars`, polynomial counts and layout digest.
-- `AkitaVerifierSetup` gains two serialized fields: `prefix_commitments`, the
-  canonical bytes of every setup-prefix commitment its shapes need, and
-  `admitted_shapes`, empty when the setup admits only its own shape. Its own
-  fields describe the largest admitted shape, and its one-hot catalog holds
-  exactly the admitted shapes' rows.
-- `AkitaVerifierSetup::prepare` (key load) and the crate-private `for_shape`
-  (verification-time selection of an admitted shape; the view shares the
-  catalog and prepared backend).
+- `AkitaSetupShape` in `jolt-akita-verifier` records one shape's arity, group
+  width, batch capacity and layout digest.
+- `AkitaVerifierSetup` adds `admitted_shapes` to its wire format. An empty
+  list means that only the primary shape is admitted. Otherwise the sorted
+  list includes the primary shape, which is the largest. The existing
+  `setup_prefixes` registry covers the merged catalog.
+- `AkitaVerifierSetup::prepare` prepares the backend at key load.
+  `admitted_shape_count` reports the number of shapes. `for_shape` returns
+  a view that shares the catalog and prepared backend.
 - `merge_verifier_setups` (`jolt-akita`, crate-private, preprocessing): one
   setup admitting every input's shapes, with the setup-prefix commitments they
   need.
@@ -128,14 +126,14 @@ Abstractions introduced or changed:
   `AkitaProverSetup::merge_and_adopt_verifier_setups` merges and adopts in one
   step, computing missing setup-prefix commitments from the prover's expanded
   matrix.
-- `CommitmentScheme::prepare_verifier_setup` and
-  `CommitmentScheme::check_verifier_setup_prepared` (`jolt-openings`, both
+- `VerifierCommitmentScheme::prepare_verifier_setup` and
+  `VerifierCommitmentScheme::check_verifier_setup_prepared` (`jolt-openings`, both
   defaulting to `Ok`), and `GroupSetupMetadata::for_shape` (defaulting to the
   setup itself).
 - `jolt_prover::akita::preprocessing::preprocess_full_for_verifier`: builds a
   prover preprocessing for one shape under an existing verifier
   preprocessing. The crate-private `admissible_setup` enumerates and
-  merges the admissible shapes for every `preprocess_*` call.
+  merges the admissible shapes when building a new verifier key.
 
 ### Invariants
 
@@ -145,7 +143,11 @@ Abstractions introduced or changed:
    `VerifierError::PcsSetupPreparationFailed`.
 2. **Key load is the only preparation point.** `JoltVerifierPreprocessing::new`,
    and therefore its `Deserialize` (which routes through `new`), calls
-   `prepare_verifier_setup`.
+   `prepare_verifier_setup`. An application can also supply an authenticated
+   complete key through `AkitaVerifierResources::prepare_with_trusted_setup`.
+   A recursion record with detached payloads remains unusable until the
+   guest calls `attach_prepared_payloads` with trusted bodies. Decoding inline
+   key bytes does not establish trust.
 3. **The key is canonical.** For a fixed program preprocessing, schedule
    artifacts, chunk profile, advice flags and one-hot override, the serialized
    verifier preprocessing is byte-identical whatever `(T, K)` the prover
@@ -155,9 +157,10 @@ Abstractions introduced or changed:
    for cannot be proven, so the prover fails on it at preprocessing.
 5. **Selection is sound.** A proof is checked only against the row of its own
    shape; see [Soundness of the merged catalog](#soundness-of-the-merged-catalog).
-6. **Prover and verifier bind the same setup.** The prover's transcript binds
-   the merged catalog digest and its own shape's metadata, exactly what
-   `for_shape` gives the verifier.
+6. **Prover and verifier use the same catalog.** Both sides select the same
+   shape and row. The embedded Akita instance descriptor binds the schedule
+   selection and opening layout. Standalone openings additionally bind the
+   catalog digest in `standalone_session`.
 
 `jolt-eval` has no invariant covering PCS setup derivation or verifier-key
 canonicality. This spec adds none; invariants 1–5 are covered by the tests
@@ -165,17 +168,18 @@ below.
 
 ### Non-Goals
 
-- **SDK Akita support.** The SDK supports only Dory. This change removes the
-  per-execution verifier key, which an SDK integration would otherwise have to
-  work around, but adding Akita to the SDK is separate work.
+- **SDK host helpers.** The generated host helpers target Dory. Hosts using
+  Akita call `jolt_prover::akita` directly. This change leaves that boundary
+  intact.
 - **Key reuse for committed programs.** `preprocess_full_for_verifier` covers
   full programs. Committed-program preprocessing still enumerates and merges on
   every call.
 - **Storing the derived matrix prefix.** Key load derives it from the seed
   (16–71 ms at `2^27`); storing it would add up to 64 MiB to the key.
-- **Wire and transcript compatibility.** Verifier preprocessing serialized
-  before this change does not load, and proofs bind the merged catalog digest,
-  so they do not verify against keys built on `main`.
+- **Wire compatibility.** The extra shape list changes the bincode encoding.
+  Rebuild saved verifier preprocessing and recursion images. A standalone
+  proof under a different catalog digest cannot be reused. Embedded proofs
+  continue to use upstream's instance descriptor.
 - **Dory.** Dory's setup already covers every `T` up to the maximum; its
   behaviour is unchanged, and the new trait methods keep their defaults there.
 
@@ -229,10 +233,10 @@ Existing suites that must pass:
 
 ```bash
 cargo test -p jolt-prover --features prover-fixtures,akita --test akita_e2e --test e2e_matrix
-cargo test -p jolt-akita
+cargo test -p jolt-akita-verifier -p jolt-akita
 cargo test -p jolt-verifier
 cargo check -p jolt-verifier -p jolt-prover --all-targets
-cargo clippy -p jolt-akita -p jolt-openings -p jolt-verifier --all-targets -- -D warnings
+cargo clippy -p jolt-akita-verifier -p jolt-akita -p jolt-openings -p jolt-verifier --all-targets -- -D warnings
 cargo clippy -p jolt-prover --features prover-fixtures,akita --all-targets -- -D warnings
 ```
 
@@ -242,8 +246,7 @@ ZK mode is unaffected: BlindFold does not run under `akita`.
 
 Measured with the profile harness (`btreemap`, M4 Air, release). "`main`" is
 the exact-shape key. "Untrimmed" is this design with full base catalogs in
-every shape setup, an earlier revision of this spec, kept to show what
-per-shape catalogs buy.
+every shape setup. The comparison shows the effect of trimming each catalog.
 
 | | `main`, 2^22 | untrimmed, 2^22 | this spec, 2^22 | `main`, 2^25 | untrimmed, 2^25 | this spec, 2^25 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -298,7 +301,7 @@ preprocessing (once per program)
   admissible_setup
     for T in [2^12, T_max], K in [min_ram_k, max_ram_k], powers of two:
       shape = one_hot_trace_setup_shape(T, K)     dedup on (T, num_vars, num_polys, digest)
-      verifier_setup_from_params(shape)           skip shapes the catalog cannot prove
+      verifier_setup_shape(shape)                 skip shapes the catalog cannot prove
     prover_setup.merge_and_adopt_verifier_setups  union catalog, admitted_shapes,
                                                   prefix commitments for the union,
                                                   bind the prover to the result
@@ -323,7 +326,7 @@ verify (per proof)
 `compute_max_ram_k` rather than restating the bounds. Many `(T, K)` pairs give
 the same shape (the RAM count changes once per four doublings of `K`), so the
 loop deduplicates on the cheap shape key before the expensive
-`verifier_setup_from_params`. The configured shape's own setup is seeded first,
+`verifier_setup_shape`. The configured shape's own setup is seeded first,
 so its stored prefix commitments are reused. The one-hot policy is the default
 for each `log T`, unless the caller's config overrides it, in which case every
 shape gets the override. All shape setups are merged in one call.
@@ -331,11 +334,11 @@ shape gets the override. All shape setups are merged in one call.
 **Per-shape catalogs.** A shape's setup holds only the base-catalog rows for
 its own final group (its scalar guide row and any grouped rows the base
 catalog already has) plus the grouped rows provisioned for it
-(`GroupedScheduleParams::extend_catalog`). Rows for other final groups would
+(`GroupedSchedulePlanner::catalog_for_shape`). Rows for other final groups would
 not change which row any proof can select, but they would add setup-prefix
 slots, whose commitments the key stores, and about 6.7 MB of rows to every
 shape setup that the merge decodes again. `AkitaScheduleArtifacts` decodes
-each shipped catalog once per process and keeps the decoded catalog, so
+each shipped catalog on demand and caches it in the artifact bundle, so
 building 33–42 shape setups decodes the 6.7 MB base catalog once.
 
 **Merging.** `merge_verifier_setups` requires every input to share its dense
@@ -349,17 +352,18 @@ setup, from the merged rows: commitments the inputs already store are reused.
 Because each shape setup holds only its own rows, the own-shape setup stores
 only its own slots, and smaller shapes' rows can need slots it lacks (at
 `2^25`, 3 of the 4). `AkitaProverSetup::merge_and_adopt_verifier_setups`
-computes those from the prover's already expanded setup matrix, which holds
-every prefix up to the largest shape's capacity; only a slot larger than that
-matrix would be expanded from the public seed.
+computes the missing commitments from the prover's expanded matrix when
+they fit. It derives larger prefixes from the public seed. The registry rejects
+conflicting commitments for a required slot. A row-specific prepared key
+cannot serve as an input to the merge.
 
-**Prover binding.** The transcript binds the setup's dimensions and catalog
-digest, so the prover must bind the merged catalog. `adopt_verifier_setup`
-replaces the prover's verifier view with `merged.for_shape(own shape)` after
-checking that the shape is admitted, the one-hot `K`, chunk profile and dense
-catalog match, and every row of the prover's own one-hot catalog is in the
-merged catalog. The prover keeps its own backend prover setup, sized to its
-own shape.
+**Prover binding.** `adopt_verifier_setup` selects the prover's own shape
+from the merged key. It checks the batch limit, one-hot `K`, chunk profile,
+dense catalog and coverage of every original one-hot row. The prover keeps
+its original backend matrix. The shared verifier capacity takes the maximum
+arity and batch size across all shapes, even if the caller prepares a view
+of a smaller shape. Two batch limits for the same arity, group width and
+layout digest would make selection ambiguous, so the merge rejects them.
 
 **Verification.** `validate_inputs` calls `check_verifier_setup_prepared`
 first. Stage 8 computes the one-hot trace plan from the proof's declared
@@ -381,20 +385,17 @@ The proof cannot use them:
    the catalog and then calls `validate_opening_layout` against the exact
    `(num_vars, poly_count)` of every group in the statement. A row provisioned
    for another shape describes different groups and is rejected.
-3. The row digest and the merged catalog digest are bound in the transcript,
-   so the selection cannot change after the challenges are drawn.
-4. Every row in the merged catalog came from a catalog that would have been
-   trusted for its own shape on `main`. Merging adds no row that a
-   single-shape verifier for some admitted shape would not already trust.
-
-So a merged verifier accepts a proof only if the single-shape verifier for
-that proof's shape would. The merged verifier also binds a different catalog
-digest than any single-shape verifier, so proofs are not interchangeable
-between the two.
+3. Akita binds the selected row and layout in its instance descriptor
+   before drawing the opening challenges. For standalone proofs,
+   `standalone_session` also binds the full catalog digest and Jolt layout
+   digests. Embedded trace batches run in Jolt's sponge and use the selected
+   row without absorbing a separate catalog digest.
+4. Every row comes from the same trusted schedule family and profile.
+   `ValidatedScheduleCatalog::try_new` rejects conflicting lookup keys.
 
 ### Alternatives Considered
 
-**A. Keep lazy derivation (status quo).** The first verification pays prefix
+**A. Keep the original lazy derivation.** The first verification pays prefix
 commitments and matrix derivation: 80–180× a warm verification at `2^25`, and
 again for every new shape. Rejected by invariant 1.
 
@@ -422,12 +423,10 @@ Avoids the union but needs one 6.7 MB decode (about 50 ms) and one prepared
 state per shape at key load, plus a delta format. The union is simpler and
 cheaper.
 
-**F. Bind a per-shape catalog digest while holding the union.** The transcript
-would bind the digest of the selected shape's sub-catalog, keeping proofs
-compatible with single-shape keys. This needs per-shape canonical sub-catalogs
-(or a commitment over them) at verify time. The row binding argued above
-already gives the same soundness, so the extra machinery buys only
-compatibility, which is a non-goal.
+**F. Bind a per-shape catalog digest for standalone proofs.** This would
+require canonical subcatalogs or a commitment to them. The union already
+supports exact row validation, and standalone proof compatibility across
+catalog changes is outside the scope of this proposal.
 
 **G. Trim the catalog to one shape's rows (a16z/jolt#2186).** #2186 cut an
 exact-shape catalog from 519 rows (6.7 MB) to the 2 rows the shape uses
@@ -444,45 +443,31 @@ new rows, a cheaper canonical-form check, and setup requirements from a chosen
 set of rows would let Jolt drop its by-hand trimming. They are proposed
 upstream separately; this spec does not depend on them.
 
-## Documentation
+## Implementation
 
-`book/src/how/akita.md`, "Setup and protocol selection": add a paragraph on
-one verifier preprocessing admitting every shape, and replace "verifier
-preprocessing streams setup-prefix commitments from the public seed" with the
-preprocessing / key-load / verification split. The new public APIs carry
-rustdoc.
-
-## Execution
-
-Files touched:
-
-- `crates/jolt-openings/src/schemes.rs`: `prepare_verifier_setup`,
-  `check_verifier_setup_prepared`, `GroupSetupMetadata::for_shape`.
-- `crates/jolt-akita/src/adapters.rs`: `AkitaSetupShape`, new
-  `AkitaVerifierSetup` fields, `prepare`, `require_prepared`, `for_shape`,
-  `admitted_shape_count`, `adopt_verifier_setup`,
-  `merge_and_adopt_verifier_setups`.
-- `crates/jolt-akita/src/verifier_resources.rs`: stored prefix commitments
-  (`stored_prefixes`, `provision_prefix_commitments`, `ExpandedPrefixSource`),
-  key-load-only material generation, `attach_prepared`.
-- `crates/jolt-akita/src/verifier_setup.rs`: `merge_verifier_setups`.
-- `crates/jolt-akita/src/schedule_registry.rs`: `union_one_hot_catalogs`,
-  `one_hot_catalog_covers`; `GroupedScheduleParams::extend_catalog` keeps
-  only its final group's rows.
-- `crates/jolt-akita/src/schedule_artifacts.rs`: keep each decoded catalog.
-- `crates/jolt-akita/src/scheme.rs`: store prefix commitments in `setup`;
-  implement the two hooks.
-- `crates/jolt-verifier/src/preprocessing.rs`, `verifier.rs`, `error.rs`,
-  `stages/stage8/akita.rs`: prepare in `new`, early check, shape selection,
-  `PcsSetupPreparationFailed`.
-- `crates/jolt-prover/src/akita/preprocessing.rs`:
-  `admissible_setup`, `preprocess_full_for_verifier`.
-- `crates/jolt-prover/src/profile.rs`: build the profiled setup through
-  `admissible_setup`.
+- `crates/jolt-openings/src/schemes.rs` defines the two preparation hooks
+  on `VerifierCommitmentScheme` and shape selection on `GroupSetupMetadata`.
+- `crates/jolt-akita-verifier/src/` defines the shape and setup in
+  `adapters.rs`, caches catalogs in `schedule_artifacts.rs`, and implements
+  the verifier hooks in `scheme.rs`. `verifier_resources.rs` checks required
+  prefix slots and prepares shared backends. `prepared.rs` handles trusted
+  row-specific payloads. `native_batching.rs` checks the selected shape.
+- `crates/jolt-akita/src/` plans and merges catalogs in `schedule_registry.rs`
+  and `verifier_setup.rs`. `adapters.rs` binds the prover to the merged key.
+  `verifier_resources.rs` generates missing prefix commitments and
+  `scheme.rs` delegates the verifier hooks to `AkitaVerifierScheme`.
+- `crates/jolt-verifier/src/` prepares keys in `preprocessing.rs`, checks
+  readiness in `verifier.rs` and selects a shape in `stages/stage8/akita.rs`.
+- `crates/jolt-prover/src/akita/preprocessing.rs` implements `admissible_setup`
+  and `preprocess_full_for_verifier`. The profile harness uses the same
+  enumeration after applying its matrix budget.
+- `examples/akita-recursion/` installs embedded material before converting
+  `VerifierPreprocessingWire` to a live key. `examples/recursion/` attaches
+  the detached bodies after it reads the prepared record.
 
 Open points for review:
 
-- Shapes that `verifier_setup_from_params` rejects are skipped with a `debug`
+- Shapes that `verifier_setup_shape` rejects with `InvalidSetup` are skipped with a `debug`
   log, because a catalog miss is the only expected failure. A narrower match on
   the "outside the admitted catalog" error would need a typed error from
   `jolt-akita`.

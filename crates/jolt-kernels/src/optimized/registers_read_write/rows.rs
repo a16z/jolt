@@ -1,3 +1,5 @@
+use core::mem::MaybeUninit;
+
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_claims::protocols::jolt::JoltPolynomialId;
 use jolt_field::JoltField;
@@ -13,8 +15,9 @@ use jolt_witness::{
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::sparse::SeedEntry;
-use crate::optimized::support::BundleAccess;
+use super::sparse::{SeedEntry, MAX_ENTRIES_PER_CYCLE};
+use crate::optimized::streaming::prefix_end;
+use crate::optimized::support::{BundleAccess, BundleStore};
 use crate::KernelError;
 
 /// Operand indices and raw values for one cycle.
@@ -84,12 +87,61 @@ impl SharedRdIndices {
             .rposition(Option::is_some)
             .map_or(0, |i| i + 1);
         indices.truncate(prefix);
-        indices.shrink_to_fit();
+        if indices.capacity().saturating_sub(prefix) > (1 << 20) {
+            indices.shrink_to_fit();
+        }
         Self { indices, cycles }
     }
 }
 
 const COLLECT_CHUNK: usize = 1 << 16;
+
+/// Cycles per chunk of the parallel collect.
+const COLLECT_PAR_CHUNK: usize = 1 << 14;
+
+impl RegisterCycleRow {
+    /// The leading cycles of `cycles` that can hold a register operand:
+    /// those before the constant suffix `access` reports when that suffix
+    /// repeats the operand-free row, all of them otherwise.
+    pub(super) fn operand_prefix(
+        access: &BundleAccess<'_, Self>,
+        cycles: usize,
+    ) -> Result<usize, WitnessError> {
+        let prefix = access.constant_suffix_start(cycles)?;
+        if prefix < cycles && access.row(prefix)? == Self::default() {
+            Ok(prefix)
+        } else {
+            Ok(cycles)
+        }
+    }
+}
+
+/// The streamed read/write source's rows: the witness's resident rows and
+/// how many of them can hold a register operand
+/// ([`RegisterCycleRow::operand_prefix`]). The rows after those have no
+/// entry, no operand index and a zero increment, so passes skip them.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(super) struct StreamedRows {
+    pub(super) store: BundleStore<RegisterCycleRow>,
+    pub(super) prefix_len: usize,
+}
+
+impl StreamedRows {
+    /// `store` spans `cycles` cycles.
+    pub(super) fn new(
+        store: BundleStore<RegisterCycleRow>,
+        cycles: usize,
+    ) -> Result<Self, WitnessError> {
+        let prefix_len = RegisterCycleRow::operand_prefix(&store.access(), cycles)?;
+        Ok(Self { store, prefix_len })
+    }
+
+    /// Where the `group`-cycle groups that hold a prefix row end, of `cycles`
+    /// cycles in whole groups.
+    pub(super) fn prefix_end(&self, group: usize, cycles: usize) -> usize {
+        prefix_end(self.prefix_len, group, cycles)
+    }
+}
 
 /// Signed rd write delta, or zero without an rd operand.
 #[inline]
@@ -125,6 +177,15 @@ impl StreamConsumer for CollectRegisterEntries {
 }
 
 impl CollectRegisterEntries {
+    /// Bytes of the parallel collect's bookkeeping over `cycles` cycles, live
+    /// while the entries scatter, or `None` past `usize::MAX`: a count, an
+    /// offset and an output window per chunk.
+    pub(super) fn chunk_bytes(cycles: usize) -> Option<usize> {
+        cycles
+            .div_ceil(COLLECT_PAR_CHUNK)
+            .checked_mul(2 * size_of::<usize>() + size_of::<&mut [MaybeUninit<SeedEntry>]>())
+    }
+
     pub(super) fn collect<F: JoltField>(
         witness: &dyn JoltWitnessPlane<F>,
         cycles: usize,
@@ -137,13 +198,7 @@ impl CollectRegisterEntries {
         let mut retained = cycles;
         if let Some(access) = witness.random_access() {
             if cycles <= access.cycles() {
-                let prefix = BundleAccess::<RegisterCycleRow>::View(&access)
-                    .constant_suffix_start(cycles)?;
-                if prefix < cycles
-                    && access.window::<RegisterCycleRow>(prefix)? == RegisterCycleRow::default()
-                {
-                    retained = prefix;
-                }
+                retained = RegisterCycleRow::operand_prefix(&BundleAccess::View(&access), cycles)?;
             }
             #[cfg(feature = "parallel")]
             if cycles <= access.cycles() {
@@ -152,7 +207,7 @@ impl CollectRegisterEntries {
         }
         let cycles = retained;
         let mut consumers = (CollectRegisterEntries {
-            entries: Vec::with_capacity(cycles * 3),
+            entries: Vec::with_capacity(cycles * MAX_ENTRIES_PER_CYCLE),
             rs1_indices: Vec::with_capacity(cycles),
             rs2_indices: Vec::with_capacity(cycles),
             rd_indices: Vec::with_capacity(cycles),
@@ -169,25 +224,23 @@ impl CollectRegisterEntries {
         access: &RandomAccessRows,
         cycles: usize,
     ) -> Result<Self, KernelError<F>> {
-        use core::mem::MaybeUninit;
-        const CHUNK: usize = 1 << 14;
         let mut rs1_indices: Vec<Option<u8>> = Vec::with_capacity(cycles);
         let mut rs2_indices: Vec<Option<u8>> = Vec::with_capacity(cycles);
         let mut rd_indices: Vec<Option<u8>> = Vec::with_capacity(cycles);
         let mut rd_inc: Vec<i128> = Vec::with_capacity(cycles);
         let error = FirstErrorLatch::new();
-        let chunk_count = cycles.div_ceil(CHUNK);
+        let chunk_count = cycles.div_ceil(COLLECT_PAR_CHUNK);
         let mut counts: Vec<usize> = Vec::new();
         (
-            rs1_indices.spare_capacity_mut()[..cycles].par_chunks_mut(CHUNK),
-            rs2_indices.spare_capacity_mut()[..cycles].par_chunks_mut(CHUNK),
-            rd_indices.spare_capacity_mut()[..cycles].par_chunks_mut(CHUNK),
-            rd_inc.spare_capacity_mut()[..cycles].par_chunks_mut(CHUNK),
+            rs1_indices.spare_capacity_mut()[..cycles].par_chunks_mut(COLLECT_PAR_CHUNK),
+            rs2_indices.spare_capacity_mut()[..cycles].par_chunks_mut(COLLECT_PAR_CHUNK),
+            rd_indices.spare_capacity_mut()[..cycles].par_chunks_mut(COLLECT_PAR_CHUNK),
+            rd_inc.spare_capacity_mut()[..cycles].par_chunks_mut(COLLECT_PAR_CHUNK),
         )
             .into_par_iter()
             .enumerate()
             .map(|(chunk_index, (rs1, rs2, rd, inc))| {
-                let base = chunk_index * CHUNK;
+                let base = chunk_index * COLLECT_PAR_CHUNK;
                 let mut count = 0usize;
                 for offset in 0..rs1.len() {
                     match access.window::<RegisterCycleRow>(base + offset) {
@@ -240,8 +293,8 @@ impl CollectRegisterEntries {
                 .into_par_iter()
                 .enumerate()
                 .for_each(|(chunk_index, window)| {
-                    let base = chunk_index * CHUNK;
-                    let top = ((chunk_index + 1) * CHUNK).min(cycles);
+                    let base = chunk_index * COLLECT_PAR_CHUNK;
+                    let top = ((chunk_index + 1) * COLLECT_PAR_CHUNK).min(cycles);
                     let mut written = 0usize;
                     for row in base..top {
                         match access.window::<RegisterCycleRow>(row) {

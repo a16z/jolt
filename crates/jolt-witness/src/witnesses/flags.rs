@@ -26,15 +26,6 @@ pub struct NextIsVirtual(pub bool);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NextIsFirstInSequence(pub bool);
 
-/// Jump instruction actually taken (jump flag set and the successor is a
-/// real instruction; unlike [`NextIsNoop`], a missing successor does NOT
-/// count as a no-op here). At `T - 1` constraint 21
-/// (`ShouldJump = Jump · (1 − NextIsNoop)`) forces `ShouldJump = 0`, which
-/// holds under either convention only because the padded trace ends in a
-/// NoOp row (`Jump = 0` there) — the padding every prover config guarantees.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ShouldJump(pub bool);
-
 /// Branch instruction whose comparison output is 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShouldBranch(pub bool);
@@ -71,7 +62,6 @@ bool_to_field!(
     NextIsNoop,
     NextIsVirtual,
     NextIsFirstInSequence,
-    ShouldJump,
     ShouldBranch,
     InstructionRafFlag,
     OpFlag,
@@ -80,6 +70,7 @@ bool_to_field!(
 );
 
 impl Extract for NextIsNoop {
+    #[inline]
     fn extract(
         _row: &TraceRow,
         next: Option<&TraceRow>,
@@ -110,18 +101,6 @@ impl Extract for NextIsFirstInSequence {
         Ok(Self(next.is_some_and(|row| {
             row.circuit_flags()[CircuitFlags::IsFirstInSequence]
         })))
-    }
-}
-
-impl Extract for ShouldJump {
-    fn extract(
-        row: &TraceRow,
-        next: Option<&TraceRow>,
-        _env: &WitnessEnv<'_>,
-    ) -> Result<Self, WitnessError> {
-        let circuit_flags = row.circuit_flags();
-        let next_is_noop = next.is_some_and(TraceRow::is_noop);
-        Ok(Self(circuit_flags[CircuitFlags::Jump] && !next_is_noop))
     }
 }
 

@@ -45,9 +45,11 @@ use crate::JoltBackend;
 
 pub mod booleanity;
 pub mod bytecode_read_raf;
+pub(crate) mod claim_reduction;
 #[cfg(not(feature = "akita"))]
 pub mod commitment;
 mod constant_suffix;
+pub(crate) mod cycle_reduction;
 mod eq_prefix;
 #[cfg(feature = "field-inline")]
 pub mod field_registers_claim_reduction;
@@ -63,13 +65,14 @@ pub mod instruction_claim_reduction;
 pub mod instruction_input;
 pub mod instruction_ra_virtualization;
 pub mod instruction_read_raf;
-mod lazy_ra;
-mod one_hot_histograms;
+pub(crate) mod lazy_ra;
+pub(crate) mod one_hot_histograms;
 #[cfg(not(feature = "akita"))]
 pub mod opening;
 pub mod precommitted_reduction;
-mod prefix_product;
-pub mod ram_hamming_booleanity;
+pub(crate) mod prefix_product;
+pub(crate) mod ra_scanner;
+mod ram_events;
 pub mod ram_output_check;
 pub mod ram_ra_claim_reduction;
 pub mod ram_ra_virtualization;
@@ -85,12 +88,17 @@ mod rw_matrix;
 pub mod spartan_outer;
 pub mod spartan_product;
 pub mod spartan_shift;
+pub(crate) mod stage2_openings;
+mod streaming;
 pub(crate) mod support;
+pub(crate) mod value_scan;
 
 pub use bytecode_read_raf::{OptimizedBytecodeReadRafAddress, OptimizedBytecodeReadRafCycle};
 pub use hamming_weight_claim_reduction::OptimizedHammingWeightClaimReduction;
 pub use inc_claim_reduction::OptimizedIncClaimReduction;
 pub use precommitted_reduction::{OptimizedPrecommittedAddress, OptimizedPrecommittedCycle};
+pub use ram_trace::{ram_access_columns_bytes, ram_value_collection_bytes};
+pub use streaming::StreamingFamilies;
 
 /// The optimized implementations' marker type: implements the RAM-family
 /// [`PrepareKernel`](crate::PrepareKernel) slots (each module here hosts its
@@ -172,8 +180,6 @@ where
 
         self.booleanity_address = Box::new(booleanity::OptimizedBooleanityAddress);
         self.booleanity_cycle = Box::new(booleanity::OptimizedBooleanityCycle);
-        self.ram_hamming_booleanity =
-            Box::new(ram_hamming_booleanity::OptimizedRamHammingBooleanity);
 
         self.bytecode_read_raf_address = Box::new(OptimizedBytecodeReadRafAddress);
         self.bytecode_read_raf_cycle = Box::new(OptimizedBytecodeReadRafCycle);
@@ -204,6 +210,8 @@ where
 
 #[cfg(all(test, feature = "field-inline"))]
 pub(crate) mod field_registers_testing;
+#[cfg(test)]
+pub(crate) mod heap_peak;
 #[cfg(test)]
 pub(crate) mod parity;
 #[cfg(test)]

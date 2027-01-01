@@ -97,6 +97,18 @@ pub trait RamInitialOpeningEvaluation<F: JoltField> {
         openings: &[RamInitialOpening<'_, F>],
         witness: &dyn JoltWitnessPlane<F>,
     ) -> Result<Vec<F>, KernelError<F>>;
+
+    /// Identify the evaluator that actually handled this batch, including
+    /// when a backend delegates to a fallback.
+    fn evaluate_with_implementation(
+        &self,
+        session: &mut ProofSession,
+        openings: &[RamInitialOpening<'_, F>],
+        witness: &dyn JoltWitnessPlane<F>,
+    ) -> Result<(Vec<F>, &'static str), KernelError<F>> {
+        let values = self.evaluate(session, openings, witness)?;
+        Ok((values, std::any::type_name::<Self>()))
+    }
 }
 
 pub(crate) fn evaluate_program_image<F: JoltField>(

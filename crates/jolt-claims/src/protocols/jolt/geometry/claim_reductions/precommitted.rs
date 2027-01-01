@@ -7,6 +7,8 @@
 //! batched PCS opening. Dory layout parameters (`main_k`, `main_t`, layout,
 //! configured column count) are passed explicitly.
 
+use std::sync::Arc;
+
 use jolt_field::JoltField;
 
 use super::super::dimensions::{CommitmentMatrixShape, TracePolynomialOrder};
@@ -15,13 +17,23 @@ use super::super::error::PointGeometryError;
 /// Degree bound shared by all two-phase precommitted reduction sumchecks.
 pub const TWO_PHASE_DEGREE_BOUND: usize = 2;
 
-/// Round counts of a two-phase precommitted claim reduction, shared by the
-/// advice, committed-bytecode, and program-image reductions.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrecommittedRounds {
+    All {
+        has_address_phase: bool,
+    },
+    Scheduled {
+        cycle: Arc<[usize]>,
+        address: Arc<[usize]>,
+    },
+}
+
+/// Round geometry shared by the advice, bytecode, and program-image reductions.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrecommittedReductionDimensions {
     cycle_phase_total_rounds: usize,
     address_phase_total_rounds: usize,
-    has_address_phase: bool,
+    rounds: PrecommittedRounds,
 }
 
 impl PrecommittedReductionDimensions {
@@ -33,27 +45,50 @@ impl PrecommittedReductionDimensions {
         Self {
             cycle_phase_total_rounds,
             address_phase_total_rounds,
-            has_address_phase,
+            rounds: PrecommittedRounds::All { has_address_phase },
         }
     }
 
     /// Full cycle-phase sumcheck round count, including rounds this
     /// polynomial skips.
-    pub const fn cycle_phase_total_rounds(self) -> usize {
+    pub const fn cycle_phase_total_rounds(&self) -> usize {
         self.cycle_phase_total_rounds
     }
 
     /// Full address-phase sumcheck round count, including rounds this
     /// polynomial skips.
-    pub const fn address_phase_total_rounds(self) -> usize {
+    pub const fn address_phase_total_rounds(&self) -> usize {
         self.address_phase_total_rounds
     }
 
     /// The address phase only runs for this polynomial when it has active
     /// address-phase rounds; otherwise the reduction finalizes at the
     /// cycle-phase handoff.
-    pub const fn has_address_phase(self) -> bool {
-        self.has_address_phase
+    pub fn has_address_phase(&self) -> bool {
+        match &self.rounds {
+            PrecommittedRounds::All { has_address_phase } => *has_address_phase,
+            PrecommittedRounds::Scheduled { address, .. } => !address.is_empty(),
+        }
+    }
+
+    pub(crate) fn cycle_round_degree(&self, round: usize) -> usize {
+        match &self.rounds {
+            PrecommittedRounds::Scheduled { cycle, .. } if cycle.binary_search(&round).is_err() => {
+                0
+            }
+            _ => TWO_PHASE_DEGREE_BOUND,
+        }
+    }
+
+    pub(crate) fn address_round_degree(&self, round: usize) -> usize {
+        match &self.rounds {
+            PrecommittedRounds::Scheduled { address, .. }
+                if address.binary_search(&round).is_err() =>
+            {
+                0
+            }
+            _ => TWO_PHASE_DEGREE_BOUND,
+        }
     }
 }
 
@@ -113,9 +148,9 @@ pub struct PrecommittedSchedulingReference {
 pub struct PrecommittedClaimReduction {
     scheduling_reference: PrecommittedSchedulingReference,
     poly_opening_round_permutation_be: Vec<usize>,
-    cycle_phase_rounds: Vec<usize>,
+    cycle_phase_rounds: Arc<[usize]>,
     cycle_phase_total_rounds: usize,
-    address_phase_rounds: Vec<usize>,
+    address_phase_rounds: Arc<[usize]>,
     address_phase_total_rounds: usize,
 }
 
@@ -173,12 +208,28 @@ impl PrecommittedClaimReduction {
             &poly_opening_round_permutation_be,
             scheduling_reference.cycle_alignment_rounds,
         );
+        // Completeness: a reduction that completes in the cycle phase opens
+        // at `cycle_phase_opening_point`, its active challenges in descending
+        // round order. The prover's kernels bind variable `i` in round
+        // `poly_opening_round_permutation_be[i]`, so their claim is the
+        // polynomial's evaluation there only for a descending permutation;
+        // otherwise an honest proof of general data would not verify.
+        // Cycle-major precommitted dominance can project a row tail from the
+        // cycle prefix ahead of a column tail from the dense cycle rounds.
+        if address_phase_rounds.is_empty()
+            && !poly_opening_round_permutation_be.is_sorted_by(|earlier, later| earlier > later)
+        {
+            return Err(PointGeometryError::CycleFinalRoundsNotDescending {
+                poly_row_vars,
+                poly_col_vars,
+            });
+        }
         Ok(Self {
             scheduling_reference,
             poly_opening_round_permutation_be,
-            cycle_phase_rounds,
+            cycle_phase_rounds: cycle_phase_rounds.into(),
             cycle_phase_total_rounds: scheduling_reference.cycle_alignment_rounds,
-            address_phase_rounds,
+            address_phase_rounds: address_phase_rounds.into(),
             address_phase_total_rounds: scheduling_reference.address_rounds,
         })
     }
@@ -268,11 +319,14 @@ impl PrecommittedClaimReduction {
     }
 
     pub fn reduction_dimensions(&self) -> PrecommittedReductionDimensions {
-        PrecommittedReductionDimensions::new(
-            self.cycle_phase_total_rounds,
-            self.address_phase_total_rounds,
-            self.num_address_phase_rounds() > 0,
-        )
+        PrecommittedReductionDimensions {
+            cycle_phase_total_rounds: self.cycle_phase_total_rounds,
+            address_phase_total_rounds: self.address_phase_total_rounds,
+            rounds: PrecommittedRounds::Scheduled {
+                cycle: Arc::clone(&self.cycle_phase_rounds),
+                address: Arc::clone(&self.address_phase_rounds),
+            },
+        }
     }
 
     pub fn num_address_phase_rounds(&self) -> usize {
@@ -360,7 +414,10 @@ impl PrecommittedClaimReduction {
             .collect())
     }
 
-    /// Big-endian opening point cached at the cycle-phase handoff.
+    /// Big-endian opening point cached at the cycle-phase handoff. When the
+    /// reduction completes in the cycle phase this is the committed
+    /// polynomial's final opening point: [`Self::new`] only builds such a
+    /// layout if this order is the commitment layout's variable order.
     pub fn cycle_phase_opening_point<F: JoltField>(
         &self,
         challenges: &[F],
@@ -370,71 +427,25 @@ impl PrecommittedClaimReduction {
         Ok(point)
     }
 
-    /// Big-endian permutation-ordered point for a reduction that completes in
-    /// the cycle phase. Errors if the polynomial still has active
-    /// address-phase rounds.
-    pub fn cycle_phase_permuted_opening_point<F: JoltField>(
-        &self,
-        challenges: &[F],
-    ) -> Result<Vec<F>, PointGeometryError> {
-        if challenges.len() != self.cycle_phase_total_rounds {
-            return Err(PointGeometryError::ChallengeLengthMismatch {
-                expected: self.cycle_phase_total_rounds,
-                got: challenges.len(),
-            });
-        }
-        let cycle_round_limit = self.cycle_alignment_rounds();
-        self.poly_opening_round_permutation_be
-            .iter()
-            .map(|&global_round| {
-                if global_round < cycle_round_limit {
-                    Ok(challenges[global_round])
-                } else {
-                    Err(PointGeometryError::CyclePhaseNotFinal {
-                        active_address_rounds: self.num_address_phase_rounds(),
-                    })
-                }
-            })
-            .collect()
-    }
-
-    /// [`cycle_phase_permuted_opening_point`] recovered from the produced
-    /// `cycle_phase_opening_point` (the reverse-ordered active cycle challenges)
-    /// instead of the full sumcheck challenges. The cycle-phase opening point
-    /// holds exactly this polynomial's active cycle challenges, and the Dory
-    /// permutation only references active cycle rounds (see
-    /// `active_rounds_from_poly_permutation`), so the permuted point is fully
-    /// recoverable without the rounds this polynomial skips. Lets a relation
-    /// object's `resolve_public` derive the cycle-phase `FinalScale` from the
-    /// opening point it produced, mirroring the address-phase
-    /// `*_at_opening_point` helpers.
-    ///
-    /// [`cycle_phase_permuted_opening_point`]: Self::cycle_phase_permuted_opening_point
-    pub fn cycle_phase_permuted_from_opening_point<F: JoltField>(
+    /// Errors unless `opening_point` has one coordinate per active cycle
+    /// round and the reduction completes in the cycle phase, as a final
+    /// opening point from [`Self::cycle_phase_opening_point`] does.
+    pub fn require_cycle_final_opening_point<F>(
         &self,
         opening_point: &[F],
-    ) -> Result<Vec<F>, PointGeometryError> {
+    ) -> Result<(), PointGeometryError> {
         if opening_point.len() != self.cycle_phase_rounds.len() {
             return Err(PointGeometryError::ChallengeLengthMismatch {
                 expected: self.cycle_phase_rounds.len(),
                 got: opening_point.len(),
             });
         }
-        let mut cycle_var_challenges = opening_point.to_vec();
-        cycle_var_challenges.reverse();
-        let cycle_round_limit = self.cycle_alignment_rounds();
-        self.poly_opening_round_permutation_be
-            .iter()
-            .map(|&global_round| {
-                if global_round < cycle_round_limit {
-                    self.cycle_challenge_for_round(&cycle_var_challenges, global_round)
-                } else {
-                    Err(PointGeometryError::CyclePhaseNotFinal {
-                        active_address_rounds: self.num_address_phase_rounds(),
-                    })
-                }
-            })
-            .collect()
+        if !self.address_phase_rounds.is_empty() {
+            return Err(PointGeometryError::CyclePhaseNotFinal {
+                active_address_rounds: self.num_address_phase_rounds(),
+            });
+        }
+        Ok(())
     }
 
     /// Big-endian final opening point in Dory opening-round order, assembled
@@ -585,38 +596,70 @@ mod tests {
     }
 
     #[test]
-    fn cycle_phase_permuted_recovers_from_opening_point() {
-        // A precommitted-dominant, cycle-completed schedule: the Dory permutation
-        // reorders the cycle rounds, so the permuted opening point differs from
-        // the produced (reverse-ordered) cycle opening point — exercising the
-        // recovery rather than a trivial reverse.
-        let scheduling_reference = PrecommittedClaimReduction::scheduling_reference(2, &[5], 0);
-        let precommitted = PrecommittedClaimReduction::new(
-            2,
-            3,
-            scheduling_reference,
+    fn cycle_final_opening_point_follows_commitment_layout() {
+        let orders = [
             TracePolynomialOrder::CycleMajor,
-            2,
-        )
-        .unwrap_or_else(|error| panic!("schedule should build: {error}"));
-        assert_eq!(precommitted.num_address_phase_rounds(), 0);
+            TracePolynomialOrder::AddressMajor,
+        ];
+        let geometries = orders.into_iter().flat_map(|trace_order| {
+            (1..=4).flat_map(move |log_t| {
+                (0..=4).flat_map(move |log_k_chunk| {
+                    let main_total_vars = log_t + log_k_chunk;
+                    (0..=2 * main_total_vars + 2).map(move |widest_total_vars| {
+                        let scheduling_reference = PrecommittedClaimReduction::scheduling_reference(
+                            main_total_vars,
+                            &[widest_total_vars],
+                            log_k_chunk,
+                        );
+                        (trace_order, log_t, scheduling_reference)
+                    })
+                })
+            })
+        });
 
-        let challenges: Vec<Fr> = (0..precommitted.cycle_phase_total_rounds())
-            .map(|index| Fr::from_u64(10 + index as u64))
-            .collect();
-        let opening_point = precommitted
-            .cycle_phase_opening_point(&challenges)
-            .unwrap_or_else(|error| panic!("cycle opening point: {error}"));
-        let from_challenges = precommitted
-            .cycle_phase_permuted_opening_point(&challenges)
-            .unwrap_or_else(|error| panic!("permuted from challenges: {error}"));
-        // Guard against a vacuous test: the permutation is not just the reverse.
-        assert_ne!(from_challenges, opening_point);
-        assert_eq!(
-            precommitted
-                .cycle_phase_permuted_from_opening_point(&opening_point)
-                .unwrap_or_else(|error| panic!("permuted from opening point: {error}")),
-            from_challenges,
-        );
+        let (mut accepted, mut rejected) = (0, 0);
+        for (trace_order, log_t, scheduling_reference) in geometries {
+            for poly_total_vars in 0..=scheduling_reference.reference_total_vars {
+                let shape = CommitmentMatrixShape::balanced(poly_total_vars);
+                let precommitted = match PrecommittedClaimReduction::new(
+                    shape.row_vars(),
+                    shape.column_vars(),
+                    scheduling_reference,
+                    trace_order,
+                    log_t,
+                ) {
+                    Ok(precommitted) => precommitted,
+                    Err(error) => {
+                        assert_eq!(
+                            error,
+                            PointGeometryError::CycleFinalRoundsNotDescending {
+                                poly_row_vars: shape.row_vars(),
+                                poly_col_vars: shape.column_vars(),
+                            }
+                        );
+                        rejected += 1;
+                        continue;
+                    }
+                };
+                if precommitted.num_address_phase_rounds() > 0 {
+                    continue;
+                }
+                let challenges: Vec<Fr> = (0..precommitted.cycle_phase_total_rounds())
+                    .map(|round| Fr::from_u64(10 + round as u64))
+                    .collect();
+                let layout_order_point: Vec<Fr> = precommitted
+                    .poly_opening_round_permutation_be()
+                    .iter()
+                    .map(|&round| challenges[round])
+                    .collect();
+                assert_eq!(
+                    precommitted.cycle_phase_opening_point(&challenges),
+                    Ok(layout_order_point),
+                    "{trace_order:?} log_t={log_t} {scheduling_reference:?} poly={poly_total_vars}"
+                );
+                accepted += 1;
+            }
+        }
+        assert!(accepted > 0 && rejected > 0);
     }
 }

@@ -3,33 +3,38 @@
 //! These derives operate on a single relation's claim struct. They emit the
 //! per-struct encode/resolve impls so that the canonical opening **order** is
 //! single-sourced from the struct's field declaration order (rather than
-//! hand-written, where copies drift). They generate impls
-//! of the `OutputClaims` / `InputClaims` traits defined in `jolt_claims`; the
-//! generated code references those traits through `::jolt_claims::*` (absolute
-//! paths), so the derives can be applied to structs in any crate that depends on
-//! `jolt-claims`.
+//! hand-written, where copies drift). They generate impls of the
+//! `OutputClaims` / `InputClaims` / `MapCells` traits defined in `jolt_claims`;
+//! the generated code references those traits through `::jolt_claims::*`
+//! (absolute paths), so the derives can be applied to structs in any crate that
+//! depends on `jolt-claims`.
 //!
 //! The claim struct is generic over an opening *cell*, instantiated at `F` (the
-//! serialized wire value) or `Vec<F>` (the verifier-derived opening point). Each
-//! derive emits the value resolver (`OutputClaims` / `InputClaims`) on the `F`
-//! form and per-field point accessors on the `Vec<F>` form, so one struct
-//! definition serves both forms with no `GetValue` / `GetPoint` cell trait
-//! indirection.
+//! serialized wire value), `Vec<F>` (the verifier-derived opening point), or
+//! any cell pair `__A`/`__B` mapped via `MapCells`. Each derive emits the value
+//! resolver (`OutputClaims` / `InputClaims`) on the `F` form and per-field
+//! point accessors on the `Vec<F>` form, and `#[derive(OutputClaims)]` also
+//! emits `MapCells` over any cell pair, so one struct definition serves every
+//! cell form with no `GetValue` / `GetPoint` cell trait indirection.
 //!
 //! ## `#[derive(OutputClaims)]`
 //!
 //! For a relation's *produced*-claim struct. Requires a struct-level
 //! `#[relation(RelationVariant)]` (the owning `JoltRelationId`) when the struct
-//! has leaf opening fields. Each field is either a leaf opening (annotated with
-//! `#[opening(..)]`) or a nested aggregate (no annotation; its type must also
-//! implement `OutputClaims`). An `Option<C>` leaf is a *conditional* opening: it
-//! contributes to `opening_values` / `canonical_order` and resolves by id only when
-//! `Some` (used for advice / committed-program openings that are present only in
-//! some proof configurations).
+//! has leaf opening fields. Every field must be a leaf opening annotated with
+//! `#[opening(..)]` (nested aggregates are rejected; aggregate carriers
+//! implement `OutputClaims` and `MapCells` by hand). An `Option<C>` leaf is a
+//! *conditional* opening: it contributes to `opening_values` /
+//! `canonical_order` and resolves by id only when `Some` (used for advice /
+//! committed-program openings that are present only in some proof
+//! configurations).
 //!
-//! A struct whose fields are all plain scalar cells additionally gets
-//! `from_shared_point` on the point cell: the constructor for a relation whose
-//! produced openings all open at one derived point.
+//! Also emits `MapCells<__A, __B, _>` over any cell pair `__A`/`__B`, visiting
+//! each cell in canonical order with its opening id while preserving `Vec`
+//! lengths and `Option` presence. A struct whose fields are all plain scalar
+//! cells additionally gets `from_shared_point` on the point cell: the
+//! constructor for a relation whose produced openings all open at one derived
+//! point.
 //!
 //! ## `#[derive(InputClaims)]`
 //!
@@ -43,7 +48,11 @@
 //! - `#[opening(VirtualVariant)]` — a virtual-polynomial opening.
 //! - `#[opening(VirtualVariant(Payload::PATH))]` — a payload-carrying virtual
 //!   variant, e.g. `#[opening(OpFlags(CircuitFlags::VirtualInstruction))]`. The
-//!   payload tokens are emitted verbatim, so they must resolve at the derive site.
+//!   payload tokens are emitted verbatim, so they must resolve at the derive
+//!   site. For `#[derive(OutputClaims)]`, fixed payloads are also evaluated in
+//!   an unbounded `impl ... for Carrier<()>` helper used by `MapCells<A, B>`,
+//!   so they must denote a fixed opening independent of the cell type `C`
+//!   (without relying on `JoltField` bounds on `Self`).
 //! - `#[opening(committed = CommittedVariant)]` — a committed opening.
 //! - `#[opening(trusted_advice)]` / `#[opening(untrusted_advice)]` — an advice
 //!   opening.
@@ -107,12 +116,14 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::{
-    parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields, GenericParam, Generics,
-    Ident, Path, Result, Type,
+    ext::IdentExt, parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields,
+    GenericParam, Generics, Ident, Path, Result, Type,
 };
 
 /// Owning relation comes from the struct-level `#[relation(..)]`.
@@ -148,6 +159,7 @@ pub fn derive_sumcheck_challenges(input: TokenStream) -> TokenStream {
 /// derives stay a single implementation instantiated per namespace.
 struct Namespace {
     opening_id: TokenStream2,
+    polynomial_id: TokenStream2,
     relation_id: TokenStream2,
     virtual_polynomial: TokenStream2,
     committed_polynomial: TokenStream2,
@@ -160,6 +172,7 @@ impl Namespace {
         let module = quote!(::jolt_claims::protocols::jolt);
         Self {
             opening_id: quote!(#module::JoltOpeningId),
+            polynomial_id: quote!(#module::JoltPolynomialId),
             relation_id: quote!(#module::JoltRelationId),
             virtual_polynomial: quote!(#module::JoltVirtualPolynomial),
             committed_polynomial: quote!(#module::JoltCommittedPolynomial),
@@ -172,6 +185,7 @@ impl Namespace {
         let module = quote!(::jolt_claims::protocols::field_inline);
         Self {
             opening_id: quote!(#module::FieldInlineOpeningId),
+            polynomial_id: quote!(#module::FieldInlinePolynomialId),
             relation_id: quote!(#module::FieldInlineRelationId),
             virtual_polynomial: quote!(#module::FieldInlineVirtualPolynomial),
             committed_polynomial: quote!(#module::FieldInlineCommittedPolynomial),
@@ -251,23 +265,31 @@ fn named_fields(data: &Data, span: Span) -> Result<Vec<Field>> {
 }
 
 /// A claim struct must have exactly one generic type parameter (the opening
-/// *cell*, conventionally `C`) and no lifetimes, consts, or where-clause: the
-/// derive instantiates it at `F` (value form) and `Vec<F>` (point form), so any
-/// other shape would make those instantiations ill-formed. Errors clearly rather
-/// than emitting a wrongly instantiated impl.
-fn ensure_single_cell_generic(generics: &Generics) -> Result<()> {
-    let type_params = generics
-        .params
-        .iter()
-        .filter(|param| matches!(param, GenericParam::Type(_)))
-        .count();
-    if generics.where_clause.is_some() || generics.params.len() != 1 || type_params != 1 {
-        return Err(Error::new_spanned(
+/// *cell*, conventionally `C`) and no lifetimes, consts, or where-clause.
+/// `#[derive(OutputClaims)]` additionally requires `C` to be unbounded because
+/// it instantiates the carrier at arbitrary cell types `__A` and `__B` for
+/// `MapCells`; `#[derive(InputClaims)]` only instantiates at `F: JoltField`
+/// and `Vec<F>`, so inline bounds on `C` remain accepted there.
+fn ensure_single_cell_generic(generics: &Generics, require_unbounded: bool) -> Result<()> {
+    match (
+        generics.where_clause.as_ref(),
+        generics.params.len(),
+        generics.params.first(),
+    ) {
+        (None, 1, Some(GenericParam::Type(type_param)))
+            if !require_unbounded || type_param.bounds.is_empty() =>
+        {
+            Ok(())
+        }
+        _ if require_unbounded => Err(Error::new_spanned(
             generics,
-            "OutputClaims/InputClaims require exactly one generic type parameter (the opening cell, e.g. `<C>`)",
-        ));
+            "OutputClaims requires exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+        )),
+        _ => Err(Error::new_spanned(
+            generics,
+            "InputClaims requires exactly one generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+        )),
     }
-    Ok(())
 }
 
 fn parse_struct_relation(attrs: &[Attribute]) -> Result<Option<Ident>> {
@@ -451,6 +473,7 @@ fn id_expr(
     index: Option<TokenStream2>,
 ) -> TokenStream2 {
     let opening_id = &ns.opening_id;
+    let polynomial_id = &ns.polynomial_id;
     let relation_id = &ns.relation_id;
     let virtual_polynomial = &ns.virtual_polynomial;
     let committed_polynomial = &ns.committed_polynomial;
@@ -467,7 +490,7 @@ fn id_expr(
                 (None, Some(payload)) => quote!(#virtual_polynomial::#variant(#payload)),
                 (None, None) => quote!(#virtual_polynomial::#variant),
             };
-            quote!(#opening_id::virtual_polynomial(#polynomial, #rel))
+            quote!(#opening_id::Polynomial { polynomial: #polynomial_id::Virtual(#polynomial), relation: #rel })
         }
         LeafKind::Committed(variant) => {
             let polynomial = if let Some(index) = index {
@@ -475,16 +498,25 @@ fn id_expr(
             } else {
                 quote!(#committed_polynomial::#variant)
             };
-            quote!(#opening_id::committed(#polynomial, #rel))
+            quote!(#opening_id::Polynomial { polynomial: #polynomial_id::Committed(#polynomial), relation: #rel })
         }
-        LeafKind::TrustedAdvice => quote!(#opening_id::trusted_advice(#rel)),
-        LeafKind::UntrustedAdvice => quote!(#opening_id::untrusted_advice(#rel)),
+        LeafKind::TrustedAdvice => quote!(#opening_id::TrustedAdvice { relation: #rel }),
+        LeafKind::UntrustedAdvice => quote!(#opening_id::UntrustedAdvice { relation: #rel }),
     }
+}
+
+fn non_colliding_ident(base: &str, avoid: &mut BTreeSet<String>) -> Ident {
+    let mut name = base.to_owned();
+    while avoid.contains(&name) {
+        name.push('_');
+    }
+    let _ = avoid.insert(name.clone());
+    Ident::new(&name, Span::mixed_site())
 }
 
 fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    ensure_single_cell_generic(&input.generics)?;
+    ensure_single_cell_generic(&input.generics, true)?;
     let namespace = parse_namespace(&input.attrs)?;
     let struct_relation = parse_struct_relation(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
@@ -499,10 +531,25 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     // `OutputClaims::opening_values` reconstructs the values from this order via
     // `resolve_output`, so the canonical order is single-sourced here.
     let mut order_chains = Vec::new();
+    let mut value_chains = Vec::new();
     let mut resolve_arms = Vec::new();
     let mut construct_fields = Vec::new();
+    // Field initializers for `MapCells`, in declaration order (struct literal
+    // fields evaluate in written order, so cells are visited canonically).
+    let mut map_fields = Vec::new();
+    // Fixed-opening ID impls on `::jolt_claims::__MapCellId<INDEX, #id_ty>`
+    // for `#name<()>` emitted directly at item scope (zero local trait, type
+    // parameter, or value names in payload scope, with `Self = #name<()>`).
+    let mut map_id_impls = Vec::new();
+    let mut avoid = BTreeSet::from([name.unraw().to_string()]);
+    let map_a = non_colliding_ident("__A", &mut avoid);
+    let map_b = non_colliding_ident("__B", &mut avoid);
+    let map_e = non_colliding_ident("__E", &mut avoid);
+    let map_f = non_colliding_ident("__jolt_map_f", &mut avoid);
+    let map_cell = non_colliding_ident("__jolt_map_cell", &mut avoid);
+    let map_index = non_colliding_ident("__jolt_map_index", &mut avoid);
 
-    for plan in &plans {
+    for (field_idx, plan) in plans.iter().enumerate() {
         let FieldPlan {
             ident,
             is_option,
@@ -512,10 +559,20 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         } = plan;
         if *is_many {
             let id = id_expr(&namespace, kind, relation, Some(quote!(index)));
+            let map_id = id_expr(&namespace, kind, relation, Some(quote!(#map_index)));
             order_chains.push(quote!(.chain(self.#ident.iter().enumerate().map(|(index, _)| #id))));
+            map_fields.push(quote! {
+                #ident: self
+                    .#ident
+                    .iter()
+                    .enumerate()
+                    .map(|(#map_index, #map_cell)| #map_f(&#map_id, #map_cell))
+                    .collect::<::core::result::Result<::std::vec::Vec<_>, #map_e>>()?,
+            });
+            value_chains.push(quote!(.chain(self.#ident.iter().copied())));
             resolve_arms.push(quote! {
-                for (index, __value) in self.#ident.iter().enumerate() {
-                    if *id == #id {
+                if let #id = *id {
+                    if let ::core::option::Option::Some(__value) = self.#ident.get(index) {
                         return ::core::option::Option::Some(*__value);
                     }
                 }
@@ -533,10 +590,28 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             });
         } else if *is_option {
             let id = id_expr(&namespace, kind, relation, None);
+            map_id_impls.push(quote! {
+                impl ::jolt_claims::__MapCellId<#field_idx, #id_ty> for #name<()> {
+                    fn id() -> #id_ty { #id }
+                }
+            });
             order_chains.push(quote!(.chain(self.#ident.as_ref().map(|_| #id))));
+            map_fields.push(quote! {
+                #ident: self
+                    .#ident
+                    .as_ref()
+                    .map(|#map_cell| {
+                        #map_f(
+                            &<#name<()> as ::jolt_claims::__MapCellId<#field_idx, #id_ty>>::id(),
+                            #map_cell,
+                        )
+                    })
+                    .transpose()?,
+            });
+            value_chains.push(quote!(.chain(self.#ident.iter().copied())));
             resolve_arms.push(quote! {
                 if let ::core::option::Option::Some(__value) = &self.#ident {
-                    if *id == #id {
+                    if *id == (#id) {
                         return ::core::option::Option::Some(*__value);
                     }
                 }
@@ -544,9 +619,21 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             construct_fields.push(quote!(#ident: resolve(&#id),));
         } else {
             let id = id_expr(&namespace, kind, relation, None);
+            map_id_impls.push(quote! {
+                impl ::jolt_claims::__MapCellId<#field_idx, #id_ty> for #name<()> {
+                    fn id() -> #id_ty { #id }
+                }
+            });
             order_chains.push(quote!(.chain(::core::iter::once(#id))));
+            map_fields.push(quote! {
+                #ident: #map_f(
+                    &<#name<()> as ::jolt_claims::__MapCellId<#field_idx, #id_ty>>::id(),
+                    &self.#ident,
+                )?,
+            });
+            value_chains.push(quote!(.chain(::core::iter::once(self.#ident))));
             resolve_arms.push(quote! {
-                if *id == #id {
+                if *id == (#id) {
                     return ::core::option::Option::Some(self.#ident);
                 }
             });
@@ -600,6 +687,16 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
                     .collect()
             }
 
+            // The same field walk as `canonical_order`, reading values: the
+            // trait default resolves every id through `resolve_output`, a
+            // linear scan per id that a verifier with `Vec` families pays
+            // quadratically.
+            fn opening_values(&self) -> ::std::vec::Vec<F> {
+                ::core::iter::empty::<F>()
+                    #(#value_chains)*
+                    .collect()
+            }
+
             fn resolve_output(
                 &self,
                 id: &#id_ty,
@@ -616,6 +713,33 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
                 })
             }
         }
+
+        #(#map_id_impls)*
+
+        const _: () = {
+            // Underscore-prefixed `fn` items silence `dead_code` without
+            // emitting lint attributes (safe under `#![forbid(dead_code)]`)
+            // and shadow ambient value-namespace imports (unit variants or
+            // constants) so the parameter/closure bindings below cannot
+            // trigger E0308/E0530. Fixed opening payloads already resolved
+            // in the zero-generic `::jolt_claims::__MapCellId` impls above.
+            fn #map_f() {}
+            fn #map_cell() {}
+            fn #map_index() {}
+
+            impl<#map_a, #map_b> ::jolt_claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
+                type Mapped = #name<#map_b>;
+
+                fn try_map_cells<#map_e>(
+                    &self,
+                    #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
+                ) -> ::core::result::Result<#name<#map_b>, #map_e> {
+                    ::core::result::Result::Ok(#name {
+                        #(#map_fields)*
+                    })
+                }
+            }
+        };
 
         impl<F: ::jolt_field::JoltField> #name<::std::vec::Vec<F>> {
             #from_shared_point
@@ -649,7 +773,7 @@ fn point_accessor(plan: &FieldPlan) -> TokenStream2 {
 
 fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    ensure_single_cell_generic(&input.generics)?;
+    ensure_single_cell_generic(&input.generics, false)?;
     let namespace = parse_namespace(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
     let plans = fields
@@ -675,8 +799,8 @@ fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
             let id = id_expr(&namespace, kind, relation, Some(quote!(index)));
             order_chains.push(quote!(.chain(self.#ident.iter().enumerate().map(|(index, _)| #id))));
             resolve_arms.push(quote! {
-                for (index, __value) in self.#ident.iter().enumerate() {
-                    if *id == #id {
+                if let #id = *id {
+                    if let ::core::option::Option::Some(__value) = self.#ident.get(index) {
                         return ::core::option::Option::Some(*__value);
                     }
                 }
@@ -694,7 +818,7 @@ fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
                 quote!(return ::core::option::Option::Some(self.#ident);)
             };
             resolve_arms.push(quote! {
-                if *id == #id {
+                if *id == (#id) {
                     #hit
                 }
             });
@@ -808,7 +932,7 @@ fn expand_challenges(input: DeriveInput) -> Result<TokenStream2> {
         field_idents.push(ident.clone());
         let id = quote!(#challenge_id_ty::from(#path));
         resolve_arms.push(quote! {
-            if *id == #id {
+            if *id == (#id) {
                 return ::core::option::Option::Some(self.#ident);
             }
         });

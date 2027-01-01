@@ -3,7 +3,10 @@
 pub mod analyze;
 #[cfg(feature = "field-inline")]
 pub mod field_inline;
+pub mod memory;
 mod program;
+
+pub use program::profile_output_dir;
 
 use std::io::Error as IoError;
 use std::path::PathBuf;

@@ -9,7 +9,7 @@
 //! plan schedules.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use akita_config::{policy_of, CommitmentConfig, TrustedScheduleCatalog};
 use akita_params::{
@@ -20,12 +20,11 @@ use akita_pcs::AkitaError;
 use akita_planner::emit::{GroupedGenerationRequest, PrecommittedProducer};
 use akita_planner::find_adapted_schedule;
 use akita_schedules::{ResolvedScheduleRow, ValidatedScheduleCatalog};
-use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FormatResult};
 
 use crate::configs::{AkitaChunkProfile, JoltDenseBounded, JoltDenseFull};
-use crate::one_hot_family::{with_one_hot_family, OneHotFamily, AKITA_ONE_HOT_K256};
+use jolt_akita_verifier::one_hot_family::{with_one_hot_family, OneHotFamily, AKITA_ONE_HOT_K256};
 
 const MAX_PROVISIONED_ROWS: usize = 128;
 
@@ -66,29 +65,20 @@ impl Error for GroupedScheduleError {
     }
 }
 
-/// Physical shape and admitted coefficient range of one dense commitment group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DenseGroupLayout {
-    Bounded { num_vars: usize },
-    FullWidth { num_vars: usize },
-}
+pub use jolt_akita_verifier::schedule_registry::{DenseGroupLayout, GroupedScheduleParams};
 
-impl DenseGroupLayout {
-    fn producer(
-        self,
-        bounded: &ValidatedScheduleCatalog,
-        full_width: &ValidatedScheduleCatalog,
-    ) -> Result<PrecommittedProducer, AkitaError> {
-        match self {
-            Self::Bounded { num_vars } => producer::<JoltDenseBounded>(&dense_group_profile(
-                bounded,
-                PolynomialGroupLayout::new(num_vars, 1),
-            )?),
-            Self::FullWidth { num_vars } => producer::<JoltDenseFull>(&dense_group_profile(
-                full_width,
-                PolynomialGroupLayout::new(num_vars, 1),
-            )?),
-        }
+fn dense_producer(
+    layout: DenseGroupLayout,
+    bounded: &ValidatedScheduleCatalog,
+    full_width: &ValidatedScheduleCatalog,
+) -> Result<PrecommittedProducer, AkitaError> {
+    match layout {
+        DenseGroupLayout::Bounded { num_vars } => producer::<JoltDenseBounded>(
+            &dense_group_profile(bounded, PolynomialGroupLayout::new(num_vars, 1))?,
+        ),
+        DenseGroupLayout::FullWidth { num_vars } => producer::<JoltDenseFull>(
+            &dense_group_profile(full_width, PolynomialGroupLayout::new(num_vars, 1))?,
+        ),
     }
 }
 
@@ -98,53 +88,71 @@ fn producer<Cfg: CommitmentConfig>(
     PrecommittedProducer::try_new(*profile, Cfg::committed_source_contract()?)
 }
 
-/// Public inputs needed to construct this setup's grouped schedules.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GroupedScheduleParams {
-    untrusted_physical_arity: Option<usize>,
-    trusted_physical_arity: Option<usize>,
-    #[serde(default)]
-    mandatory_dense_layouts: Vec<DenseGroupLayout>,
-    final_group: PolynomialGroupLayout,
+pub trait GroupedSchedulePlanner {
+    /// Keep just this final group's base and planned rows. Every additional
+    /// group could require extra setup-prefix commitments in a merged key.
+    fn catalog_for_shape(
+        &self,
+        dense_catalog: &ValidatedScheduleCatalog,
+        full_dense_catalog: &ValidatedScheduleCatalog,
+        one_hot_catalog: &ValidatedScheduleCatalog,
+        one_hot_k: usize,
+        profile: AkitaChunkProfile,
+    ) -> Result<ValidatedScheduleCatalog, GroupedScheduleError>;
+
+    /// Provision and audit the exact grouped rows before constructing backend matrices.
+    /// Used by preprocessing and the offline grouped-schedule diagnostic.
+    fn extend_catalog(
+        &self,
+        dense_catalog: &ValidatedScheduleCatalog,
+        full_dense_catalog: &ValidatedScheduleCatalog,
+        one_hot_catalog: &ValidatedScheduleCatalog,
+        one_hot_k: usize,
+        profile: AkitaChunkProfile,
+    ) -> Result<ValidatedScheduleCatalog, GroupedScheduleError>;
 }
 
-impl GroupedScheduleParams {
-    pub fn new(
-        untrusted_physical_num_vars: Option<usize>,
-        trusted_physical_num_vars: Option<usize>,
-        mandatory_dense_layouts: Vec<DenseGroupLayout>,
-        final_group: PolynomialGroupLayout,
-    ) -> Self {
-        Self {
-            untrusted_physical_arity: untrusted_physical_num_vars,
-            trusted_physical_arity: trusted_physical_num_vars,
-            mandatory_dense_layouts,
-            final_group,
-        }
+impl GroupedSchedulePlanner for GroupedScheduleParams {
+    fn catalog_for_shape(
+        &self,
+        dense_catalog: &ValidatedScheduleCatalog,
+        full_dense_catalog: &ValidatedScheduleCatalog,
+        one_hot_catalog: &ValidatedScheduleCatalog,
+        one_hot_k: usize,
+        profile: AkitaChunkProfile,
+    ) -> Result<ValidatedScheduleCatalog, GroupedScheduleError> {
+        let family = OneHotFamily::from_parts(one_hot_k, profile)?;
+        let _ = scalar_guide(one_hot_catalog, one_hot_k, self.final_group())?;
+        let scoped = with_one_hot_family!(family, |Cfg| {
+            one_hot_catalog.validate_binding(
+                Cfg::schedule_family_name(),
+                &policy_of::<Cfg>(profile.witness_cfg()),
+                Cfg::ring_challenge_config,
+            )?;
+            let rows = one_hot_catalog
+                .rows()
+                .filter(|row| row.profiles().final_group.group == self.final_group())
+                .map(|row| (row.profiles().clone(), row.schedule().clone()))
+                .collect::<Vec<_>>();
+            ValidatedScheduleCatalog::try_new(
+                Cfg::schedule_family_name(),
+                rows,
+                one_hot_catalog.policy(),
+                Cfg::ring_challenge_config,
+            )
+        })?;
+        self.extend_catalog(
+            dense_catalog,
+            full_dense_catalog,
+            &scoped,
+            one_hot_k,
+            profile,
+        )
     }
 
-    pub(crate) fn full_width_arities(&self) -> impl Iterator<Item = usize> + '_ {
-        self.mandatory_dense_layouts
-            .iter()
-            .filter_map(|layout| match layout {
-                DenseGroupLayout::FullWidth { num_vars } => Some(*num_vars),
-                DenseGroupLayout::Bounded { .. } => None,
-            })
-    }
-
-    pub(crate) fn final_group(&self) -> PolynomialGroupLayout {
-        self.final_group
-    }
-
-    /// Provision and audit the exact grouped rows before constructing backend
-    /// matrices. The result holds only rows for this final group: its scalar
-    /// guide row, grouped rows `one_hot_catalog` already holds, and the newly
-    /// planned ones. Rows for other final groups would only widen the setup's
-    /// capacity and the setup-prefix commitments it stores; a setup admitting
-    /// several trace shapes merges each shape's catalog instead.
+    /// Provision and audit the exact grouped rows before constructing backend matrices.
     /// Used by preprocessing and the offline grouped-schedule diagnostic.
-    pub fn extend_catalog(
+    fn extend_catalog(
         &self,
         dense_catalog: &ValidatedScheduleCatalog,
         full_dense_catalog: &ValidatedScheduleCatalog,
@@ -154,28 +162,12 @@ impl GroupedScheduleParams {
     ) -> Result<ValidatedScheduleCatalog, GroupedScheduleError> {
         let family = OneHotFamily::from_parts(one_hot_k, profile)?;
         family.validate_num_vars(
-            self.final_group.num_vars(),
-            self.final_group.num_polynomials(),
+            self.final_group().num_vars(),
+            self.final_group().num_polynomials(),
         )?;
         with_one_hot_family!(family, |Cfg| {
-            let scoped = one_hot_catalog
-                .rows()
-                .filter(|row| row.profiles().final_group.group == self.final_group)
-                .map(|row| (row.profiles().clone(), row.schedule().clone()))
-                .collect::<Vec<_>>();
-            // Without a row for this final group, provisioning reports the
-            // missing guide against the full catalog.
-            let scoped = if scoped.is_empty() {
-                one_hot_catalog.clone()
-            } else {
-                ValidatedScheduleCatalog::try_new(
-                    Cfg::schedule_family_name(),
-                    scoped,
-                    one_hot_catalog.policy(),
-                    Cfg::ring_challenge_config,
-                )?
-            };
-            let catalog = TrustedScheduleCatalog::<Cfg>::new(scoped, profile.witness_cfg())?;
+            let catalog =
+                TrustedScheduleCatalog::<Cfg>::new(one_hot_catalog.clone(), profile.witness_cfg())?;
             let rows = provision_groups_for_config::<Cfg>(
                 dense_catalog,
                 full_dense_catalog,
@@ -230,8 +222,7 @@ pub fn extend_catalog<Cfg: CommitmentConfig>(
     )
 }
 
-/// One one-hot catalog holding every row of `catalogs`, each row once, so a
-/// single verifier setup can admit every shape those catalogs were built for.
+/// Merge one-hot catalogs in canonical order, including each row once.
 pub(crate) fn union_one_hot_catalogs(
     one_hot_k: usize,
     profile: AkitaChunkProfile,
@@ -248,7 +239,7 @@ pub(crate) fn union_one_hot_catalogs(
         let first = decoded.first().ok_or_else(|| {
             AkitaError::InvalidSetup("a catalog union needs at least one catalog".to_owned())
         })?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let rows = decoded
             .iter()
             .flat_map(|catalog| catalog.catalog().rows())
@@ -265,8 +256,7 @@ pub(crate) fn union_one_hot_catalogs(
     })
 }
 
-/// Whether every row of the one-hot catalog `rows` is also a row of
-/// `catalog`.
+/// Check that the merged catalog includes every row available to the prover.
 pub(crate) fn one_hot_catalog_covers(
     one_hot_k: usize,
     profile: AkitaChunkProfile,
@@ -282,7 +272,7 @@ pub(crate) fn one_hot_catalog_covers(
                         .catalog()
                         .rows()
                         .map(|row| row.selection().row_digest)
-                        .collect::<std::collections::HashSet<_>>()
+                        .collect::<HashSet<_>>()
                 },
             )
         };
@@ -301,20 +291,25 @@ fn plan_row<Cfg: CommitmentConfig>(
         return Ok(None);
     }
     let main_row = base.resolve_key(&ScheduleLookupKey::single(key.final_group))?;
-    let full_width_producers = producers
+    let mut full_width_positions = producers
         .iter()
-        .filter(|producer| {
-            !producer
+        .enumerate()
+        .filter_map(|(index, producer)| {
+            (!producer
                 .source_contract()
                 .decomposition()
-                .has_bounded_committed_source()
-        })
-        .count();
-    if full_width_producers > 1 || (full_width_producers == 1 && producers.len() > 4) {
-        return Err(AkitaError::UnsupportedSchedule(
-            "full-width batches support one field increment and at most three bounded groups"
-                .to_owned(),
-        ));
+                .has_bounded_committed_source())
+            .then_some(index)
+        });
+    if let Some(field_index) = full_width_positions.next() {
+        // With advice and a committed program the suffix is field, bytecode, image, fused.
+        let committed_field_suffix = field_index <= 2 && producers.len() - field_index == 4;
+        if full_width_positions.next().is_some() || (producers.len() > 4 && !committed_field_suffix)
+        {
+            return Err(AkitaError::UnsupportedSchedule(
+                "unsupported group order or count for a full-width field increment".to_owned(),
+            ));
+        }
     }
     let schedule = find_adapted_schedule(
         main_row,
@@ -420,6 +415,26 @@ impl AdvicePrecommitLayouts {
 pub const FIXTURE_TRUSTED_ADVICE_GROUP: PolynomialGroupLayout = PolynomialGroupLayout::new(14, 1);
 pub const FIXTURE_K16_FINAL_NUM_VARS: (usize, usize) = (22, 26);
 
+fn scalar_guide(
+    catalog: &ValidatedScheduleCatalog,
+    one_hot_k: usize,
+    final_group: PolynomialGroupLayout,
+) -> Result<&ResolvedScheduleRow, AkitaError> {
+    catalog
+        .resolve_key(&ScheduleLookupKey::single(final_group))
+        .map_err(|error| {
+            let guidance = if one_hot_k == AKITA_ONE_HOT_K256 {
+                "; shipped K=256 trace catalogs cover fixture and benchmark shapes only; use K=16 for production traces or supply a catalog containing the exact K=256 shape"
+            } else {
+                ""
+            };
+            AkitaError::InvalidSetup(format!(
+                "one-hot K={} final shape (num_vars={}, num_polys={}) is outside the admitted catalog{guidance}: {error}",
+                one_hot_k, final_group.num_vars(), final_group.num_polynomials(),
+            ))
+        })
+}
+
 fn provision_groups_for_config<Cfg: CommitmentConfig>(
     dense_catalog: &ValidatedScheduleCatalog,
     full_dense_catalog: &ValidatedScheduleCatalog,
@@ -427,7 +442,7 @@ fn provision_groups_for_config<Cfg: CommitmentConfig>(
     params: &GroupedScheduleParams,
     one_hot_k: usize,
 ) -> Result<RegisteredRows, GroupedScheduleError> {
-    let final_group = params.final_group;
+    let final_group = params.final_group();
     akita_config::validate_config_policy::<JoltDenseBounded>(dense_catalog.policy().witness_chunk)?;
     dense_catalog.validate_binding(
         JoltDenseBounded::schedule_family_name(),
@@ -450,7 +465,7 @@ fn provision_groups_for_config<Cfg: CommitmentConfig>(
     let mandatory = params
         .mandatory_dense_layouts
         .iter()
-        .map(|layout| layout.producer(dense_catalog, full_dense_catalog))
+        .map(|layout| dense_producer(*layout, dense_catalog, full_dense_catalog))
         .collect::<Result<Vec<_>, _>>()?;
     let mut combinations = layouts
         .precommit_combinations(dense_catalog)?
@@ -469,19 +484,7 @@ fn provision_groups_for_config<Cfg: CommitmentConfig>(
             combinations.push(mandatory);
         }
     }
-    let main_row = one_hot_catalog
-        .resolve_key(&ScheduleLookupKey::single(final_group))
-        .map_err(|error| {
-            let guidance = if one_hot_k == AKITA_ONE_HOT_K256 {
-                "; shipped K=256 trace catalogs cover fixture and benchmark shapes only; use K=16 for production traces or supply a catalog containing the exact K=256 shape"
-            } else {
-                ""
-            };
-            AkitaError::InvalidSetup(format!(
-                "one-hot K={} final shape (num_vars={}, num_polys={}) is outside the admitted catalog{guidance}: {error}",
-                one_hot_k, final_group.num_vars(), final_group.num_polynomials(),
-            ))
-        })?;
+    let main_row = scalar_guide(one_hot_catalog.catalog(), one_hot_k, final_group)?;
     let chunking = one_hot_catalog.policy().witness_chunk;
     let profile = AkitaChunkProfile::new(chunking.num_chunks, chunking.num_activated_levels);
     if profile == AkitaChunkProfile::default()
@@ -513,8 +516,8 @@ pub fn provision_groups_for_k(
 ) -> Result<RegisteredRows, GroupedScheduleError> {
     let family = OneHotFamily::from_parts(one_hot_k, AkitaChunkProfile::new(1, 0))?;
     family.validate_num_vars(
-        params.final_group.num_vars(),
-        params.final_group.num_polynomials(),
+        params.final_group().num_vars(),
+        params.final_group().num_polynomials(),
     )?;
     with_one_hot_family!(family, |Cfg| {
         let catalog = TrustedScheduleCatalog::<Cfg>::new(
@@ -575,7 +578,8 @@ mod tests {
                 .collect();
             let row = admitted
                 .resolve_key(&ScheduleLookupKey {
-                    final_group: params.final_group,
+                    root_accumulated_setup_prefix_len: 0,
+                    final_group: params.final_group(),
                     precommitteds,
                 })
                 .unwrap();
@@ -592,11 +596,48 @@ mod tests {
         let artifacts = AkitaScheduleArtifacts::shared_from_default_directory(profile);
         let dense = artifacts.dense_catalog().unwrap();
         let full_dense = artifacts.full_dense_catalog().unwrap();
+        let mut catalog = artifacts
+            .one_hot_catalog_for_profile(AKITA_ONE_HOT_K16, profile)
+            .unwrap();
+        for arity in [20, 22] {
+            let params = GroupedScheduleParams::new(
+                None,
+                Some(14),
+                Vec::new(),
+                PolynomialGroupLayout::singleton(arity),
+            );
+            let extended = params
+                .extend_catalog(&dense, &full_dense, &catalog, AKITA_ONE_HOT_K16, profile)
+                .unwrap();
+            for row in catalog.rows() {
+                let key = ScheduleLookupKey {
+                    root_accumulated_setup_prefix_len: row
+                        .schedule()
+                        .root_accumulated_setup_prefix_len,
+                    final_group: row.profiles().final_group.group,
+                    precommitteds: row.profiles().precommitteds.clone(),
+                };
+                assert_eq!(
+                    extended.resolve_key(&key).unwrap().selection(),
+                    row.selection(),
+                );
+            }
+            catalog = extended;
+        }
+    }
+
+    #[test]
+    fn merged_catalog_preserves_schedule_selections_for_each_shape() {
+        let profile = AkitaChunkProfile::new(8, 2);
+        let artifacts = AkitaScheduleArtifacts::shared_from_default_directory(profile);
+        let dense = artifacts.dense_catalog().unwrap();
+        let full_dense = artifacts.full_dense_catalog().unwrap();
         let base = artifacts
             .one_hot_catalog_for_profile(AKITA_ONE_HOT_K16, profile)
             .unwrap();
         let resolves_same = |catalog: &ValidatedScheduleCatalog, row: &ResolvedScheduleRow| {
             let key = ScheduleLookupKey {
+                root_accumulated_setup_prefix_len: row.schedule().root_accumulated_setup_prefix_len,
                 final_group: row.profiles().final_group.group,
                 precommitteds: row.profiles().precommitteds.clone(),
             };
@@ -610,22 +651,19 @@ mod tests {
                 PolynomialGroupLayout::singleton(arity),
             );
             let extended = params
-                .extend_catalog(&dense, &full_dense, &base, AKITA_ONE_HOT_K16, profile)
+                .catalog_for_shape(&dense, &full_dense, &base, AKITA_ONE_HOT_K16, profile)
                 .unwrap();
-            // An extension keeps every base selection for its own final group
-            // and holds no row for any other final group.
             assert!(extended
                 .rows()
-                .all(|row| row.profiles().final_group.group == params.final_group));
+                .all(|row| row.profiles().final_group.group == params.final_group()));
             for row in base
                 .rows()
-                .filter(|row| row.profiles().final_group.group == params.final_group)
+                .filter(|row| row.profiles().final_group.group == params.final_group())
             {
                 assert!(resolves_same(&extended, row));
             }
             extended
         });
-        // The union of per-shape extensions keeps every selection of each.
         let bytes = extended
             .iter()
             .map(|catalog| catalog.to_artifact_bytes().unwrap())
@@ -692,6 +730,7 @@ mod tests {
                             .extend_catalog(&dense, &full_dense, &base, AKITA_ONE_HOT_K16, profile)
                             .unwrap();
                         let key = ScheduleLookupKey {
+                            root_accumulated_setup_prefix_len: 0,
                             final_group: PolynomialGroupLayout::new(final_num_vars, num_polys),
                             precommitteds: [untrusted, trusted]
                                 .into_iter()
@@ -753,6 +792,7 @@ mod tests {
                             precommitteds.push(full_producer);
                         }
                         let key = ScheduleLookupKey {
+                            root_accumulated_setup_prefix_len: 0,
                             final_group: PolynomialGroupLayout::new(final_num_vars, 1),
                             precommitteds,
                         };

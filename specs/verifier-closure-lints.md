@@ -17,6 +17,10 @@
 > `indexing_slicing` and `#![forbid(unsafe_code)]`. The closure is now **20 crates**, and
 > **15** of them carry `#![forbid(unsafe_code)]`.
 
+> **Addendum:** `jolt-akita-verifier` carries the same crate-root lint set as
+> `jolt-akita`. CI checks its normal dependency graph with and without default
+> features to keep prover code and entropy out of the verifier crate.
+
 ## Summary
 
 `jolt-verifier` is the protocol-defining crate and consumes untrusted proof bytes; in WASM and embedded deployments a panic is a denial of service. The workspace lints already deny `panic!`/`unwrap`/`expect`/`todo!`/`unimplemented!` and undocumented unsafe, but leave the remaining panic and UB sources unconstrained: slice indexing (`a[i]`), `unreachable!`, silently wrapping release-mode arithmetic, and `unsafe` itself. This spec adds mechanically enforced, per-crate lint discipline over the verifier's runtime crate set, and fixes or explicitly justifies every existing violation. Survey (2026-07-26, clippy 1.95, lib targets only):
@@ -28,7 +32,7 @@
 | jolt-claims | 105 | 0 | 0 | 317 |
 | jolt-field | 92 | 3 | 0 | 95 |
 | jolt-verifier | 42 | 2 | 0 | 73 |
-| jolt-blindfold | 41 | 0 | 0 | 67 |
+| jolt-zk | 41 | 0 | 0 | 67 |
 | jolt-openings | 40 | 0 | 0 | 58 |
 | jolt-hyperkzg | 32 | 0 | 0 | 36 |
 | jolt-r1cs | 28 | 0 | 0 | 59 |
@@ -117,7 +121,7 @@ Implementation slices, each leaving clippy green in both feature modes:
 
 1. Attributes on all 19 crates + fix the 33 tier-1 violations + `forbid(unsafe_code)` on the 15 clean crates.
 2. Unsafe assessment in jolt-crypto, jolt-dory, jolt-poly, jolt-lookup-tables (remove or document; benchmark where hot).
-3. `indexing_slicing` per crate, smallest first: jolt-riscv, common, jolt-akita, jolt-sumcheck, jolt-program, jolt-dory, jolt-transcript, jolt-crypto, jolt-r1cs, jolt-hyperkzg, jolt-openings, jolt-blindfold, jolt-verifier.
+3. `indexing_slicing` per crate, smallest first: jolt-riscv, common, jolt-akita, jolt-sumcheck, jolt-program, jolt-dory, jolt-transcript, jolt-crypto, jolt-r1cs, jolt-hyperkzg, jolt-openings, jolt-zk, jolt-verifier.
 4. Verifier numeric discipline: `arithmetic_side_effects` + `as_conversions` + `integer_division` (139 sites) + `clippy.toml` disallow lists.
 
 Slices 3–4 may split into follow-up PRs if the diff outgrows review; the attribute in a crate lands in the same commit as that crate's fixes, never before.

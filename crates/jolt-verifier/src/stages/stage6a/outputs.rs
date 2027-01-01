@@ -24,7 +24,7 @@ use super::bytecode_read_raf::BytecodeReadRafAddressPhase;
 /// `intermediate` then `val_stages`, then booleanity's `intermediate`) is the
 /// canonical Fiat-Shamir order.
 ///
-/// The bytecode read-RAF member's wire set extends its output `Expr` with the
+/// The bytecode read-RAF member's wire set extends its output expression with the
 /// committed-program-only staged `BytecodeValClaim` openings (see its
 /// `wire_output_openings` override), so the generated output-shape
 /// count/validator cover the val-stage presence and count.

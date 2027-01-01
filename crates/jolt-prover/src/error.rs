@@ -5,6 +5,8 @@ use jolt_openings::OpeningsError;
 use jolt_program::preprocess::PreprocessingError as ProgramPreprocessingError;
 use jolt_sumcheck::SumcheckError;
 use jolt_verifier::VerifierError;
+#[cfg(feature = "zk")]
+use jolt_zk::ProverError as BlindFoldProverError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -61,12 +63,28 @@ pub enum ProverError<F: JoltField> {
     #[error("unsupported: {reason}")]
     Unsupported { reason: &'static str },
 
-    /// The trace's last row is not a jump. Padding no-ops follow the last
-    /// row, and only a jump's next-PC constraint is waived for a no-op
-    /// successor, so any other final row (a taken self-branch, or the row
-    /// before a trap that emitted none) makes the honest witness fail R1CS.
-    #[error("trace does not end in a jump; only a jump to itself terminates a provable trace")]
-    TraceDoesNotEndInJump,
+    /// An explicit [`MemoryBudget`](crate::MemoryBudget) is below the
+    /// `required` total its checks reserve
+    /// ([`MemoryBudget::reserve`](crate::MemoryBudget::reserve)), such as the
+    /// optimized prover's known eager allocations
+    /// ([`MemoryBudget::check_known_eager`](crate::MemoryBudget::check_known_eager)),
+    /// raised after tracing and before proving.
+    #[error("memory budget of {budget} bytes is below the {required} bytes its checks reserve")]
+    MemoryBudgetExceeded { budget: usize, required: usize },
+
+    /// The bytes a [`MemoryBudget`](crate::MemoryBudget)'s checks reserve
+    /// exceed `usize::MAX`, so no budget covers them
+    /// ([`MemoryBudget::reserve`](crate::MemoryBudget::reserve)).
+    #[error("the reservation exceeds usize::MAX bytes, so the memory budget of {budget} bytes cannot cover it")]
+    MemoryReservationOverflow { budget: usize },
+
+    /// The trace is empty or its last row is not a halt (`jolt.success` or
+    /// EBREAK). The last row's successor is a padding no-op, or is absent when
+    /// the trace fills its domain (the shift boundary treats it as a no-op),
+    /// and only a halt may precede padding: the R1CS rejects any other final
+    /// row, so the honest witness would fail.
+    #[error("trace is empty or does not end at a halt (jolt.success or ebreak)")]
+    TraceDoesNotEndInHalt,
 
     /// A cross-stage carry or kernel contract the prover itself must uphold
     /// was violated — a prover bug, never a capability gap, so never worth
@@ -78,15 +96,16 @@ pub enum ProverError<F: JoltField> {
     /// itself.
     #[cfg(feature = "zk")]
     #[error(transparent)]
-    BlindFold(#[from] jolt_blindfold::ProverError<F>),
+    BlindFold(#[from] BlindFoldProverError<F>),
 }
 
-/// Route the typed kernel seam's extraction/self-check failures through
-/// [`ProverError::Kernel`] — [`KernelError`] already wraps
-/// [`SumcheckKernelError`] transparently, so a dedicated variant would surface
-/// the same failure under two names depending on path.
+/// A sumcheck failure keeps its [`ProverError::Sumcheck`] variant whether
+/// the engine or a kernel produced it. Other failures keep their kernel error.
 impl<F: JoltField> From<SumcheckKernelError<F>> for ProverError<F> {
     fn from(error: SumcheckKernelError<F>) -> Self {
-        Self::Kernel(error.into())
+        match error {
+            SumcheckKernelError::Sumcheck(error) => Self::Sumcheck(error),
+            other => Self::Kernel(other.into()),
+        }
     }
 }

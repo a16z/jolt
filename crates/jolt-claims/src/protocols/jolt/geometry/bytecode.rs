@@ -6,15 +6,15 @@ use jolt_riscv::{
     JoltInstructionRow, CIRCUIT_FLAGS, NUM_CIRCUIT_FLAGS,
 };
 
-use rayon::prelude::*;
-
-use crate::{challenge, derived, opening};
+use crate::{challenge, derived, opening, FactoredExpr};
 
 use super::super::{
     BytecodeReadRafChallenge, BytecodeReadRafPublic, JoltCommittedPolynomial, JoltExpr,
-    JoltOpeningId, JoltRelationId, JoltVirtualPolynomial,
+    JoltFactoredExpr, JoltOpeningId, JoltRelationId, JoltVirtualPolynomial,
 };
-use super::claim_reductions::bytecode::NUM_BYTECODE_VAL_STAGES;
+use super::claim_reductions::bytecode::{
+    bytecode_val_stage_opening, CommittedBytecodeProfile, NUM_BYTECODE_VAL_STAGES,
+};
 use super::dimensions::PointGeometryError;
 use super::error::require_len;
 use super::instruction::{imm, instruction_raf_flag, lookup_table_flag, unexpanded_pc};
@@ -33,7 +33,7 @@ use super::spartan::{pc_shift, unexpanded_pc_shift};
 pub const BYTECODE_STAGE_GAMMA_COUNTS: [usize; 5] = [
     // Stage 1: UnexpandedPC, Imm, then one per circuit flag (all Spartan outer).
     2 + NUM_CIRCUIT_FLAGS,
-    // Stage 2: the Jump, Branch, WriteLookupOutputToRD, and VirtualInstruction
+    // Stage 2: the IsNoop, Branch, WriteLookupOutputToRD, and VirtualInstruction
     // product-virtualization flags.
     4,
     // Stage 3: Imm (instruction input), UnexpandedPC (shift), the five
@@ -80,6 +80,49 @@ impl BytecodeReadRafDimensions {
     }
 }
 
+/// `challenge^exponent` as an expression leaf: the constant one, the
+/// challenge itself, or the derived [`BytecodeReadRafPublic::ChallengePow`]
+/// public for higher powers, so a fold over many powers stays one factor per
+/// term instead of `exponent` repeated challenge factors.
+pub(crate) fn challenge_pow_expr<F: Ring>(
+    id: BytecodeReadRafChallenge,
+    exponent: usize,
+) -> JoltExpr<F> {
+    match exponent {
+        0 => JoltExpr::one(),
+        1 => challenge(id),
+        _ => derived(BytecodeReadRafPublic::ChallengePow {
+            challenge: id,
+            exponent,
+        }),
+    }
+}
+
+/// `γ^exponent` for the read-RAF batching challenge.
+fn gamma_power_expr<F: Ring>(exponent: usize) -> JoltExpr<F> {
+    challenge_pow_expr(BytecodeReadRafChallenge::Gamma, exponent)
+}
+
+/// The value behind [`BytecodeReadRafPublic::ChallengePow`].
+pub fn challenge_pow<F: Ring>(value: F, exponent: usize) -> F {
+    super::claim_reductions::hamming_weight::gamma_pow(value, exponent)
+}
+
+/// One past the largest exponent the read-RAF expressions raise each
+/// challenge to, for `num_val_stages` val stages: the verifier registers the
+/// [`BytecodeReadRafPublic::ChallengePow`] publics `2..bound` per challenge.
+pub fn challenge_power_bounds(num_val_stages: usize) -> [(BytecodeReadRafChallenge, usize); 6] {
+    let [stage1, stage2, stage3, stage4, stage5] = BYTECODE_STAGE_GAMMA_COUNTS;
+    [
+        (BytecodeReadRafChallenge::Gamma, num_val_stages + 3),
+        (BytecodeReadRafChallenge::Stage1Gamma, stage1),
+        (BytecodeReadRafChallenge::Stage2Gamma, stage2),
+        (BytecodeReadRafChallenge::Stage3Gamma, stage3),
+        (BytecodeReadRafChallenge::Stage4Gamma, stage4),
+        (BytecodeReadRafChallenge::Stage5Gamma, stage5),
+    ]
+}
+
 /// The staged input fold shared by the bytecode read-RAF monolith and its
 /// address phase: the five base staged claims at `γ^0..4`, then one raw claim
 /// per `extra_stage_claims` entry at the following powers (the lattice
@@ -89,68 +132,78 @@ pub(crate) fn read_raf_address_input_fold<F>(extra_stage_claims: Vec<JoltExpr<F>
 where
     F: Ring,
 {
-    let gamma = challenge(BytecodeReadRafChallenge::Gamma);
     let base_stages = BYTECODE_STAGE_GAMMA_COUNTS.len();
     let num_val_stages = base_stages + extra_stage_claims.len();
 
-    let mut fold = gamma.clone().pow(num_val_stages + 2)
+    let mut fold = gamma_power_expr(num_val_stages + 2)
         + stage1_claim()
-        + gamma.clone() * stage2_claim()
-        + gamma.clone().pow(2) * stage3_claim()
-        + gamma.clone().pow(3) * stage4_claim()
-        + gamma.clone().pow(4) * stage5_claim::<F>();
+        + gamma_power_expr(1) * stage2_claim()
+        + gamma_power_expr(2) * stage3_claim()
+        + gamma_power_expr(3) * stage4_claim()
+        + gamma_power_expr(4) * stage5_claim::<F>();
     for (index, claim) in extra_stage_claims.into_iter().enumerate() {
-        fold = fold + gamma.clone().pow(base_stages + index) * claim;
+        fold = fold + gamma_power_expr(base_stages + index) * claim;
     }
-    fold + gamma.clone().pow(num_val_stages) * opening(pc_spartan_outer())
-        + gamma.pow(num_val_stages + 1) * opening(pc_shift())
+    fold + gamma_power_expr(num_val_stages) * opening(pc_spartan_outer())
+        + gamma_power_expr(num_val_stages + 1) * opening(pc_shift())
 }
 
+/// The cycle output `(Σ_t c_t) · ∏_i ra_i` with public weights `c_t`: the
+/// γ-weighted stage values, the two PC RAFs and the entry term. The RA
+/// product is one factor list, so a masked lowering computes it once rather
+/// than once per weight.
 pub(crate) fn read_raf_cycle_output<F>(
     dimensions: BytecodeReadRafDimensions,
     num_val_stages: usize,
-) -> JoltExpr<F>
+) -> JoltFactoredExpr<F>
 where
     F: Ring,
 {
-    let gamma = challenge(BytecodeReadRafChallenge::Gamma);
     let mut output_coeff = JoltExpr::zero();
     for stage in 0..num_val_stages {
         output_coeff = output_coeff
-            + gamma.clone().pow(stage) * derived(BytecodeReadRafPublic::StageValue(stage));
+            + gamma_power_expr(stage) * derived(BytecodeReadRafPublic::StageValue(stage));
     }
     output_coeff = output_coeff
-        + gamma.clone().pow(num_val_stages) * derived(BytecodeReadRafPublic::SpartanOuterRaf)
-        + gamma.clone().pow(num_val_stages + 1) * derived(BytecodeReadRafPublic::SpartanShiftRaf)
-        + gamma.pow(num_val_stages + 2) * derived(BytecodeReadRafPublic::Entry);
+        + gamma_power_expr(num_val_stages) * derived(BytecodeReadRafPublic::SpartanOuterRaf)
+        + gamma_power_expr(num_val_stages + 1) * derived(BytecodeReadRafPublic::SpartanShiftRaf)
+        + gamma_power_expr(num_val_stages + 2) * derived(BytecodeReadRafPublic::Entry);
 
-    output_coeff * bytecode_ra_product(dimensions)
+    bytecode_ra_term(dimensions, output_coeff, [])
 }
 
 pub(crate) fn read_raf_cycle_output_committed<F>(
     dimensions: BytecodeReadRafDimensions,
     num_val_stages: usize,
-) -> JoltExpr<F>
+) -> JoltFactoredExpr<F>
 where
     F: Ring,
 {
-    let gamma = challenge(BytecodeReadRafChallenge::Gamma);
+    let output = read_raf_committed_stage_terms(dimensions, num_val_stages);
+    let raf_coeff = gamma_power_expr(num_val_stages)
+        * derived(BytecodeReadRafPublic::SpartanOuterRaf)
+        + gamma_power_expr(num_val_stages + 1) * derived(BytecodeReadRafPublic::SpartanShiftRaf)
+        + gamma_power_expr(num_val_stages + 2) * derived(BytecodeReadRafPublic::Entry);
+
+    output + bytecode_ra_term(dimensions, raf_coeff, [])
+}
+
+fn read_raf_committed_stage_terms<F: Ring>(
+    dimensions: BytecodeReadRafDimensions,
+    num_val_stages: usize,
+) -> JoltFactoredExpr<F> {
     // The staged Val factor multiplies after the RA product so the lowered
     // R1CS auxiliary chain matches core's `[ra..., val_stage]` factor order.
-    let mut output = JoltExpr::zero();
+    let mut output = FactoredExpr::zero();
     for stage in 0..num_val_stages {
         output = output
-            + gamma.clone().pow(stage)
-                * derived(BytecodeReadRafPublic::StageCycleEq(stage))
-                * bytecode_ra_product(dimensions)
-                * opening(super::claim_reductions::bytecode::bytecode_val_stage_opening(stage));
+            + bytecode_ra_term(
+                dimensions,
+                gamma_power_expr(stage) * derived(BytecodeReadRafPublic::StageCycleEq(stage)),
+                [opening(bytecode_val_stage_opening(stage))],
+            );
     }
-    let raf_coeff = gamma.clone().pow(num_val_stages)
-        * derived(BytecodeReadRafPublic::SpartanOuterRaf)
-        + gamma.clone().pow(num_val_stages + 1) * derived(BytecodeReadRafPublic::SpartanShiftRaf)
-        + gamma.pow(num_val_stages + 2) * derived(BytecodeReadRafPublic::Entry);
-
-    output + raf_coeff * bytecode_ra_product(dimensions)
+    output
 }
 
 /// Fused-inc consumer stages appended after the five base flag stages in
@@ -161,11 +214,8 @@ where
 /// `FusedInc·Store = RamInc` and `FusedInc·(1−Store) = RdInc`).
 pub const LATTICE_FUSED_INC_STAGES: usize = 4;
 
-/// The read-raf relation's val-stage count (one cycle point / cycle-eq public
-/// per stage): the five base flag stages, plus (akita) the four fused-inc
-/// consumer stages. Distinct from [`NUM_BYTECODE_VAL_STAGES`], the staged
-/// `BytecodeValClaim` *wire* count — the fused stages resolve through the
-/// store wire and its complement, adding no wires.
+/// Ordinary cycle bindings: five base stages and, for Akita, four fused-increment
+/// consumers. Committed Akita with field registers appends two more cycle bindings.
 #[cfg(not(feature = "akita"))]
 pub const READ_RAF_CYCLE_STAGES: usize = BYTECODE_STAGE_GAMMA_COUNTS.len();
 #[cfg(feature = "akita")]
@@ -184,78 +234,92 @@ pub fn fused_inc_read_raf_opening() -> JoltOpeningId {
 /// Lattice full-mode cycle output: the base five stage values ride the RA
 /// product as usual; the four fused-inc stages additionally carry the
 /// `FusedInc` opening as a cycle factor (degree +1 over the base relation).
-pub(crate) fn read_raf_cycle_output_lattice<F>(dimensions: BytecodeReadRafDimensions) -> JoltExpr<F>
+pub(crate) fn read_raf_cycle_output_lattice<F>(
+    dimensions: BytecodeReadRafDimensions,
+) -> JoltFactoredExpr<F>
 where
     F: Ring,
 {
-    let gamma = challenge(BytecodeReadRafChallenge::Gamma);
     let base_stages = BYTECODE_STAGE_GAMMA_COUNTS.len();
     let num_val_stages = base_stages + LATTICE_FUSED_INC_STAGES;
     let mut base_coeff = JoltExpr::zero();
     for stage in 0..base_stages {
         base_coeff = base_coeff
-            + gamma.clone().pow(stage) * derived(BytecodeReadRafPublic::StageValue(stage));
+            + gamma_power_expr(stage) * derived(BytecodeReadRafPublic::StageValue(stage));
     }
     base_coeff = base_coeff
-        + gamma.clone().pow(num_val_stages) * derived(BytecodeReadRafPublic::SpartanOuterRaf)
-        + gamma.clone().pow(num_val_stages + 1) * derived(BytecodeReadRafPublic::SpartanShiftRaf)
-        + gamma.clone().pow(num_val_stages + 2) * derived(BytecodeReadRafPublic::Entry);
+        + gamma_power_expr(num_val_stages) * derived(BytecodeReadRafPublic::SpartanOuterRaf)
+        + gamma_power_expr(num_val_stages + 1) * derived(BytecodeReadRafPublic::SpartanShiftRaf)
+        + gamma_power_expr(num_val_stages + 2) * derived(BytecodeReadRafPublic::Entry);
 
     let mut fused_coeff = JoltExpr::zero();
     for stage in base_stages..num_val_stages {
         fused_coeff = fused_coeff
-            + gamma.clone().pow(stage) * derived(BytecodeReadRafPublic::StageValue(stage));
+            + gamma_power_expr(stage) * derived(BytecodeReadRafPublic::StageValue(stage));
     }
 
-    (base_coeff + fused_coeff * opening(fused_inc_read_raf_opening()))
-        * bytecode_ra_product(dimensions)
+    bytecode_ra_term(
+        dimensions,
+        base_coeff + fused_coeff * opening(fused_inc_read_raf_opening()),
+        [],
+    )
 }
 
-/// Lattice committed-mode cycle output: the base five stages fold their staged
-/// `BytecodeValClaim` openings; the four fused stages reuse the staged *store*
-/// val (index [`BYTECODE_STAGE_GAMMA_COUNTS`]`.len()`) — directly for the two
-/// RAM legs, complemented (`1 − store`) for the two register legs — so the
-/// staged-val wire set is unchanged from the store-claim design.
+/// The fused RAM and register stages share the store wire and its complement.
+/// The field-register profile appends the read-write and value wires, each
+/// multiplied by the cycle equality for its own opening.
 pub(crate) fn read_raf_cycle_output_committed_lattice<F>(
     dimensions: BytecodeReadRafDimensions,
-) -> JoltExpr<F>
+) -> JoltFactoredExpr<F>
 where
     F: Ring,
 {
-    let gamma = challenge(BytecodeReadRafChallenge::Gamma);
     let base_stages = BYTECODE_STAGE_GAMMA_COUNTS.len();
     let num_val_stages = base_stages + LATTICE_FUSED_INC_STAGES;
-    let ra_product = bytecode_ra_product(dimensions);
     let fused = opening(fused_inc_read_raf_opening());
-    let store = opening(super::claim_reductions::bytecode::bytecode_val_stage_opening(base_stages));
+    let store = opening(bytecode_val_stage_opening(base_stages));
 
-    let mut output = JoltExpr::zero();
-    for stage in 0..base_stages {
-        output = output
-            + gamma.clone().pow(stage)
-                * derived(BytecodeReadRafPublic::StageCycleEq(stage))
-                * ra_product.clone()
-                * opening(super::claim_reductions::bytecode::bytecode_val_stage_opening(stage));
-    }
-    let store_pair = gamma.clone().pow(base_stages)
+    let mut output = read_raf_committed_stage_terms(dimensions, base_stages);
+    let store_pair = gamma_power_expr(base_stages)
         * derived(BytecodeReadRafPublic::StageCycleEq(base_stages))
-        + gamma.clone().pow(base_stages + 1)
+        + gamma_power_expr(base_stages + 1)
             * derived(BytecodeReadRafPublic::StageCycleEq(base_stages + 1));
-    let notstore_pair = gamma.clone().pow(base_stages + 2)
+    let notstore_pair = gamma_power_expr(base_stages + 2)
         * derived(BytecodeReadRafPublic::StageCycleEq(base_stages + 2))
-        + gamma.clone().pow(base_stages + 3)
+        + gamma_power_expr(base_stages + 3)
             * derived(BytecodeReadRafPublic::StageCycleEq(base_stages + 3));
-    output = output
-        + store_pair * ra_product.clone() * fused.clone() * store.clone()
-        + notstore_pair.clone() * ra_product.clone() * fused.clone()
-        - notstore_pair * ra_product.clone() * fused * store;
+    let fused_weight = store_pair * store.clone() + notstore_pair.clone() - notstore_pair * store;
+    let mut fused_factors: Vec<_> = (0..dimensions.num_committed_ra_polys())
+        .map(|i| opening(bytecode_ra(i)))
+        .collect();
+    fused_factors.push(fused);
+    fused_factors.push(fused_weight);
+    output = output + FactoredExpr::product(fused_factors);
 
-    let raf_coeff = gamma.clone().pow(num_val_stages)
+    for (index, &stage) in CommittedBytecodeProfile::ACTIVE
+        .extra_cycle_stages
+        .iter()
+        .enumerate()
+    {
+        output = output
+            + bytecode_ra_term(
+                dimensions,
+                gamma_power_expr(stage)
+                    * derived(BytecodeReadRafPublic::StageCycleEq(
+                        READ_RAF_CYCLE_STAGES + index,
+                    )),
+                [opening(bytecode_val_stage_opening(
+                    CommittedBytecodeProfile::wire(index),
+                ))],
+            );
+    }
+
+    let raf_coeff = gamma_power_expr(num_val_stages)
         * derived(BytecodeReadRafPublic::SpartanOuterRaf)
-        + gamma.clone().pow(num_val_stages + 1) * derived(BytecodeReadRafPublic::SpartanShiftRaf)
-        + gamma.pow(num_val_stages + 2) * derived(BytecodeReadRafPublic::Entry);
+        + gamma_power_expr(num_val_stages + 1) * derived(BytecodeReadRafPublic::SpartanShiftRaf)
+        + gamma_power_expr(num_val_stages + 2) * derived(BytecodeReadRafPublic::Entry);
 
-    output + raf_coeff * ra_product
+    output + bytecode_ra_term(dimensions, raf_coeff, [])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,7 +349,9 @@ impl<F: JoltField> BytecodeReadRafPublicValues<F> {
     pub fn value(&self, id: BytecodeReadRafPublic) -> Option<F> {
         match id {
             BytecodeReadRafPublic::StageValue(index) => self.stage_values.get(index).copied(),
-            BytecodeReadRafPublic::StageCycleEq(_) => None,
+            BytecodeReadRafPublic::StageCycleEq(_) | BytecodeReadRafPublic::ChallengePow { .. } => {
+                None
+            }
             BytecodeReadRafPublic::SpartanOuterRaf => Some(self.spartan_outer_raf),
             BytecodeReadRafPublic::SpartanShiftRaf => Some(self.spartan_shift_raf),
             BytecodeReadRafPublic::Entry => Some(self.entry),
@@ -293,27 +359,32 @@ impl<F: JoltField> BytecodeReadRafPublicValues<F> {
     }
 }
 
-/// Committed-program read-RAF publics: the bytecode table is not available,
-/// so only the table-independent factors are computed. The per-stage Val
-/// factors are openings; their cycle-eq coefficients are public. One cycle eq
-/// per relation stage — five in base mode, nine in lattice mode (the four
-/// fused-inc consumer stages follow the base five).
+/// Table-independent read-RAF factors. The stage equalities follow the ordinary
+/// bindings and then any additional bindings selected by protocol composition.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BytecodeReadRafCommittedPublicValues<F: JoltField> {
+pub struct BytecodeReadRafCommittedPublicValues<F: JoltField, const EXTRA: usize> {
     pub stage_cycle_eqs: [F; READ_RAF_CYCLE_STAGES],
+    extra_cycle_eqs: [F; EXTRA],
     pub spartan_outer_raf: F,
     pub spartan_shift_raf: F,
     pub entry: F,
 }
 
-impl<F: JoltField> BytecodeReadRafCommittedPublicValues<F> {
+impl<F: JoltField, const EXTRA: usize> BytecodeReadRafCommittedPublicValues<F, EXTRA> {
     /// Returns `None` for full-mode publics (`StageValue`) and out-of-range
     /// stage indices so a wrong-mode formula fails loudly at the source
     /// instead of evaluating with a silently zeroed term.
     pub fn value(&self, id: BytecodeReadRafPublic) -> Option<F> {
         match id {
-            BytecodeReadRafPublic::StageValue(_) => None,
-            BytecodeReadRafPublic::StageCycleEq(index) => self.stage_cycle_eqs.get(index).copied(),
+            BytecodeReadRafPublic::StageValue(_) | BytecodeReadRafPublic::ChallengePow { .. } => {
+                None
+            }
+            BytecodeReadRafPublic::StageCycleEq(index) => self
+                .stage_cycle_eqs
+                .iter()
+                .chain(&self.extra_cycle_eqs)
+                .nth(index)
+                .copied(),
             BytecodeReadRafPublic::SpartanOuterRaf => Some(self.spartan_outer_raf),
             BytecodeReadRafPublic::SpartanShiftRaf => Some(self.spartan_shift_raf),
             BytecodeReadRafPublic::Entry => Some(self.entry),
@@ -321,24 +392,36 @@ impl<F: JoltField> BytecodeReadRafCommittedPublicValues<F> {
     }
 }
 
-pub struct BytecodeReadRafCommittedEvaluationInputs<'a, F> {
+pub struct BytecodeReadRafCommittedEvaluationInputs<'a, F, const EXTRA: usize> {
     pub r_address: &'a [F],
     pub r_cycle: &'a [F],
     /// One cycle point per relation stage (five base, nine lattice — the four
     /// fused-inc consumer points follow the base five).
     pub stage_cycle_points: [&'a [F]; READ_RAF_CYCLE_STAGES],
+    pub extra_cycle_points: [&'a [F]; EXTRA],
     pub entry_bytecode_index: usize,
 }
 
-pub fn read_raf_committed_public_values<F>(
-    inputs: BytecodeReadRafCommittedEvaluationInputs<'_, F>,
-) -> BytecodeReadRafCommittedPublicValues<F>
+pub fn read_raf_committed_public_values<F, const EXTRA: usize>(
+    inputs: BytecodeReadRafCommittedEvaluationInputs<'_, F, EXTRA>,
+) -> Result<BytecodeReadRafCommittedPublicValues<F, EXTRA>, PointGeometryError>
 where
     F: JoltField,
 {
-    let stage_cycle_eqs = inputs
+    for point in inputs
         .stage_cycle_points
-        .map(|stage_cycle_point| EqPolynomial::<F>::mle(stage_cycle_point, inputs.r_cycle));
+        .iter()
+        .chain(&inputs.extra_cycle_points)
+    {
+        if point.len() != inputs.r_cycle.len() {
+            return Err(PointGeometryError::OpeningPointLengthMismatch {
+                expected: inputs.r_cycle.len(),
+                got: point.len(),
+            });
+        }
+    }
+    let cycle_eq = |point: &[F]| EqPolynomial::<F>::mle(point, inputs.r_cycle);
+    let stage_cycle_eqs = inputs.stage_cycle_points.map(cycle_eq);
     let (spartan_outer_raf, spartan_shift_raf, entry) = read_raf_raf_entry_publics(
         inputs.r_address,
         inputs.r_cycle,
@@ -347,12 +430,13 @@ where
         inputs.entry_bytecode_index,
     );
 
-    BytecodeReadRafCommittedPublicValues {
+    Ok(BytecodeReadRafCommittedPublicValues {
+        extra_cycle_eqs: inputs.extra_cycle_points.map(cycle_eq),
         stage_cycle_eqs,
         spartan_outer_raf,
         spartan_shift_raf,
         entry,
-    }
+    })
 }
 
 /// Table-independent read-RAF publics shared by the full and committed
@@ -427,6 +511,12 @@ where
     }
 }
 
+impl<F: JoltField> BytecodeReadRafRegisterEqEvals<F> {
+    fn weighted_read_write(&self, gammas: &[F]) -> [Vec<F>; 3] {
+        std::array::from_fn(|i| self.read_write.iter().map(|eq| *eq * gammas[i]).collect())
+    }
+}
+
 /// Every bytecode row's staged values: the five gamma-folded stages, plus
 /// (lattice) the store circuit flag as the sixth staged value, folded like
 /// the others by the read-raf consumers.
@@ -440,81 +530,20 @@ where
         inputs.register_read_write_point,
         inputs.register_val_evaluation_point,
     );
+    let weighted_read_write = register_eq.weighted_read_write(inputs.stage4_gammas);
+    let gammas = stage_gammas(&inputs);
     inputs
         .bytecode
         .iter()
         .map(|instruction| {
             read_raf_row_values::<F>(
                 instruction,
-                &register_eq.read_write,
+                &weighted_read_write,
                 &register_eq.val_evaluation,
-                inputs.stage1_gammas,
-                inputs.stage2_gammas,
-                inputs.stage3_gammas,
-                inputs.stage4_gammas,
-                inputs.stage5_gammas,
+                &gammas,
             )
         })
         .collect()
-}
-
-/// Fold staged bytecode values without allocating a row-value matrix. Large
-/// tables use Rayon; small tables run serially. Field addition makes the result
-/// independent of chunk scheduling.
-pub fn read_raf_fold_stage_values<F: JoltField>(
-    inputs: BytecodeReadRafStageValueInputs<'_, F>,
-    address_eq_evals: &[F],
-) -> Result<[F; NUM_BYTECODE_VAL_STAGES], PointGeometryError> {
-    if inputs.bytecode.len() != address_eq_evals.len() {
-        return Err(PointGeometryError::EvaluationDomainLengthMismatch {
-            expected: inputs.bytecode.len(),
-            got: address_eq_evals.len(),
-        });
-    }
-    let register_eq = read_raf_register_eq_evals(
-        inputs.register_read_write_point,
-        inputs.register_val_evaluation_point,
-    );
-    let fold_rows = |rows: &[JoltInstructionRow], weights: &[F]| {
-        let mut sums = [F::zero(); NUM_BYTECODE_VAL_STAGES];
-        for (instruction, weight) in rows.iter().zip(weights) {
-            let values = read_raf_row_values::<F>(
-                instruction,
-                &register_eq.read_write,
-                &register_eq.val_evaluation,
-                inputs.stage1_gammas,
-                inputs.stage2_gammas,
-                inputs.stage3_gammas,
-                inputs.stage4_gammas,
-                inputs.stage5_gammas,
-            );
-            for (sum, value) in sums.iter_mut().zip(values) {
-                *sum += value * *weight;
-            }
-        }
-        sums
-    };
-    const PARALLEL_MIN_ROWS: usize = 1 << 15;
-    const CHUNK_ROWS: usize = 1 << 12;
-    let folded = if inputs.bytecode.len() < PARALLEL_MIN_ROWS {
-        fold_rows(inputs.bytecode, address_eq_evals)
-    } else {
-        inputs
-            .bytecode
-            .par_chunks(CHUNK_ROWS)
-            .zip(address_eq_evals.par_chunks(CHUNK_ROWS))
-            .map(|(rows, weights)| fold_rows(rows, weights))
-            .reduce(
-                || [F::zero(); NUM_BYTECODE_VAL_STAGES],
-                |mut left, right| {
-                    for (sum, value) in left.iter_mut().zip(right) {
-                        *sum += value;
-                    }
-                    left
-                },
-            )
-    };
-    Ok(folded)
 }
 
 pub fn read_raf_public_values<F>(
@@ -537,31 +566,23 @@ where
         });
     }
 
-    let register_eq = read_raf_register_eq_evals(
-        inputs.register_read_write_point,
-        inputs.register_val_evaluation_point,
-    );
     let address_eq_evals = EqPolynomial::<F>::evals(inputs.r_address, None);
-
+    let folded = read_raf_fold_stage_values(
+        BytecodeReadRafStageValueInputs {
+            bytecode: inputs.bytecode,
+            register_read_write_point: inputs.register_read_write_point,
+            register_val_evaluation_point: inputs.register_val_evaluation_point,
+            stage1_gammas: inputs.stage1_gammas,
+            stage2_gammas: inputs.stage2_gammas,
+            stage3_gammas: inputs.stage3_gammas,
+            stage4_gammas: inputs.stage4_gammas,
+            stage5_gammas: inputs.stage5_gammas,
+        },
+        &address_eq_evals,
+    )?;
     // The base monolith publics carry the five gamma'd stages only; the
-    // lattice sixth (store) row value never flows through this path, so the
-    // zip below is deliberately driven by the five-slot accumulator.
-    let mut stage_values = [F::zero(); 5];
-    for (instruction, eq_address) in inputs.bytecode.iter().zip(address_eq_evals) {
-        let row_values = read_raf_row_values::<F>(
-            instruction,
-            &register_eq.read_write,
-            &register_eq.val_evaluation,
-            inputs.stage1_gammas,
-            inputs.stage2_gammas,
-            inputs.stage3_gammas,
-            inputs.stage4_gammas,
-            inputs.stage5_gammas,
-        );
-        for (stage_value, row_value) in stage_values.iter_mut().zip(row_values) {
-            *stage_value += row_value * eq_address;
-        }
-    }
+    // lattice sixth (store) staged value never flows through this path.
+    let mut stage_values: [F; 5] = std::array::from_fn(|stage| folded[stage]);
 
     let stage_cycle_eqs = inputs
         .stage_cycle_points
@@ -588,91 +609,158 @@ where
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Each gamma slice corresponds to one protocol subexpression."
-)]
-fn read_raf_row_values<F>(
+/// Indices into [`BYTECODE_STAGE_GAMMA_COUNTS`] of the stages whose gamma
+/// terms [`read_raf_flag_terms`] reports.
+const STAGE1: usize = 0;
+const STAGE2: usize = 1;
+const STAGE3: usize = 2;
+const STAGE5: usize = 4;
+
+/// Decode one row's flags, report each gamma they select as `(stage, index)`,
+/// and return its store flag.
+///
+/// With `γ_s` the stage-`s` gamma powers and each sum over the indices
+/// reported for that stage, a row's stage values are
+/// - stage 1: `address + γ_1[1]·imm + Σ γ_1[k]`,
+/// - stage 2: `Σ γ_2[k]`,
+/// - stage 3: `imm + γ_3[1]·address + Σ γ_3[k]`,
+/// - stage 4: the stage-4-weighted read-write register eq at `rd`, `rs1`, `rs2`,
+/// - stage 5: `eq_val(rd) + Σ γ_5[k]`,
+///
+/// plus (lattice) the store flag. Everything this reports depends only on the
+/// row's [`JoltInstructionRow::flag_class`].
+fn read_raf_flag_terms(
     instruction: &JoltInstructionRow,
-    register_read_write_eq: &[F],
-    register_val_evaluation_eq: &[F],
-    stage1_gammas: &[F],
-    stage2_gammas: &[F],
-    stage3_gammas: &[F],
-    stage4_gammas: &[F],
-    stage5_gammas: &[F],
-) -> [F; NUM_BYTECODE_VAL_STAGES]
-where
-    F: JoltField,
-{
+    mut gamma: impl FnMut(usize, usize),
+) -> bool {
     let decoded = JoltInstruction::from(*instruction);
     let circuit_flags = decoded.circuit_flags();
     let instruction_flags = decoded.instruction_flags();
 
-    let mut stage1 = F::from_u64(instruction.address as u64);
-    stage1 += stage1_gammas[1].mul_i128(instruction.operands.imm);
     for (index, flag) in CIRCUIT_FLAGS.into_iter().enumerate() {
         if circuit_flags[flag] {
-            stage1 += stage1_gammas[index + 2];
+            gamma(STAGE1, index + 2);
+        }
+    }
+    for (selected, index) in [
+        (instruction_flags[InstructionFlags::IsNoop], 0),
+        (instruction_flags[InstructionFlags::Branch], 1),
+        (circuit_flags[CircuitFlags::WriteLookupOutputToRD], 2),
+        (circuit_flags[CircuitFlags::VirtualInstruction], 3),
+    ] {
+        if selected {
+            gamma(STAGE2, index);
+        }
+    }
+    for (selected, index) in [
+        (
+            instruction_flags[InstructionFlags::LeftOperandIsRs1Value],
+            2,
+        ),
+        (instruction_flags[InstructionFlags::LeftOperandIsPC], 3),
+        (
+            instruction_flags[InstructionFlags::RightOperandIsRs2Value],
+            4,
+        ),
+        (instruction_flags[InstructionFlags::RightOperandIsImm], 5),
+        (instruction_flags[InstructionFlags::IsNoop], 6),
+        (
+            instruction_flags[InstructionFlags::RightOperandIsRdWriteValue],
+            7,
+        ),
+        (circuit_flags[CircuitFlags::VirtualInstruction], 8),
+        (circuit_flags[CircuitFlags::IsFirstInSequence], 9),
+    ] {
+        if selected {
+            gamma(STAGE3, index);
+        }
+    }
+    if !circuit_flags.is_interleaved_operands() {
+        gamma(STAGE5, 1);
+    }
+    if let Some(table) = InstructionLookupTable::<XLEN>::lookup_table(&decoded) {
+        gamma(STAGE5, 2 + table.index());
+    }
+    circuit_flags[CircuitFlags::Store]
+}
+
+/// Dense indices for the distinct [`JoltInstructionRow::flag_class`]es of a
+/// bytecode table, in first-seen order.
+struct FlagClasses {
+    slots: Vec<usize>,
+    count: usize,
+}
+
+impl FlagClasses {
+    fn new() -> Self {
+        Self {
+            slots: vec![0; JoltInstructionRow::FLAG_CLASS_KEYS],
+            count: 0,
         }
     }
 
-    let mut stage2 = F::zero();
-    if circuit_flags[CircuitFlags::Jump] {
-        stage2 += stage2_gammas[0];
+    /// The index of `key`'s class, and whether this call created it; `None`
+    /// for a key outside the table.
+    #[inline(always)]
+    fn index(&mut self, key: u32) -> Option<(usize, bool)> {
+        let slot = self.slots.get_mut(key as usize)?;
+        if *slot != 0 {
+            return Some((*slot - 1, false));
+        }
+        let class = self.count;
+        self.count += 1;
+        *slot = class + 1;
+        Some((class, true))
     }
-    if instruction_flags[InstructionFlags::Branch] {
-        stage2 += stage2_gammas[1];
-    }
-    if circuit_flags[CircuitFlags::WriteLookupOutputToRD] {
-        stage2 += stage2_gammas[2];
-    }
-    if circuit_flags[CircuitFlags::VirtualInstruction] {
-        stage2 += stage2_gammas[3];
-    }
+}
 
-    let mut stage3 = F::from_i128(instruction.operands.imm);
-    stage3 += stage3_gammas[1].mul_u64(instruction.address as u64);
-    if instruction_flags[InstructionFlags::LeftOperandIsRs1Value] {
-        stage3 += stage3_gammas[2];
-    }
-    if instruction_flags[InstructionFlags::LeftOperandIsPC] {
-        stage3 += stage3_gammas[3];
-    }
-    if instruction_flags[InstructionFlags::RightOperandIsRs2Value] {
-        stage3 += stage3_gammas[4];
-    }
-    if instruction_flags[InstructionFlags::RightOperandIsImm] {
-        stage3 += stage3_gammas[5];
-    }
-    if instruction_flags[InstructionFlags::IsNoop] {
-        stage3 += stage3_gammas[6];
-    }
-    if instruction_flags[InstructionFlags::RightOperandIsRdWriteValue] {
-        stage3 += stage3_gammas[7];
-    }
-    if circuit_flags[CircuitFlags::VirtualInstruction] {
-        stage3 += stage3_gammas[8];
-    }
-    if circuit_flags[CircuitFlags::IsFirstInSequence] {
-        stage3 += stage3_gammas[9];
-    }
-
+fn read_raf_row_values<F>(
+    instruction: &JoltInstructionRow,
+    register_read_write_eq: &[Vec<F>; 3],
+    register_val_evaluation_eq: &[F],
+    gammas: &[&[F]; 5],
+) -> [F; NUM_BYTECODE_VAL_STAGES]
+where
+    F: JoltField,
+{
+    let mut sums = [F::zero(); 5];
+    let is_store = read_raf_flag_terms(instruction, |stage, index| {
+        sums[stage] += gammas[stage][index];
+    });
     let operands = instruction.integer_operands();
-    let stage4 = register_eq(operands.rd, register_read_write_eq) * stage4_gammas[0]
-        + register_eq(operands.rs1, register_read_write_eq) * stage4_gammas[1]
-        + register_eq(operands.rs2, register_read_write_eq) * stage4_gammas[2];
+    assemble_stage_values(
+        F::from_u64(instruction.address as u64),
+        F::from_i128(instruction.operands.imm),
+        sums,
+        gammas,
+        register_eq(operands.rd, &register_read_write_eq[0])
+            + register_eq(operands.rs1, &register_read_write_eq[1])
+            + register_eq(operands.rs2, &register_read_write_eq[2]),
+        register_eq(operands.rd, register_val_evaluation_eq),
+        F::from_u64(u64::from(is_store)),
+    )
+}
 
-    let mut stage5 = register_eq(operands.rd, register_val_evaluation_eq);
-    if !circuit_flags.is_interleaved_operands() {
-        stage5 += stage5_gammas[1];
-    }
-    if let Some(table) = InstructionLookupTable::<XLEN>::lookup_table(&decoded) {
-        stage5 += stage5_gammas[2 + table.index()];
-    }
+/// The staged values from an address, immediate, and per-stage gamma sums,
+/// the stage-4 register term, the stage-5 `rd` value-evaluation term, and the
+/// store flag: one row's, or their `address_eq`-weighted sums over rows.
+fn assemble_stage_values<F: JoltField>(
+    address: F,
+    imm: F,
+    gamma_sums: [F; 5],
+    gammas: &[&[F]; 5],
+    stage4: F,
+    stage5_register: F,
+    store: F,
+) -> [F; NUM_BYTECODE_VAL_STAGES] {
+    let stage1 = address + gammas[STAGE1][1] * imm + gamma_sums[STAGE1];
+    let stage2 = gamma_sums[STAGE2];
+    let stage3 = imm + gammas[STAGE3][1] * address + gamma_sums[STAGE3];
+    let stage5 = stage5_register + gamma_sums[STAGE5];
 
     #[cfg(not(feature = "akita"))]
     {
+        let _ = store;
         [stage1, stage2, stage3, stage4, stage5]
     }
     // The lattice sixth stage: the store circuit flag as a raw staged value
@@ -680,9 +768,110 @@ where
     // `eq(r_address)` like the five gamma'd stages by the read-raf consumers.
     #[cfg(feature = "akita")]
     {
-        let store = F::from_u64(u64::from(circuit_flags[CircuitFlags::Store]));
         [stage1, stage2, stage3, stage4, stage5, store]
     }
+}
+
+/// The per-stage gamma slices, with stage 4's register weights folded in
+/// separately.
+fn stage_gammas<'a, F>(inputs: &BytecodeReadRafStageValueInputs<'a, F>) -> [&'a [F]; 5] {
+    [
+        inputs.stage1_gammas,
+        inputs.stage2_gammas,
+        inputs.stage3_gammas,
+        &[],
+        inputs.stage5_gammas,
+    ]
+}
+
+/// `Σ_r address_eq[r] · stage_values(r)` over the bytecode rows, folded
+/// column-first: each row adds its eq weight into one bucket per selected
+/// gamma and per register operand, and the buckets meet the gammas once. This
+/// equals summing [`read_raf_stage_values`] weighted by `address_eq`, with
+/// additions per row instead of one field multiplication per stage.
+///
+/// # Errors
+///
+/// Rejects an `address_eq` whose length differs from the bytecode table's,
+/// and a row whose flag class is not below
+/// [`JoltInstructionRow::FLAG_CLASS_KEYS`].
+pub fn read_raf_fold_stage_values<F>(
+    inputs: BytecodeReadRafStageValueInputs<'_, F>,
+    address_eq: &[F],
+) -> Result<[F; NUM_BYTECODE_VAL_STAGES], PointGeometryError>
+where
+    F: JoltField,
+{
+    if inputs.bytecode.len() != address_eq.len() {
+        return Err(PointGeometryError::EvaluationDomainLengthMismatch {
+            expected: inputs.bytecode.len(),
+            got: address_eq.len(),
+        });
+    }
+    let register_eq = read_raf_register_eq_evals(
+        inputs.register_read_write_point,
+        inputs.register_val_evaluation_point,
+    );
+    let registers = register_eq.read_write.len();
+    let mut gamma_buckets: [Vec<F>; 5] =
+        std::array::from_fn(|stage| vec![F::zero(); BYTECODE_STAGE_GAMMA_COUNTS[stage]]);
+    let mut register_buckets: [Vec<F>; 3] = std::array::from_fn(|_| vec![F::zero(); registers]);
+    let mut store = F::zero();
+    let rows = inputs.bytecode.len();
+    let mut addresses = Vec::with_capacity(rows);
+    let mut imms = Vec::with_capacity(rows);
+    let mut classes = FlagClasses::new();
+    let mut class_weights: Vec<F> = Vec::new();
+    let mut class_rows: Vec<&JoltInstructionRow> = Vec::new();
+    for (instruction, &eq) in inputs.bytecode.iter().zip(address_eq) {
+        let key = instruction.flag_class();
+        let Some((class, created)) = classes.index(key) else {
+            return Err(PointGeometryError::FlagClassOutOfRange {
+                key,
+                bound: JoltInstructionRow::FLAG_CLASS_KEYS,
+            });
+        };
+        if created {
+            class_weights.push(F::zero());
+            class_rows.push(instruction);
+        }
+        class_weights[class] += eq;
+        let operands = instruction.integer_operands();
+        for (bucket, register) in
+            register_buckets
+                .iter_mut()
+                .zip([operands.rd, operands.rs1, operands.rs2])
+        {
+            if let Some(slot) = register.and_then(|register| bucket.get_mut(register as usize)) {
+                *slot += eq;
+            }
+        }
+        addresses.push(F::from_u64(instruction.address as u64));
+        imms.push(F::from_i128(instruction.operands.imm));
+    }
+    for (instruction, &weight) in class_rows.iter().zip(&class_weights) {
+        if read_raf_flag_terms(instruction, |stage, index| {
+            gamma_buckets[stage][index] += weight;
+        }) {
+            store += weight;
+        }
+    }
+    let eq = address_eq;
+    let gammas = stage_gammas(&inputs);
+    let weighted_read_write = register_eq.weighted_read_write(inputs.stage4_gammas);
+    Ok(assemble_stage_values(
+        F::dot_product(&addresses, eq),
+        F::dot_product(&imms, eq),
+        std::array::from_fn(|stage| F::dot_product(gammas[stage], &gamma_buckets[stage])),
+        &gammas,
+        weighted_read_write
+            .iter()
+            .zip(&register_buckets)
+            .map(|(weights, bucket)| F::dot_product(weights, bucket))
+            .fold(F::zero(), |sum, term| sum + term),
+        F::dot_product(&register_eq.val_evaluation, &register_buckets[0]),
+        store,
+    ))
 }
 
 fn register_eq<F: JoltField>(register: Option<u8>, eq: &[F]) -> F {
@@ -715,7 +904,9 @@ where
         opening(unexpanded_pc_spartan_outer()) + beta.clone() * opening(imm_spartan_outer());
 
     for (i, flag) in CIRCUIT_FLAGS.into_iter().enumerate() {
-        claim = claim + beta.clone().pow(i + 2) * opening(op_flag_spartan_outer(flag));
+        claim = claim
+            + challenge_pow_expr(BytecodeReadRafChallenge::Stage1Gamma, i + 2)
+                * opening(op_flag_spartan_outer(flag));
     }
 
     claim
@@ -727,10 +918,12 @@ where
 {
     let beta = challenge(BytecodeReadRafChallenge::Stage2Gamma);
 
-    opening(op_flag_product(CircuitFlags::Jump))
+    opening(instruction_flag_product(InstructionFlags::IsNoop))
         + beta.clone() * opening(instruction_flag_product(InstructionFlags::Branch))
-        + beta.clone().pow(2) * opening(op_flag_product(CircuitFlags::WriteLookupOutputToRD))
-        + beta.pow(3) * opening(op_flag_product(CircuitFlags::VirtualInstruction))
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage2Gamma, 2)
+            * opening(op_flag_product(CircuitFlags::WriteLookupOutputToRD))
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage2Gamma, 3)
+            * opening(op_flag_product(CircuitFlags::VirtualInstruction))
 }
 
 pub(crate) fn stage3_claim<F>() -> JoltExpr<F>
@@ -741,23 +934,28 @@ where
 
     opening(imm())
         + beta.clone() * opening(unexpanded_pc_shift())
-        + beta.clone().pow(2)
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage3Gamma, 2)
             * opening(instruction_flag_input(
                 InstructionFlags::LeftOperandIsRs1Value,
             ))
-        + beta.clone().pow(3) * opening(instruction_flag_input(InstructionFlags::LeftOperandIsPC))
-        + beta.clone().pow(4)
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage3Gamma, 3)
+            * opening(instruction_flag_input(InstructionFlags::LeftOperandIsPC))
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage3Gamma, 4)
             * opening(instruction_flag_input(
                 InstructionFlags::RightOperandIsRs2Value,
             ))
-        + beta.clone().pow(5) * opening(instruction_flag_input(InstructionFlags::RightOperandIsImm))
-        + beta.clone().pow(6) * opening(instruction_flag_shift(InstructionFlags::IsNoop))
-        + beta.clone().pow(7)
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage3Gamma, 5)
+            * opening(instruction_flag_input(InstructionFlags::RightOperandIsImm))
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage3Gamma, 6)
+            * opening(instruction_flag_shift(InstructionFlags::IsNoop))
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage3Gamma, 7)
             * opening(instruction_flag_input(
                 InstructionFlags::RightOperandIsRdWriteValue,
             ))
-        + beta.clone().pow(8) * opening(op_flag_shift(CircuitFlags::VirtualInstruction))
-        + beta.pow(9) * opening(op_flag_shift(CircuitFlags::IsFirstInSequence))
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage3Gamma, 8)
+            * opening(op_flag_shift(CircuitFlags::VirtualInstruction))
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage3Gamma, 9)
+            * opening(op_flag_shift(CircuitFlags::IsFirstInSequence))
 }
 
 pub(crate) fn stage4_claim<F>() -> JoltExpr<F>
@@ -768,7 +966,8 @@ where
 
     opening(rd_wa_read_write())
         + beta.clone() * opening(rs1_ra_read_write())
-        + beta.pow(2) * opening(rs2_ra_read_write())
+        + challenge_pow_expr(BytecodeReadRafChallenge::Stage4Gamma, 2)
+            * opening(rs2_ra_read_write())
 }
 
 pub(crate) fn stage5_claim<F>() -> JoltExpr<F>
@@ -780,21 +979,24 @@ where
         opening(rd_wa_val_evaluation()) + beta.clone() * opening(instruction_raf_flag());
 
     for (i, table) in LookupTableKind::<XLEN>::iter().enumerate() {
-        claim = claim + beta.clone().pow(i + 2) * opening(lookup_table_flag(table));
+        claim = claim
+            + challenge_pow_expr(BytecodeReadRafChallenge::Stage5Gamma, i + 2)
+                * opening(lookup_table_flag(table));
     }
 
     claim
 }
 
-fn bytecode_ra_product<F>(dimensions: BytecodeReadRafDimensions) -> JoltExpr<F>
-where
-    F: Ring,
-{
-    let mut product = JoltExpr::one();
-    for i in 0..dimensions.num_committed_ra_polys() {
-        product = product * opening(bytecode_ra(i));
-    }
-    product
+/// Keep the stage opening after the RA openings in the flat R1CS product chain.
+fn bytecode_ra_term<F: Ring>(
+    dimensions: BytecodeReadRafDimensions,
+    weight: JoltExpr<F>,
+    cycle_factors: impl IntoIterator<Item = JoltExpr<F>>,
+) -> JoltFactoredExpr<F> {
+    let mut factors = vec![weight];
+    factors.extend((0..dimensions.num_committed_ra_polys()).map(|i| opening(bytecode_ra(i))));
+    factors.extend(cycle_factors);
+    FactoredExpr::product(factors)
 }
 
 pub(crate) fn unexpanded_pc_spartan_outer() -> JoltOpeningId {
@@ -859,4 +1061,146 @@ pub fn bytecode_ra(index: usize) -> JoltOpeningId {
         JoltCommittedPolynomial::BytecodeRa(index),
         JoltRelationId::BytecodeReadRaf,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jolt_field::{Fr, Ring};
+    use jolt_riscv::{JoltInstructionKind, NormalizedOperands};
+    use std::collections::HashMap;
+
+    /// The folded evaluation groups rows by `flag_class` and reads each
+    /// class's flags off its first row, so equal classes must yield equal
+    /// gamma terms and store flags whatever the operands and address.
+    #[test]
+    fn flag_class_determines_read_raf_flag_terms() {
+        let operands = [
+            NormalizedOperands::default(),
+            NormalizedOperands {
+                rs1: Some(1),
+                rs2: Some(2),
+                rd: Some(0),
+                imm: -7,
+            },
+            NormalizedOperands {
+                rs1: None,
+                rs2: Some(31),
+                rd: Some(5),
+                imm: 1 << 40,
+            },
+        ];
+        let mut terms_by_class = HashMap::new();
+        for &instruction_kind in JoltInstructionKind::ALL {
+            for virtual_sequence_remaining in [None, Some(0), Some(3)] {
+                for is_compressed in [false, true] {
+                    for is_first_in_sequence in [false, true] {
+                        for (address, operands) in operands.into_iter().enumerate() {
+                            let row = JoltInstructionRow {
+                                instruction_kind,
+                                address: 4 * address + 8,
+                                operands,
+                                virtual_sequence_remaining,
+                                is_first_in_sequence,
+                                is_compressed,
+                            };
+                            assert!(
+                                (row.flag_class() as usize) < JoltInstructionRow::FLAG_CLASS_KEYS,
+                                "{row:?}"
+                            );
+                            let mut hits = Vec::new();
+                            let store =
+                                read_raf_flag_terms(&row, |stage, index| hits.push((stage, index)));
+                            let terms = (hits, store);
+                            let first = terms_by_class
+                                .entry(row.flag_class())
+                                .or_insert_with(|| terms.clone());
+                            assert_eq!(*first, terms, "{row:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn folded_stage_values_match_weighted_row_values() {
+        let row = |instruction_kind, address, rs1, rs2, rd, imm| JoltInstructionRow {
+            instruction_kind,
+            address,
+            operands: NormalizedOperands { rs1, rs2, rd, imm },
+            virtual_sequence_remaining: None,
+            is_first_in_sequence: false,
+            is_compressed: false,
+        };
+        // Repeated classes with different operands, empty registers, and a
+        // store, so every bucket of the fold sees more than one row.
+        let bytecode = vec![
+            row(JoltInstructionKind::ADD, 9, Some(1), Some(2), Some(3), 4),
+            row(JoltInstructionKind::ADD, 13, Some(7), Some(0), Some(15), -5),
+            row(JoltInstructionKind::SD, 17, Some(2), Some(9), None, 16),
+            row(JoltInstructionKind::SD, 21, Some(4), Some(4), None, -8),
+            JoltInstructionRow::default(),
+            row(
+                JoltInstructionKind::ADDI,
+                25,
+                Some(3),
+                None,
+                Some(3),
+                1 << 33,
+            ),
+        ];
+        let gammas = |count: usize, offset: u64| {
+            (0..count)
+                .map(|value| Fr::from_u64(value as u64 + offset))
+                .collect::<Vec<_>>()
+        };
+        let stage1_gammas = gammas(2 + NUM_CIRCUIT_FLAGS, 1);
+        let stage2_gammas = gammas(4, 11);
+        let stage3_gammas = gammas(BYTECODE_STAGE_GAMMA_COUNTS[2], 17);
+        let stage4_gammas = gammas(3, 29);
+        let stage5_gammas = gammas(2 + LookupTableKind::<XLEN>::COUNT, 37);
+        let register_read_write_point = gammas(4, 43);
+        let register_val_evaluation_point = gammas(4, 53);
+        let inputs = || BytecodeReadRafStageValueInputs {
+            bytecode: &bytecode,
+            register_read_write_point: &register_read_write_point,
+            register_val_evaluation_point: &register_val_evaluation_point,
+            stage1_gammas: &stage1_gammas,
+            stage2_gammas: &stage2_gammas,
+            stage3_gammas: &stage3_gammas,
+            stage4_gammas: &stage4_gammas,
+            stage5_gammas: &stage5_gammas,
+        };
+        let address_eq = gammas(bytecode.len(), 61);
+
+        let mut expected = [Fr::from_u64(0); NUM_BYTECODE_VAL_STAGES];
+        for (values, eq) in read_raf_stage_values(inputs()).into_iter().zip(&address_eq) {
+            for (sum, value) in expected.iter_mut().zip(values) {
+                *sum += *eq * value;
+            }
+        }
+        assert_eq!(
+            read_raf_fold_stage_values(inputs(), &address_eq).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn flag_classes_index_keys_in_first_seen_order_and_reject_larger_keys() {
+        let last = JoltInstructionRow::FLAG_CLASS_KEYS as u32 - 1;
+        let mut classes = FlagClasses::new();
+        for (key, expected) in [
+            (last, Some((0, true))),
+            (0, Some((1, true))),
+            (last + 1, None),
+            (u32::MAX, None),
+            (last, Some((0, false))),
+            (0, Some((1, false))),
+            (17, Some((2, true))),
+        ] {
+            assert_eq!(classes.index(key), expected);
+        }
+    }
 }

@@ -2,6 +2,14 @@
 
 extern crate jolt_sdk_macros;
 
+// BLS12-381 replaces only the Dory curve. Akita proves over its own lattice
+// field, and the tracer fixes the field-inline unit's modulus to BN254's
+// scalar field on the Dory path.
+#[cfg(all(feature = "bls12-381", feature = "akita"))]
+compile_error!("the `bls12-381` and `akita` features are mutually exclusive");
+#[cfg(all(feature = "bls12-381", feature = "field-inline"))]
+compile_error!("the `bls12-381` and `field-inline` features are mutually exclusive");
+
 #[doc(hidden)]
 pub const CUSTOM_OPCODE: u32 = 0x5B;
 #[doc(hidden)]
@@ -100,7 +108,7 @@ macro_rules! __field_inline_word {
             // SAFETY: this emits a fixed custom Jolt instruction word for the
             // tracer; operands are encoded constants, and no Rust memory is touched.
             unsafe {
-                core::arch::asm!(".word {word}", word = const WORD, options(nostack));
+                core::arch::asm!(".insn 4, {word}", word = const WORD, options(nostack));
             }
         }
         #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
@@ -341,6 +349,33 @@ pub use jolt_platform::*;
 pub use jolt_sdk_macros::advice;
 pub use jolt_sdk_macros::provable;
 pub use postcard;
+
+/// Wraps the Dory prove and verify functions `#[jolt::provable]` generates.
+/// The `akita` feature compiles out the Dory prover they call, so a host build
+/// that unifies it with a provable crate gets one error naming the cause
+/// instead of unresolved paths into the missing Dory API.
+#[doc(hidden)]
+#[cfg(not(all(feature = "host", feature = "akita")))]
+#[macro_export]
+macro_rules! __dory_host_items {
+    ($($item:item)*) => {
+        $($item)*
+    };
+}
+
+#[doc(hidden)]
+#[cfg(all(feature = "host", feature = "akita"))]
+#[macro_export]
+macro_rules! __dory_host_items {
+    ($($item:item)*) => {
+        ::core::compile_error!(
+            "#[jolt::provable] host functions prove and verify with Dory, but this build \
+             enables jolt-sdk's `akita` feature, which compiles the Dory prover out (the \
+             recursion example's `akita` feature turns it on). Build Akita hosts separately, \
+             against `jolt::jolt_prover::akita`."
+        );
+    };
+}
 
 use bytemuck::Pod;
 use serde::{Deserialize, Serialize};

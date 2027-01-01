@@ -185,6 +185,25 @@ impl Cell for SeedEntry {
 }
 
 impl SeedEntry {
+    /// This cell as a field-coefficient entry: `val` materialized and both
+    /// coefficients read from the level-0 tables.
+    #[inline]
+    pub(super) fn to_field<F: JoltField>(
+        self,
+        ra_lut: &CoeffLut<F>,
+        wa_lut: &CoeffLut<F>,
+    ) -> SparseEntry<F, F> {
+        SparseEntry {
+            val: F::from_u64(self.prev_val),
+            prev_val: self.prev_val,
+            next_val: self.next_val,
+            row: self.row as usize,
+            ra: self.ra().value(ra_lut),
+            wa: self.wa().value(wa_lut),
+            col: self.col,
+        }
+    }
+
     /// Bind adjacent rows into the indexed layout (materializing `val`); a
     /// missing side has zero `ra`/`wa`.
     #[inline]
@@ -360,6 +379,22 @@ impl<F: JoltField, C: OneHotCoeff<F>> SparseEntry<F, C> {
     }
 }
 
+impl<F: JoltField> SparseEntry<F, LutIndex> {
+    /// This entry with both coefficients read from its level's tables.
+    #[inline]
+    pub(super) fn to_field(self, ra_lut: &CoeffLut<F>, wa_lut: &CoeffLut<F>) -> SparseEntry<F, F> {
+        SparseEntry {
+            val: self.val,
+            prev_val: self.prev_val,
+            next_val: self.next_val,
+            row: self.row,
+            ra: self.ra.value(ra_lut),
+            wa: self.wa.value(wa_lut),
+            col: self.col,
+        }
+    }
+}
+
 impl<F: JoltField, C: OneHotCoeff<F>> MatrixEntry<F> for SparseEntry<F, C> {
     fn accumulate_pair_evals(
         even: Option<&Self>,
@@ -410,6 +445,10 @@ const RA_BOTH: u8 = 3;
 const WA_ZERO: u8 = 0;
 const WA_HOT: u8 = 1;
 
+/// Seed entries a cycle contributes at most: one per distinct register
+/// operand (`rs1`, `rs2`, `rd`).
+pub(in crate::optimized::registers_read_write) const MAX_ENTRIES_PER_CYCLE: usize = 3;
+
 impl RegisterCycleRow {
     #[cfg(feature = "parallel")]
     pub(in crate::optimized::registers_read_write) fn entry_count(&self) -> usize {
@@ -430,7 +469,7 @@ impl RegisterCycleRow {
     pub(in crate::optimized::registers_read_write) fn entries(
         &self,
         row: u32,
-    ) -> ([SeedEntry; 3], usize) {
+    ) -> ([SeedEntry; MAX_ENTRIES_PER_CYCLE], usize) {
         let empty = SeedEntry {
             ra: RA_ZERO,
             wa: WA_ZERO,
@@ -439,7 +478,7 @@ impl RegisterCycleRow {
             row,
             col: 0,
         };
-        let mut out = [empty; 3];
+        let mut out = [empty; MAX_ENTRIES_PER_CYCLE];
         let mut len = 0usize;
 
         if let Some((rs1, rs1_val)) = self.rs1 {

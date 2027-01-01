@@ -1,10 +1,10 @@
 //! Akita's final opening combines auxiliary groups and the trace in canonical
 //! order `[UntrustedAdvice?, TrustedAdvice?,
-//! FieldInc (field-inline) OR ProgramBytecode, ProgramImageInit (committed),
-//! FusedInc, OneHotTrace]`. Field-inline and committed-program suffixes are exclusive.
+//! FieldInc?, (ProgramBytecode, ProgramImageInit)?, FusedInc, OneHotTrace]`.
 
 use jolt_kernels::akita::commitment::FusedIncObject;
 use jolt_verifier::stages::stage8::akita::fused_inc_claim;
+use std::borrow::BorrowMut;
 use std::collections::BTreeMap;
 
 use jolt_claims::protocols::jolt::lattice::packing::{OneHotTraceShape, PrefixPackedObjectPlan};
@@ -13,9 +13,10 @@ use jolt_claims::protocols::jolt::{JoltCommittedPolynomial, JoltRelationId};
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_openings::{
-    CommitmentScheme, EvaluationClaim, GroupOpeningClaim, TaggedGroupOpeningClaim,
+    CommitmentScheme, EvaluationClaim, GroupBatchOpening, GroupOpeningClaim,
+    TaggedGroupOpeningClaim,
 };
-use jolt_transcript::{Encoding, FieldTranscript, ProverTranscript};
+use jolt_transcript::{Encoding, FieldTranscript, ProverState, ProverTranscript};
 use jolt_verifier::stages::pow::PowSite;
 
 use crate::stages::grind_pow;
@@ -77,10 +78,10 @@ pub fn prove_stage8<F, PCS, VC, T>(
 ) -> Result<(PCS::Proof, Option<u64>), ProverError<F>>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>,
+    PCS: CommitmentScheme<Field = F> + GroupBatchOpening,
     PCS::Output: Clone + Encoding,
     VC: VectorCommitment<Field = F>,
-    T: FieldTranscript<F> + ProverTranscript,
+    T: FieldTranscript<F> + ProverTranscript + BorrowMut<ProverState<PCS::Sponge>>,
 {
     let log_t = checked.trace_length.ilog2() as usize;
     let chunk_width = config.one_hot_config.committed_chunk_bits();
@@ -126,9 +127,6 @@ where
         .map(|object| reduce_precommitted(&object.plan, &leaves, transcript))
         .transpose()?;
 
-    // Canonical public batch order: advice, (field-inline) the field increment polynomial,
-    // or the direct committed-program objects, then FusedInc and OneHotTrace. The suffixes
-    // are exclusive: field-inline rejects committed-program preprocessing.
     let mut auxiliary_groups = Vec::with_capacity(
         3 + usize::from(cfg!(feature = "field-inline"))
             + program.map_or(0, |objects| objects.objects().count()),
@@ -185,7 +183,7 @@ where
             auxiliary_groups,
             main_group,
             one_hot_trace_hint,
-            transcript,
+            BorrowMut::<ProverState<PCS::Sponge>>::borrow_mut(transcript),
         )
         .map_err(batch_failed::<F>)
     })?;

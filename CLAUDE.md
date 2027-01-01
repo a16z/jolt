@@ -12,7 +12,68 @@ Jolt is a zkVM (zero-knowledge virtual machine) for RISC-V (RV64IMAC) that effic
 - Treat follow-up messages as updates to the active task unless the user cancels or replaces it.
 - Lead with the result. Keep explanations concise and concrete; report checks actually run, their results, and any remaining blocker. Preserve required output formats in automated workflows.
 
+## Pull Request Review and Merging
+
+A pull request into `main` merges with an approving review from a person with write access, or with the AI merge gate's approval of its current head. [`.github/ai-merge-gate.md`](.github/ai-merge-gate.md) is the full policy. The gate approves a head only when all of these hold:
+
+- a maintainer (listed in the gate's maintainer variable and currently holding write access) wrote the pull request;
+- the pull request is ready for review and has no standing change request from a maintainer or writer;
+- the highest per-path risk returned by the classifier is `risk-1`, `risk-2` or `risk-3`;
+- the Pika App bot or a maintainer posted a PR comment attesting a clean review of that head.
+
+The gate never approves `risk-4`; there the policy asks for an undismissed approval from a maintainer other than the author, on any commit of the pull request.
+
+Every review checks the diff for comment bloat and test bloat. A pull request adds no comment that the [Comments](#comments) rules would delete and no test that the [Tests](#tests) rules exclude; each instance is a review finding, fixed before merge.
+
+A reviewer who finds no issues in the exact current head, posting as the Pika App bot or a maintainer, attests it with a PR comment containing this standalone line. Fill in the PR number, the full 40-character head SHA, and the skill, model and reasoning effort actually used; the model and effort must be a pair the gate guide accepts.
+
+```text
+This pull request #<number> has been reviewed at commit <full 40-char head SHA> using skill <skill name> and model <model name> with <effort> reasoning effort, and no issues were found.
+```
+
+A push voids the line. After opening a pull request and after every push, review the current head and post a new line only once that review is clean; never copy or edit an earlier line.
+
 ## Essential Commands
+
+The root `justfile` wraps the format, lint, test and CLI-install commands below and CI's other lint checks (`rust.yml`'s taplo, style invariants and machete, `spell-check.yml`'s typos) as recipes; `just` lists them.
+
+### Opt-in prover benchmarks
+
+When the Pika App dispatcher and forced-command target are configured and the
+`JOLT_E2E_ENABLED` repository variable is `true` (setup in
+`scripts/bench/README.md`), a maintainer or administrator can add the `benchmark` label to a PR into main.
+Each admitted run builds base and candidate locally with
+release/znver4, then runs the PR suite in `scripts/bench/suites.json`. Labels
+applied by write-only contributors are not admitted. On a same-repository PR the
+label persists across pushes: while it
+remains, any later push to the branch, by anyone who can push to it, runs its code
+(including `build.rs`) on the benchmark machine's persistent account without new
+approval. On a fork PR the label admits only the head it was applied to: after a
+push, a maintainer reviews the new head, then removes and re-applies the label.
+A fork PR also needs a Pika App dispatcher that admits fork heads (contract in
+`scripts/bench/README.md`). Only `runner` on `jolt-bench` executes PR code; no Pika agent runs there.
+The App rechecks admission before dispatch and publishes an **End-to-end benchmark**
+check. Results are in the **End-to-end benchmark ingest** run's `jolt-e2e-*`
+artifact and the dashboard's **Pull requests** view at
+`https://a16z.github.io/jolt/dev/prover-history/`. Main commits and nightly runs
+need no label: their builds run on GitHub-hosted runners and only verified
+artifacts run on the benchmark machine. Main/nightly jobs attempt calibration
+before history unless a main-push tip is already superseded. PR ingest
+authenticates exact-base external references with 48-hour expiry. Before
+ordinary enablement, run main-only `tier=calibration` bootstrap and the README
+`publication.py verify-calibration` acceptance steps. Bootstrap alone is allowed
+while ordinary tiers are disabled.
+
+### Prover benchmark history
+
+The history publisher collects the Pika App's successful **End-to-end benchmark ingest**
+runs, not the planning workflow. Its canonical artifact is
+`jolt-e2e-INGEST_RUN_ID-ATTEMPT`; `ingest.json` binds it to the original plan and
+measured revisions. PR code runs only as `runner` on `jolt-bench`, never on the
+daemon host. Publication appends only
+under `dev/prover-history/` on the existing `gh-pages` source and leaves `dev/bench/`
+unchanged. See `book/src/usage/profiling/benchmark_history.md` and the producer's
+`scripts/bench/README.md` for setup and admission.
 
 ### Linting and Formatting
 
@@ -34,12 +95,13 @@ cargo nextest run -p [package_name] [test_name] --cargo-quiet
 
 # Guest x mode acceptance matrix (crates/jolt-prover/tests/e2e_matrix.rs): one
 # table per instruction profile, proven in clear, ZK, and Akita modes in CI.
-# Ordinary profile: ten guest cases.
+# Ordinary profile: seventeen guest cases. Akita builds of both profiles also prove
+# fibonacci_ring_512, which asserts a ring-dimension-512 trace commitment.
 cargo nextest run -p jolt-prover --features prover-fixtures -E 'binary(e2e_matrix)' --cargo-quiet
 cargo nextest run -p jolt-prover --features prover-fixtures,zk -E 'binary(e2e_matrix)' --cargo-quiet
 cargo nextest run -p jolt-prover --features akita,prover-fixtures -E 'binary(e2e_matrix)' --cargo-quiet
 
-# Field-inline profile: field_ops, field_limbs, and muldiv.
+# Field-inline profile: field_ops, field_limbs, muldiv, exact_domain, panic_halt, and ram_padding.
 cargo nextest run -p jolt-prover --features prover-fixtures,field-inline -E 'binary(e2e_matrix)' --cargo-quiet
 cargo nextest run -p jolt-prover --features prover-fixtures,field-inline,zk -E 'binary(e2e_matrix)' --cargo-quiet
 cargo nextest run -p jolt-prover --features prover-fixtures,field-inline,akita -E 'binary(e2e_matrix)' --cargo-quiet
@@ -49,6 +111,18 @@ cargo nextest run -p jolt-verifier standard_muldiv --features prover-fixtures --
 cargo nextest run -p jolt-prover --features prover-fixtures --cargo-quiet
 cargo nextest run -p jolt-prover --features prover-fixtures,zk --cargo-quiet
 cargo nextest run -p jolt-prover --features akita,prover-fixtures --cargo-quiet
+
+# Dory over BLS12-381. CI runs a subset of jolt-prover's tests on this curve and
+# none of the jolt-verifier or jolt-sdk suites, so run them here. jolt-sdk's
+# suite reads fixtures generated for one curve at a time and, unless `CI` is
+# set, skips without them.
+cargo nextest run -p jolt-prover --lib --features bls12-381,profiling --cargo-quiet
+cargo nextest run -p jolt-prover --features prover-fixtures,bls12-381 --cargo-quiet
+cargo nextest run -p jolt-prover --features prover-fixtures,bls12-381,zk --cargo-quiet
+cargo nextest run -p jolt-verifier --features bls12-381,prover-fixtures,fs-audit --cargo-quiet
+cargo nextest run -p jolt-verifier --features bls12-381,prover-fixtures,fs-audit,zk --cargo-quiet
+jolt-sdk/tests/gen-fixtures.sh --features jolt-sdk/bls12-381
+cargo nextest run -p jolt-sdk --features host,bls12-381 --cargo-quiet
 ```
 
 ### Building
@@ -99,7 +173,7 @@ The proof system is split into focused crates under `crates/`. Top-level crates 
 
 Arkworks dependencies use a fork: `a16z/arkworks-algebra` branch `dev/twist-shout`, pinned in the root `Cargo.toml`.
 
-**jolt-prover** — Prover orchestration for the staged Jolt protocol; Dory is the default PCS, `akita` selects the native lattice batching path, and `zk` enables BlindFold.
+**jolt-prover** — Prover orchestration for the staged Jolt protocol; Dory over BN254 is the default PCS and the Dory path takes its curve as a type parameter, `bls12-381` moves the profile harness and the test suites to BLS12-381, `akita` selects the native lattice batching path, and `zk` enables BlindFold.
 
 **jolt-verifier / jolt-claims** — Verifier staging and the symbolic protocol relations shared with the prover.
 
@@ -107,7 +181,7 @@ Arkworks dependencies use a fork: `a16z/arkworks-algebra` branch `dev/twist-shou
 
 **jolt-host / jolt-program** — Guest builds, tracing entry points, bytecode expansion, and shared program preprocessing.
 
-**jolt-field / jolt-poly / jolt-sumcheck / jolt-openings** — Field, polynomial, sumcheck, and PCS abstractions.
+**jolt-algebra / jolt-poly / jolt-sumcheck / jolt-openings** — Field, polynomial, sumcheck, and PCS abstractions.
 
 **tracer** — RISC-V emulator producing execution traces (`Cycle` per instruction)
 
@@ -117,12 +191,13 @@ Arkworks dependencies use a fork: `a16z/arkworks-algebra` branch `dev/twist-shou
 
 **common** — Shared constants (`XLEN`, `REGISTER_COUNT`, thresholds) and `JoltDevice`/`MemoryLayout` types
 
-The SDK's `host` feature enables native build/prove APIs. On `jolt-prover`, `akita` selects the native lattice batching protocol and is mutually exclusive with `zk`.
+The SDK's `host` feature enables native build/prove APIs. On `jolt-prover`, `akita` selects the native lattice batching protocol and is mutually exclusive with `zk`; `bls12-381` is mutually exclusive with `akita` and `field-inline`.
 
 ### Key Type Parameters
 
 The staged prover and verifier are generic over the PCS, vector commitment,
-and transcript. Dory uses `Fr`; the `akita` build uses `AkitaField`.
+and transcript. Dory uses its curve's scalar field (BN254's `Fr`, or
+`Bls12381Fr` with `bls12-381`); the `akita` build uses `AkitaField`.
 
 ```
 PCS: CommitmentScheme
@@ -137,7 +212,7 @@ T: Transcript<Challenge = PCS::Field>
 3. **Commit**: stage 0 commits the trace objects. Dory streams individual polynomials; Akita commits the one-hot columns as one native group and auxiliary objects separately.
 4. **Reduce**: `jolt-prover/src/stages/` proves stages 1–7 from the symbolic relations in `jolt-claims`.
 5. **Open**: stage 8 reduces the remaining claims and dispatches the joint PCS opening.
-6. **BlindFold**: ZK builds prove the committed sumcheck transcript with `jolt-blindfold`.
+6. **BlindFold**: ZK builds prove the committed sumcheck transcript with `jolt-zk`.
 
 ### Protocol Ownership
 
@@ -146,7 +221,7 @@ T: Transcript<Challenge = PCS::Field>
 - `jolt-prover` owns proving orchestration and backend-specific stage 0/stage 8 integration; it consumes the shared claims rather than restating verifier formulas.
 - `jolt-witness` owns trace-backed witness construction. `jolt-kernels` owns reference and optimized evaluation kernels.
 - `jolt-poly`, `jolt-sumcheck`, `jolt-openings`, `jolt-dory`, and `jolt-akita` own the reusable polynomial, sumcheck, and PCS layers.
-- `jolt-claims` owns the RV64 and field-inline constraint tables and variable layout under `protocols::composed::r1cs`; `jolt-r1cs` owns the generic builder and matrix layer. `jolt-blindfold` owns the generic zero-knowledge proof over recorded sumchecks.
+- `jolt-claims` owns the RV64 and field-inline constraint tables and variable layout under `protocols::composed::r1cs`; `jolt-r1cs` owns the generic builder and matrix layer. `jolt-zk` owns the generic zero-knowledge proof over recorded sumchecks.
 
 Committed trace polynomials are identified by `JoltCommittedPolynomial`; virtual
 polynomials by `JoltVirtualPolynomial`. Do not recreate their ordering or opening
@@ -181,6 +256,7 @@ clear, ZK, and verifier-fixture tests.
 - Use `#[inline]` judiciously in hot paths
 - Pre-allocate vectors unsafely when size is known; avoid clones in hot paths
 - Hot trace paths get one pass and one owner of trace-sized storage. Produce or share derived rows during the existing pass instead of walking or materializing the trace again.
+- A PR that adds a prover or verifier optimization states in its body, per optimization, whether it applies to the other implementations of the same work, such as the eager and streaming kernels of `jolt-kernels`' optimized tier, the Dory and Akita paths, the per-architecture field arithmetic in `jolt-algebra` (assembly, NEON, AVX-512, AVX2), the Metal runtime and field arithmetic in `jolt-metal`, and the `tracer` and `jolt-tracer-x86` execution backends. Where it applies, port it in the same PR, link an open issue that tracks the port, or state why it is not ported. A missing answer is a review finding.
 
 ### Prover Hot Paths
 

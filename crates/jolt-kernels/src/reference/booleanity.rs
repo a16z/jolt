@@ -1,5 +1,5 @@
 //! The booleanity (stage 6a) address-phase kernel — a hand kernel: the
-//! relation's output `Expr` is the bare staged `BooleanityAddrClaim`
+//! relation's output `FactoredExpr` is the bare staged `BooleanityAddrClaim`
 //! intermediate, hiding the true summand
 //!
 //! `0 = Σ_{k,j} eq(r_ref_addr, k) · eq(r_ref_cycle, j) · Σ_i γ^{2i} · (ra_i(k,j)² − ra_i(k,j))`
@@ -24,7 +24,9 @@ use std::collections::BTreeMap;
 
 use crate::ProverInputs;
 use jolt_claims::protocols::jolt::geometry::booleanity::BooleanityDimensions;
+use jolt_claims::protocols::jolt::geometry::claim_reductions::hamming_weight::gamma_pow;
 use jolt_claims::protocols::jolt::{BooleanityPublic, JoltDerivedId, JoltRelationId};
+use jolt_claims::{Source, SymbolicSumcheck};
 use jolt_field::JoltField;
 use jolt_poly::{try_eq_mle, BindingOrder, Polynomial, UnivariatePoly};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
@@ -160,7 +162,7 @@ impl<F: JoltField> BooleanityAddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for BooleanityAddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.rounds
     }
@@ -170,7 +172,7 @@ impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -210,12 +212,13 @@ impl<F: JoltField> ProveRounds<F> for BooleanityAddressKernel<F> {
                 round,
                 expected: previous_claim,
                 actual: round_sum,
-            });
+            }
+            .into());
         }
         Ok(UnivariatePoly::from_evals(&evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -268,6 +271,21 @@ impl<F: JoltField> PrepareKernel<F, Booleanity<F>> for ReferenceBackend {
                 Polynomial::new(address_fold(witness, opening, dimensions.log_t, r_address)?),
             );
         }
+        let mut derived_tables = BTreeMap::new();
+        for factor in relation.symbolic().output_expression::<F>().sources() {
+            if let Source::Derived(
+                id @ JoltDerivedId::Booleanity(BooleanityPublic::GammaPow { exponent }),
+            ) = factor
+            {
+                let _ = derived_tables.entry(*id).or_insert_with(|| {
+                    Polynomial::new(vec![
+                        gamma_pow(inputs.challenges.gamma, *exponent);
+                        1 << dimensions.log_t
+                    ])
+                });
+            }
+        }
+
         // The fixed address eq factor: both vectors pair positionally in the
         // verifier's `derive_output_term` (each side reversed, so the product
         // is the same either way).
@@ -276,7 +294,7 @@ impl<F: JoltField> PrepareKernel<F, Booleanity<F>> for ReferenceBackend {
                 reason: "booleanity address point and reference length mismatch",
             }
         })?;
-        let derived_tables = BTreeMap::from([(
+        let _ = derived_tables.insert(
             JoltDerivedId::from(BooleanityPublic::EqAddressCycle),
             Polynomial::new(
                 eq_table(reference_cycle)
@@ -284,7 +302,7 @@ impl<F: JoltField> PrepareKernel<F, Booleanity<F>> for ReferenceBackend {
                     .map(|eq| address_scalar * eq)
                     .collect::<Vec<_>>(),
             ),
-        )]);
+        );
 
         Ok(Box::new(NaiveSumcheckProver::new(
             &inputs,

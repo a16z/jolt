@@ -1,13 +1,14 @@
 //! Symbolic relations composing ordinary Jolt with field-inline constraints.
 
 use super::claims::{
-    ComposedClaims, ComposedExpr, FieldInlineBytecodeReadRafInputs, OuterInputs, OuterOutputs,
-    ProductInputs, ProductOutputs, UniskipInputs, UniskipOutputs,
+    ComposedClaims, ComposedExpr, ComposedFactoredExpr, FieldInlineBytecodeReadRafInputs,
+    OuterInputs, OuterOutputs, ProductInputs, ProductOutputs, UniskipInputs, UniskipOutputs,
 };
 use super::geometry::{
     SPARTAN_PRODUCT_BASE_LANES, SPARTAN_PRODUCT_UNISKIP_DOMAIN_SIZE,
     SPARTAN_PRODUCT_UNISKIP_FIRST_ROUND_DEGREE,
 };
+
 use super::ComposedOpeningId;
 use crate::protocols::field_inline::geometry::{
     product as field_product, spartan as field_spartan,
@@ -24,7 +25,10 @@ use crate::protocols::jolt::{
     BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltOpeningId, JoltRelationId,
     SpartanOuterPublic, SpartanProductVirtualizationPublic,
 };
-use crate::{derived, opening, Expr, NoChallenges, Source, SumcheckDomain, SymbolicSumcheck, Term};
+use crate::{
+    derived, opening, Expr, FactoredExpr, NoChallenges, Source, SumcheckDomain, SymbolicSumcheck,
+    Term,
+};
 use jolt_field::Ring;
 use jolt_lookup_tables::{LookupTableKind, XLEN as RISCV_XLEN};
 
@@ -35,23 +39,42 @@ fn lift<F>(expr: Expr<F, JoltOpeningId, JoltDerivedId, JoltChallengeId>) -> Comp
             .into_iter()
             .map(|term| Term {
                 coefficient: term.coefficient,
-                factors: term
-                    .factors
-                    .into_iter()
-                    .map(|source| match source {
-                        Source::Opening(id) => Source::Opening(id.into()),
-                        Source::Derived(id) => Source::Derived(id),
-                        Source::Challenge(id) => Source::Challenge(id),
-                    })
-                    .collect(),
+                factors: term.factors.into_iter().map(lift_source).collect(),
             })
             .collect(),
+    }
+}
+
+fn lift_source(
+    source: Source<JoltOpeningId, JoltDerivedId, JoltChallengeId>,
+) -> Source<ComposedOpeningId, JoltDerivedId, JoltChallengeId> {
+    match source {
+        Source::Opening(id) => Source::Opening(id.into()),
+        Source::Derived(id) => Source::Derived(id),
+        Source::Challenge(id) => Source::Challenge(id),
     }
 }
 
 #[derive(Clone)]
 pub struct OuterRemainder {
     shape: SpartanOuterDimensions,
+}
+
+impl OuterRemainder {
+    /// The ordinary Az/Bz linear forms extended with the field-inline columns.
+    fn output_factor_expressions<F: Ring>(&self) -> (ComposedExpr<F>, ComposedExpr<F>) {
+        let (az, bz) = base::OuterRemainder::new(self.shape.clone()).output_factor_expressions();
+        let mut az = lift(az);
+        let mut bz = lift(bz);
+        let ids = (self.shape.variables().len()..).zip(field_spartan::outer_output_openings());
+        for (index, id) in ids {
+            az = az
+                + derived(JoltDerivedId::from(SpartanOuterPublic::AzWeight(index))) * opening(id);
+            bz = bz
+                + derived(JoltDerivedId::from(SpartanOuterPublic::BzWeight(index))) * opening(id);
+        }
+        (az, bz)
+    }
 }
 
 impl SymbolicSumcheck for OuterRemainder {
@@ -78,18 +101,13 @@ impl SymbolicSumcheck for OuterRemainder {
     fn input_expression<F: Ring>(&self) -> ComposedExpr<F> {
         opening(spartan::outer_uniskip_opening())
     }
-    fn output_expression<F: Ring>(&self) -> ComposedExpr<F> {
-        let (az, bz) = base::OuterRemainder::new(self.shape.clone()).output_factor_expressions();
-        let mut az = lift(az);
-        let mut bz = lift(bz);
-        let ids = (self.shape.variables().len()..).zip(field_spartan::outer_output_openings());
-        for (index, id) in ids {
-            az = az
-                + derived(JoltDerivedId::from(SpartanOuterPublic::AzWeight(index))) * opening(id);
-            bz = bz
-                + derived(JoltDerivedId::from(SpartanOuterPublic::BzWeight(index))) * opening(id);
-        }
-        derived(JoltDerivedId::from(SpartanOuterPublic::TauKernel)) * az * bz
+    fn output_expression<F: Ring>(&self) -> ComposedFactoredExpr<F> {
+        let (az, bz) = self.output_factor_expressions();
+        FactoredExpr::product(vec![
+            derived(JoltDerivedId::from(SpartanOuterPublic::TauKernel)),
+            az,
+            bz,
+        ])
     }
 }
 
@@ -140,8 +158,8 @@ impl SymbolicSumcheck for ProductUniskip {
         }
         expr
     }
-    fn output_expression<F: Ring>(&self) -> ComposedExpr<F> {
-        lift(self.base.output_expression())
+    fn output_expression<F: Ring>(&self) -> ComposedFactoredExpr<F> {
+        self.base.output_expression().map_sources(lift_source)
     }
 }
 
@@ -175,7 +193,7 @@ impl SymbolicSumcheck for ProductRemainder {
     fn input_expression<F: Ring>(&self) -> ComposedExpr<F> {
         lift(self.base.input_expression())
     }
-    fn output_expression<F: Ring>(&self) -> ComposedExpr<F> {
+    fn output_expression<F: Ring>(&self) -> ComposedFactoredExpr<F> {
         let mut left = lift(self.base.left_factor_expression());
         let mut right = lift(self.base.right_factor_expression());
         for (index, lane) in
@@ -188,10 +206,13 @@ impl SymbolicSumcheck for ProductRemainder {
             left = left + weight.clone() * opening(l);
             right = right + weight * opening(r);
         }
-        derived(JoltDerivedId::from(
-            SpartanProductVirtualizationPublic::TauKernel,
-        )) * left
-            * right
+        FactoredExpr::product(vec![
+            derived(JoltDerivedId::from(
+                SpartanProductVirtualizationPublic::TauKernel,
+            )),
+            left,
+            right,
+        ])
     }
 }
 
@@ -234,8 +255,8 @@ where
     fn input_expression<F: Ring>(&self) -> ComposedExpr<F> {
         lift(self.base.input_expression()) + Self::bytecode_input_extension_expr()
     }
-    fn output_expression<F: Ring>(&self) -> ComposedExpr<F> {
-        lift(self.base.output_expression())
+    fn output_expression<F: Ring>(&self) -> ComposedFactoredExpr<F> {
+        self.base.output_expression().map_sources(lift_source)
     }
 }
 
@@ -299,7 +320,7 @@ mod tests {
     fn symbolic_claims_include_every_extension_opening() {
         let outer = OuterRemainder::new(SpartanOuterDimensions::rv64(3));
         let outer_ids = outer.expected_output_openings::<Fr>();
-        assert_eq!(outer_ids.len(), 50);
+        assert_eq!(outer_ids.len(), 51);
         let outputs = OuterOutputs::<Fr>::from_opening_values(|id| {
             outer_ids.contains(id).then_some(Fr::from_u64(1))
         })
@@ -331,13 +352,14 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(input_ids.len(), 5);
+        assert_eq!(input_ids.len(), 6);
         assert_eq!(
             UniskipInputs::<Fr> {
                 base: base::ProductUniskipInputClaims {
                     product: Fr::from_u64(0),
                     should_branch: Fr::from_u64(0),
-                    should_jump: Fr::from_u64(0)
+                    halt: Fr::from_u64(0),
+                    halt_panic: Fr::from_u64(0),
                 },
                 field_inline: FieldProductUniskipInputs::default()
             }

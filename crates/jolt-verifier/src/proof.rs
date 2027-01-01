@@ -1,11 +1,15 @@
-use jolt_blindfold::BlindFoldProof;
+use core::fmt::{Formatter, Result as FmtResult};
 pub use jolt_claims::protocols::jolt::TracePolynomialOrder;
 use jolt_claims::protocols::jolt::{JoltOneHotConfig, JoltReadWriteConfig};
 use jolt_crypto::{Commitment, VectorCommitment};
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_sumcheck::SumcheckProof;
-use serde::{Deserialize, Serialize};
+use jolt_zk::BlindFoldProof;
+use serde::{
+    de::{value::SeqAccessDeserializer, Deserializer, Error as DeError, SeqAccess, Visitor},
+    Deserialize, Serialize,
+};
 
 use crate::{
     config::JoltProtocolConfig,
@@ -31,9 +35,9 @@ pub type ProofCommitments<PCS> = <PCS as Commitment>::Output;
 /// The final-opening discharge on the homomorphic build: one RLC-batched PCS
 /// opening proof at the unified point.
 #[cfg(not(feature = "akita"))]
-pub type JointOpeningProof<PCS> = <PCS as CommitmentScheme>::Proof;
+pub type JointOpeningProof<PCS> = <PCS as VerifierCommitmentScheme>::Proof;
 #[cfg(feature = "akita")]
-pub type JointOpeningProof<PCS> = <PCS as CommitmentScheme>::Proof;
+pub type JointOpeningProof<PCS> = <PCS as VerifierCommitmentScheme>::Proof;
 
 #[expect(non_snake_case, reason = "Preserves the deployed proof field name.")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,9 +48,9 @@ pub type JointOpeningProof<PCS> = <PCS as CommitmentScheme>::Proof;
 pub struct JoltProof<
     PCS,
     VC,
-    ZkProof = BlindFoldProof<<PCS as CommitmentScheme>::Field, <VC as Commitment>::Output>,
+    ZkProof = BlindFoldProof<<PCS as VerifierCommitmentScheme>::Field, <VC as Commitment>::Output>,
 > where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     pub protocol: JoltProtocolConfig,
@@ -70,15 +74,69 @@ pub struct JoltProof<
     pub one_hot_config: JoltOneHotConfig,
     pub trace_polynomial_order: TracePolynomialOrder,
     /// The spongefish NARG string: the prover messages the verifier reads
-    /// from its transcript. Every message of the current protocol is a field
-    /// of this struct absorbed as a public message, so the prover leaves it
-    /// empty; the verifier still requires it to be read to its end.
+    /// from its transcript. Messages that are fields of this struct are
+    /// absorbed as public messages and are not repeated here; in Akita proofs
+    /// the string carries the opening argument. The verifier requires it to be
+    /// read to its end.
+    #[serde(deserialize_with = "deserialize_argument")]
     pub narg: Vec<u8>,
+}
+
+/// The name under which [`JoltProof::narg`] asks a deserializer for its bytes.
+///
+/// The field is written as a plain sequence of bytes and read as a newtype
+/// struct of this name around that sequence. bincode, postcard and serde_json
+/// decode such a newtype as its content, and a deserializer that hands a
+/// newtype struct on as a sequence is accepted too, so they all read the
+/// argument one element at a time, exactly as they read a bare `Vec<u8>`.
+///
+/// A deserializer adapter may recognise the name and pass the argument to the
+/// visitor as one byte string instead, provided the decoder under it borrows
+/// from its input and so checks an announced length against the bytes that
+/// remain before it hands them out. The recursion example's size-limiting
+/// adapter does so, because a verifier running as a guest pays for every
+/// element of the sequence. The name is public because that adapter lives
+/// outside this crate; it is not a Rust identifier, so a derived type can
+/// carry it only through an explicit rename.
+pub const PROOF_ARGUMENT_NEWTYPE: &str = "$jolt_verifier::proof::Argument";
+
+fn deserialize_argument<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    deserializer.deserialize_newtype_struct(PROOF_ARGUMENT_NEWTYPE, ArgumentVisitor)
+}
+
+struct ArgumentVisitor;
+
+impl<'de> Visitor<'de> for ArgumentVisitor {
+    type Value = Vec<u8>;
+
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str("the proof argument bytes")
+    }
+
+    // bincode, postcard and serde_json reach this: the argument is decoded as
+    // a `Vec<u8>`.
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        Vec::deserialize(deserializer)
+    }
+
+    // A deserializer that forwards a newtype struct to `deserialize_any` or to
+    // a sequence reaches this, and gets the same `Vec<u8>` decoding.
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        Vec::deserialize(SeqAccessDeserializer::new(seq))
+    }
+
+    // An adapter that recognised `PROOF_ARGUMENT_NEWTYPE` reaches this.
+    fn visit_bytes<E: DeError>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+        Ok(bytes.to_vec())
+    }
 }
 
 impl<PCS, VC, ZkProof> JoltProof<PCS, VC, ZkProof>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     /// Assemble a proof shell. Akita producers must attach `fused_inc_commitment`;
@@ -131,7 +189,7 @@ where
 
 impl<PCS, VC, ZkProof> JoltProof<PCS, VC, ZkProof>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     pub(crate) fn clear_claims(&self) -> Result<&ClearProofClaims<PCS::Field>, VerifierError> {
@@ -330,6 +388,22 @@ where
     pub stage7_sumcheck_proof: SumcheckProof<F, VC::Output>,
     /// Nonces of the challenge bursts outside the sumcheck rounds. A slot is
     /// filled only where the site is visited and the challenge set needs proof
-    /// of work, so a BN254 proof carries none.
+    /// of work, so a Dory proof, over BN254 or BLS12-381, carries none.
     pub pow_nonces: StagePowNonces,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deserialize_argument;
+    use serde::de::value::{Error as ValueError, SeqDeserializer};
+
+    /// A deserializer that forwards a newtype struct to `deserialize_any`, as
+    /// serde's own value deserializers do, presents the argument as a
+    /// sequence.
+    #[test]
+    fn proof_argument_decodes_from_a_forwarded_sequence() {
+        let argument: Vec<u8> = (0..=u8::MAX).collect();
+        let forwarded = SeqDeserializer::<_, ValueError>::new(argument.iter().copied());
+        assert_eq!(deserialize_argument(forwarded), Ok(argument));
+    }
 }

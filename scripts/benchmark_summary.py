@@ -8,6 +8,14 @@ import sys
 BENCHMARKS = ['fibonacci', 'sha2-chain', 'sha3-chain', 'btreemap']
 BENCHMARK_LABELS = ['Fibonacci', 'SHA2-chain', 'SHA3-chain', 'BTreeMap']
 
+# `benchmark_name` suffix of each protocol's CSV rows (`PROTOCOL_SUFFIX` in
+# crates/jolt-prover/src/profile.rs).
+PROTOCOL_ROW_SUFFIXES = {
+    'dory': '',
+    'dory-bls12-381': '_bls12_381',
+    'akita': '_akita',
+}
+
 METRICS = {
     'proving_hz': {'label': 'Prover Speed (kHz)', 'format': '{:.1f}', 'suffix': ' kHz'},
     'prover_time_s': {'label': 'Prover Time', 'format': '{:.2f}', 'suffix': 's'},
@@ -43,8 +51,12 @@ def main():
     parser.add_argument('--metric', default='proving_hz',
                         choices=list(METRICS.keys()),
                         help='Metric to display in the table')
-    parser.add_argument('--protocol', choices=['dory', 'akita'], default='dory',
+    parser.add_argument('--protocol', choices=list(PROTOCOL_ROW_SUFFIXES),
+                        default='dory',
                         help='Protocol rows to display (default: dory)')
+    parser.add_argument('--backend', default='reference',
+                        help='Kernel backend rows to display, as named in the '
+                             'CSV backend column (default: reference)')
     parser.add_argument('--akita-chunk-profile',
                         metavar='w<chunks>r<levels>', default='w1r0',
                         help='Akita chunk geometry to display (default: w1r0)')
@@ -54,7 +66,7 @@ def main():
     profile_label = (f", {args.akita_chunk_profile}"
                      if args.protocol == 'akita' else '')
 
-    print(f"\nBenchmark Summary ({args.protocol}{profile_label}, "
+    print(f"\nBenchmark Summary ({args.protocol}{profile_label}, {args.backend}, "
           f"{METRICS[args.metric]['label']})")
     print("=" * 60)
 
@@ -67,10 +79,15 @@ def main():
 
     # Read data
     data = {}
+    backends = set()
     try:
         with open(args.csv, 'r') as f:
             reader = csv.DictReader(f)
             for row in reader:
+                backend = row.get('backend') or 'reference'
+                backends.add(backend)
+                if backend != args.backend:
+                    continue
                 if not row[args.metric]:
                     continue
                 scale = int(row['scale'])
@@ -86,12 +103,16 @@ def main():
         print(f"Error: Column {e} not found in CSV")
         sys.exit(1)
 
+    if backends and args.backend not in backends:
+        sys.exit(f"Error: no rows for backend '{args.backend}' in {args.csv} "
+                 f"(backends found: {', '.join(sorted(backends))})")
+
     # Print table
     for scale in sorted(data.keys()):
         row_data = data[scale]
         values = []
         for bench in BENCHMARKS:
-            row_name = bench if args.protocol == 'dory' else f'{bench}_akita'
+            row_name = bench + PROTOCOL_ROW_SUFFIXES[args.protocol]
             if args.protocol == 'akita' and args.akita_chunk_profile != 'w1r0':
                 row_name += f'_{args.akita_chunk_profile}'
             if row_name in row_data:

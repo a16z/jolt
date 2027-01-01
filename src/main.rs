@@ -2,19 +2,26 @@ mod build_wasm;
 
 use std::{
     fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{exit, Command},
 };
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use jolt_sdk::host::profile_output_dir;
 use log::{debug, info};
+use object::build::{elf::Builder, Id};
+use object::elf::{SHF_EXECINSTR, STB_LOCAL, STT_NOTYPE};
 use rand::prelude::SliceRandom;
 use sysinfo::System;
 
 use build_wasm::build_wasm;
-use zeroos_build::cmds::{build::BacktraceMode, BuildArgs, StdMode};
+use zeroos_build::cmds::{
+    build::{BacktraceMode, TARGET_NO_STD, TARGET_STD},
+    BuildArgs, StdMode,
+};
 use zeroos_build::spec::TargetRenderOptions;
 
 static LINKER_TEMPLATE: &str = include_str!("linker.ld.template");
@@ -183,9 +190,24 @@ fn build_command(args: JoltBuildArgs) -> Result<()> {
 
     let opt_flag = guest_opt_flag();
 
-    // Strip symbols for smaller ELFs. Preserve them when JOLT_BACKTRACE is set
-    // or --backtrace enable is passed, so the tracer can symbolize panic backtraces.
-    // In auto mode (default), strip for release and preserve for debug/dev profiles.
+    // rustc does not track -T contents. Keep these rendering inputs in sync with
+    // zeroos-build's LinkerConfig construction and private backtrace resolution.
+    let mut linker_inputs = DefaultHasher::new();
+    [
+        LINKER_TEMPLATE,
+        &args.base.memory_origin,
+        &args.base.memory_size,
+        &args.base.stack_size,
+        &args.base.heap_size,
+        &format!("{:?}", args.base.mode),
+        &format!("{:?}", args.base.backtrace),
+    ]
+    .hash(&mut linker_inputs);
+    let linker_cfg = format!(
+        "--cfg=jolt_linker_inputs=\"{:016x}\"",
+        linker_inputs.finish()
+    );
+
     let backtrace_via_env = std::env::var("JOLT_BACKTRACE")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);
@@ -195,13 +217,10 @@ fn build_command(args: JoltBuildArgs) -> Result<()> {
         BacktraceMode::Dwarf | BacktraceMode::FramePointers
     );
 
-    let preserve_symbols = backtrace_via_env
+    let preserve_debuginfo = backtrace_via_env
         || force_frame_pointers
         || match args.base.backtrace {
-            BacktraceMode::Auto => {
-                let profile = zeroos_build::project::detect_profile(&args.base.cargo_args);
-                matches!(profile.as_str(), "debug" | "dev")
-            }
+            BacktraceMode::Auto => cargo_profile(&args.base.cargo_args) == "dev",
             _ => false,
         };
 
@@ -211,12 +230,20 @@ fn build_command(args: JoltBuildArgs) -> Result<()> {
         &opt_flag,
         // Disable MachineOutliner: generates broken call patterns on RISC-V (infinite loops).
         "-Cllvm-args=-enable-machine-outliner=never",
+        // Inline constant-size copies and fills up to 32 stores. LLVM's RISC-V
+        // defaults call libc instead, whose routines move data in sub-word
+        // accesses that each cost a multi-row sequence in the trace.
+        "-Cllvm-args=-max-store-memcpy=32",
+        "-Cllvm-args=-max-store-memset=32",
         "--cfg=getrandom_backend=\"custom\"",
+        &linker_cfg,
     ];
 
     if args.base.mode == StdMode::Std {
         // Rust 1.95 gates generated target specs behind this flag; zeroos-build sets RUSTC_BOOTSTRAP.
         jolt_rustflags.push("-Zunstable-options");
+        // Medium keeps LLVM constant pools out of .text; the decoder accepts `$d`-marked data there.
+        jolt_rustflags.push("-Ccode-model=medium");
     }
 
     if args
@@ -250,8 +277,9 @@ fn build_command(args: JoltBuildArgs) -> Result<()> {
     std::env::set_var("CARGO_PROFILE_DEV_TRIM_PATHS", "all");
     std::env::set_var("CARGO_PROFILE_RELEASE_TRIM_PATHS", "all");
 
-    if !preserve_symbols {
-        jolt_rustflags.push("-Cstrip=symbols");
+    if !preserve_debuginfo {
+        // The ELF loader needs $x/$d mapping symbols to classify executable bytes.
+        jolt_rustflags.push("-Cstrip=debuginfo");
     }
 
     // Frame pointers change generated code — only enable for explicit --backtrace modes,
@@ -275,6 +303,18 @@ fn build_command(args: JoltBuildArgs) -> Result<()> {
         std::env::set_var("CARGO_TARGET_DIR", target_dir);
     }
 
+    // zeroos-build rewrites the shared linker script before cargo takes its own
+    // lock, so a concurrent build with another layout could link against this
+    // script and cache the ELF under its own key. Serialize script write and link.
+    // Not `.jolt-build.lock`: the SDK parent holds that file in this directory.
+    let lock_dir = zeroos_build::project::get_target_directory(&workspace_root)?;
+    fs::create_dir_all(&lock_dir).context("create the guest target directory")?;
+    let linker_lock =
+        File::create(lock_dir.join(".jolt-linker.lock")).context("open the guest linker lock")?;
+    linker_lock
+        .lock()
+        .context("acquire the guest linker lock")?;
+
     zeroos_build::cmds::build_binary_with_rustflags(
         &workspace_root,
         &args.base,
@@ -283,7 +323,124 @@ fn build_command(args: JoltBuildArgs) -> Result<()> {
         Some(&jolt_rustflags),
     )?;
 
+    if !preserve_debuginfo {
+        let target = args.base.target.as_deref().unwrap_or(match args.base.mode {
+            StdMode::Std => TARGET_STD,
+            StdMode::NoStd => TARGET_NO_STD,
+        });
+        for elf in guest_elf_paths(&lock_dir, target, &args.base.package, cargo_args) {
+            let data = fs::read(&elf).with_context(|| {
+                format!(
+                    "read {} (pass `--bin <name>` if the binary is not named after the package)",
+                    elf.display()
+                )
+            })?;
+            let out = keep_mapping_symbols(&data)
+                .with_context(|| format!("rewrite the symbol table of {}", elf.display()))?;
+            // Cargo hard-links the ELF to its copy in `deps/`: replace it, never write through.
+            let mut tmp = elf.clone().into_os_string();
+            tmp.push(".jolt-tmp");
+            let tmp = PathBuf::from(tmp);
+            fs::write(&tmp, out).with_context(|| format!("write {}", tmp.display()))?;
+            let permissions = fs::metadata(&elf)
+                .with_context(|| format!("read the permissions of {}", elf.display()))?
+                .permissions();
+            fs::set_permissions(&tmp, permissions)
+                .with_context(|| format!("set the permissions of {}", tmp.display()))?;
+            fs::rename(&tmp, &elf).with_context(|| format!("replace {}", elf.display()))?;
+        }
+    }
+
     Ok(())
+}
+
+/// The cargo profile named by `cargo_args`.
+fn cargo_profile(cargo_args: &[String]) -> &str {
+    let mut args = cargo_args.iter();
+    let mut profile = "dev";
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--release" | "-r" => profile = "release",
+            "--profile" => profile = args.next().map_or(profile, String::as_str),
+            _ => profile = arg.strip_prefix("--profile=").unwrap_or(profile),
+        }
+    }
+    profile
+}
+
+/// The ELFs cargo writes for the guest: `<target dir>/<target>/<profile dir>/<binary>`.
+fn guest_elf_paths(
+    target_dir: &Path,
+    target: &str,
+    package: &str,
+    cargo_args: &[String],
+) -> Vec<PathBuf> {
+    // Cargo names a custom target's directory after its spec file.
+    let target = match target.strip_suffix(".json") {
+        Some(spec) => Path::new(spec)
+            .file_name()
+            .map_or(Path::new(spec), Path::new),
+        None => Path::new(target),
+    };
+    let out_dir = target_dir
+        .join(target)
+        .join(profile_output_dir(Some(cargo_profile(cargo_args))));
+    let mut args = cargo_args.iter();
+    let mut bins = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--bin" {
+            bins.extend(args.next().map(String::as_str));
+        } else if let Some(bin) = arg.strip_prefix("--bin=") {
+            bins.push(bin);
+        }
+    }
+    if bins.is_empty() {
+        bins.push(package);
+    }
+    bins.into_iter().map(|bin| out_dir.join(bin)).collect()
+}
+
+/// Leaves only the ELF's RISC-V mapping symbols, local untyped `$x*`, `$d` and `$d.*`
+/// symbols of executable sections, sorted: the loader reads no others, and the rest of
+/// the table depends on the build host through crate hashes in mangled names and the
+/// order of local symbols.
+fn keep_mapping_symbols(data: &[u8]) -> Result<Vec<u8>> {
+    let mut builder = Builder::read(data).context("parse the ELF")?;
+    let mut kept = Vec::new();
+    for symbol in &mut builder.symbols {
+        let executable = symbol.section.is_some_and(|section| {
+            builder
+                .sections
+                .get(section)
+                .sh_flags
+                .contains(SHF_EXECINSTR)
+        });
+        let name = &*symbol.name;
+        if executable
+            && symbol.st_bind() == STB_LOCAL
+            && symbol.st_type() == STT_NOTYPE
+            && (name.starts_with(b"$x") || name == b"$d" || name.starts_with(b"$d."))
+        {
+            kept.push((symbol.st_value, symbol.name.clone(), symbol.section));
+        }
+        symbol.delete = true;
+    }
+    kept.sort_by(|(a, a_name, a_section), (b, b_name, b_section)| {
+        (a, &**a_name, a_section.map(|id| id.index())).cmp(&(
+            b,
+            &**b_name,
+            b_section.map(|id| id.index()),
+        ))
+    });
+    for (st_value, name, section) in kept {
+        let symbol = builder.symbols.add();
+        symbol.st_value = st_value;
+        symbol.name = name;
+        symbol.section = section;
+    }
+    let mut out = Vec::new();
+    builder.write(&mut out).context("write the ELF")?;
+    Ok(out)
 }
 
 fn find_jolt_emu() -> Option<PathBuf> {
@@ -506,10 +663,6 @@ fn display_greeting() {
 }
 
 fn display_sysinfo() {
-    let mut sys = System::new();
-    sys.refresh_memory();
-    sys.refresh_cpu_all();
-
     println!(
         "OS:             {}",
         System::name().unwrap_or("UNKNOWN".to_string())
@@ -522,11 +675,18 @@ fn display_sysinfo() {
         "Host:           {}",
         System::host_name().unwrap_or("UNKNOWN".to_string())
     );
-    println!("CPUs:           {}", sys.cpus().len());
-    println!(
-        "RAM:            {:.2} GB",
-        sys.total_memory() as f64 / 1_000_000_000.0
-    );
+    if let Ok(mut sys) = System::new() {
+        sys.refresh_memory();
+        sys.refresh_cpu_all();
+        println!("CPUs:           {}", sys.cpus().len());
+        println!(
+            "RAM:            {:.2} GB",
+            sys.total_memory() as f64 / 1_000_000_000.0
+        );
+    } else {
+        println!("CPUs:           UNKNOWN");
+        println!("RAM:            UNKNOWN");
+    }
 }
 
 const RUST_TOOLCHAIN: &str = include_str!("../rust-toolchain.toml");
@@ -712,3 +872,156 @@ const GUEST_MAIN: &str = r#"#![cfg_attr(feature = "guest", no_std)]
 #[allow(unused_imports)]
 use guest::*;
 "#;
+
+#[cfg(test)]
+mod tests {
+    use object::build::elf::SectionData;
+    use object::elf::{SymbolBind, SymbolType, STB_GLOBAL, STT_FILE, STT_FUNC};
+    use object::elf::{EM_RISCV, ET_EXEC, SHF_ALLOC, SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB};
+    use object::Endianness;
+
+    use super::*;
+
+    const TEXT: &[u8] = &[0x13; 32];
+
+    /// A RISC-V executable with `.text` and `.rodata` and these `(name, value, bind, type,
+    /// in .text)` symbols, in this order.
+    fn elf(symbols: &[(&str, u64, SymbolBind, SymbolType, bool)]) -> Vec<u8> {
+        let mut builder = Builder::new(Endianness::Little, true);
+        builder.header.e_type = ET_EXEC;
+        builder.header.e_machine = EM_RISCV;
+        for (name, sh_type, data) in [
+            (".shstrtab", SHT_STRTAB, SectionData::SectionString),
+            (".symtab", SHT_SYMTAB, SectionData::Symbol),
+            (".strtab", SHT_STRTAB, SectionData::String),
+        ] {
+            let section = builder.sections.add();
+            section.name = name.as_bytes().into();
+            section.sh_type = sh_type;
+            section.data = data;
+        }
+        let mut code_sections = Vec::new();
+        for (name, flags) in [(".text", SHF_ALLOC | SHF_EXECINSTR), (".rodata", SHF_ALLOC)] {
+            let section = builder.sections.add();
+            section.name = name.as_bytes().into();
+            section.sh_type = SHT_PROGBITS;
+            section.sh_flags = flags;
+            section.sh_addr = 0x8000_0000;
+            section.sh_addralign = 4;
+            section.data = SectionData::Data(TEXT.into());
+            code_sections.push(section.id());
+        }
+        for &(name, st_value, bind, kind, in_text) in symbols {
+            let symbol = builder.symbols.add();
+            symbol.name = name.as_bytes().into();
+            symbol.st_value = st_value;
+            symbol.set_st_info(bind, kind);
+            symbol.section = Some(code_sections[usize::from(!in_text)]);
+        }
+        let mut out = Vec::new();
+        builder.write(&mut out).unwrap();
+        out
+    }
+
+    /// `(name, value, section name)` of each symbol, which must all be local and untyped.
+    fn symbol_names(elf: &[u8]) -> Vec<(String, u64, String)> {
+        let builder = Builder::read(elf).unwrap();
+        builder
+            .symbols
+            .into_iter()
+            .map(|symbol| {
+                assert!(symbol.st_bind() == STB_LOCAL && symbol.st_type() == STT_NOTYPE);
+                let section = &builder.sections.get(symbol.section.unwrap()).name;
+                (
+                    String::from_utf8_lossy(&symbol.name).into_owned(),
+                    symbol.st_value,
+                    String::from_utf8_lossy(section).into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_mapping_symbols_remain_and_the_rest_of_the_table_does_not_matter() {
+        let one = elf(&[
+            ("$x", 0x8000_0010, STB_LOCAL, STT_NOTYPE, true),
+            ("guest.a1b2c3-cgu.0", 0, STB_LOCAL, STT_FILE, true),
+            ("$d.1", 0x8000_0008, STB_LOCAL, STT_NOTYPE, true),
+            (
+                "_ZN5guest4main17h0123456789abcdefE",
+                0x8000_0000,
+                STB_GLOBAL,
+                STT_FUNC,
+                true,
+            ),
+            ("$xrv64i2p1_m2p0", 0x8000_0000, STB_LOCAL, STT_NOTYPE, true),
+            ("$d", 0x8000_0004, STB_LOCAL, STT_NOTYPE, true),
+            ("$d", 0x8000_0000, STB_LOCAL, STT_NOTYPE, false),
+            ("$data", 0x8000_000c, STB_LOCAL, STT_NOTYPE, true),
+            ("$x", 0x8000_0014, STB_GLOBAL, STT_NOTYPE, true),
+            ("$x", 0x8000_0018, STB_LOCAL, STT_FUNC, true),
+        ]);
+        let other = elf(&[
+            ("$d", 0x8000_0004, STB_LOCAL, STT_NOTYPE, true),
+            ("$xrv64i2p1_m2p0", 0x8000_0000, STB_LOCAL, STT_NOTYPE, true),
+            ("guest.d4e5f6-cgu.0", 0, STB_LOCAL, STT_FILE, true),
+            ("$x", 0x8000_0010, STB_LOCAL, STT_NOTYPE, true),
+            ("$d.1", 0x8000_0008, STB_LOCAL, STT_NOTYPE, true),
+            (
+                "_ZN5guest4main17hfedcba9876543210E",
+                0x8000_0000,
+                STB_GLOBAL,
+                STT_FUNC,
+                true,
+            ),
+        ]);
+
+        let kept = keep_mapping_symbols(&one).unwrap();
+        assert_eq!(
+            symbol_names(&kept),
+            [
+                (
+                    "$xrv64i2p1_m2p0".to_owned(),
+                    0x8000_0000,
+                    ".text".to_owned()
+                ),
+                ("$d".to_owned(), 0x8000_0004, ".text".to_owned()),
+                ("$d.1".to_owned(), 0x8000_0008, ".text".to_owned()),
+                ("$x".to_owned(), 0x8000_0010, ".text".to_owned()),
+            ]
+        );
+        assert_eq!(kept, keep_mapping_symbols(&other).unwrap());
+        assert_eq!(kept, keep_mapping_symbols(&kept).unwrap());
+    }
+
+    #[test]
+    fn guest_elf_paths_follow_cargo_output_layout() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("t", &[], &["t/debug/pkg"]),
+            ("t", &["--release"], &["t/release/pkg"]),
+            ("t", &["-r"], &["t/release/pkg"]),
+            ("t", &["--profile=release"], &["t/release/pkg"]),
+            ("t", &["--profile", "dev"], &["t/debug/pkg"]),
+            ("t", &["--profile", "test"], &["t/debug/pkg"]),
+            ("t", &["--profile", "bench"], &["t/release/pkg"]),
+            ("t", &["--profile", "ci"], &["t/ci/pkg"]),
+            (
+                "specs/t.json",
+                &["-r", "--bin", "a", "--bin=b"],
+                &["t/release/a", "t/release/b"],
+            ),
+        ];
+        for &(target, cargo_args, expected) in cases {
+            let cargo_args: Vec<String> = cargo_args.iter().map(|&arg| arg.to_owned()).collect();
+            let expected: Vec<PathBuf> = expected
+                .iter()
+                .map(|path| Path::new("out").join(path))
+                .collect();
+            assert_eq!(
+                guest_elf_paths(Path::new("out"), target, "pkg", &cargo_args),
+                expected,
+                "{target} {cargo_args:?}"
+            );
+        }
+    }
+}

@@ -110,6 +110,7 @@ pub use virt::LoadW;
 pub use virt::MovSign;
 pub use virt::MulI;
 pub use virt::MulIW;
+pub use virt::Panic;
 pub use virt::Pext;
 pub use virt::PextSigned;
 pub use virt::Pow2;
@@ -122,6 +123,7 @@ pub use virt::ShiftDataW;
 pub use virt::StoreB;
 pub use virt::StoreH;
 pub use virt::StoreW;
+pub use virt::Success;
 pub use virt::VirtualAdvice;
 pub use virt::VirtualAdviceLoad;
 pub use virt::VirtualHostIO;
@@ -142,8 +144,10 @@ pub use virt::VirtualSrli;
 pub use virt::VirtualSrliw;
 pub use virt::VirtualSrlw;
 pub use virt::VirtualXorRot16;
+pub use virt::VirtualXorRot2;
 pub use virt::VirtualXorRot24;
 pub use virt::VirtualXorRot32;
+pub use virt::VirtualXorRot61;
 pub use virt::VirtualXorRot63;
 pub use virt::VirtualXorRotL1;
 pub use virt::VirtualXorRotW12;
@@ -180,8 +184,12 @@ pub use a::LrD;
 pub use a::LrW;
 pub use a::ScD;
 pub use a::ScW;
+pub use i::Csrrc;
+pub use i::Csrrci;
 pub use i::Csrrs;
+pub use i::Csrrsi;
 pub use i::Csrrw;
+pub use i::Csrrwi;
 pub use i::Mret;
 pub use virt::AdviceLb;
 pub use virt::AdviceLd;
@@ -343,7 +351,8 @@ crate::for_each_instruction_kind!(define_source_instruction);
 /// satisfy `T: JoltInstructionRowData` on the `Flags` impls.
 ///
 /// Deliberately omitted instruction kinds (declared and re-exported above
-/// but not proven by Jolt): the Zicsr ops (`Csrrs`, `Csrrw`), `Mret`,
+/// but not proven by Jolt): the Zicsr ops (`Csrrw`, `Csrrs`, `Csrrc`,
+/// `Csrrwi`, `Csrrsi`, `Csrrci`), `Mret`,
 /// the atomic family (`Amo*`, `Lr*`, `Sc*`), and the advice-load helpers
 /// (`AdviceLb`/`Ld`/`Lh`/`Lw`). These are intentionally absent from
 /// `JoltInstruction` and from the flag-exclusivity tests below.
@@ -442,6 +451,10 @@ pub enum JoltInstruction<T = JoltInstructionRow> {
     VirtualAdvice(VirtualAdvice<T>),
     VirtualAdviceLoad(VirtualAdviceLoad<T>),
     VirtualHostIO(VirtualHostIO<T>),
+    VirtualXorRot2(VirtualXorRot2<T>),
+    VirtualXorRot61(VirtualXorRot61<T>),
+    Success(Success<T>),
+    Panic(Panic<T>),
     #[cfg(feature = "field-inline")]
     FieldAdd(FieldAdd<T>),
     #[cfg(feature = "field-inline")]
@@ -640,6 +653,8 @@ impl_jolt_instructions_flags! {
     VirtualXorRot24 => VirtualXORROT24,
     VirtualXorRot16 => VirtualXORROT16,
     VirtualXorRot63 => VirtualXORROT63,
+    VirtualXorRot2 => VirtualXORROT2,
+    VirtualXorRot61 => VirtualXORROT61,
     VirtualXorRotW16 => VirtualXORROTW16,
     VirtualXorRotW12 => VirtualXORROTW12,
     VirtualXorRotW8 => VirtualXORROTW8,
@@ -670,6 +685,8 @@ impl_jolt_instructions_flags! {
     VirtualAdvice => VirtualAdvice,
     VirtualAdviceLoad => VirtualAdviceLoad,
     VirtualHostIO => VirtualHostIO,
+    Success => JoltSuccess,
+    Panic => JoltPanic,
     #[cfg(feature = "field-inline")]
     FieldAdd => FIELD_ADD,
     #[cfg(feature = "field-inline")]
@@ -754,6 +771,36 @@ mod tests {
             assert!(
                 !(flags[CircuitFlags::Load] && flags[CircuitFlags::Store]),
                 "Load/Store flags not exclusive for {instr:?}",
+            );
+        }
+    }
+
+    /// `Halt` marks exactly the two halt kinds and `HaltPanic` exactly the failure
+    /// halt; both imply `Jump`, so a halt is a jump, and no halt touches RAM.
+    #[test]
+    fn halt_flags_mark_exactly_the_halt_kinds() {
+        for instr in JoltInstruction::iter() {
+            let flags = instr.circuit_flags();
+            let halt = flags[CircuitFlags::Halt];
+            let halt_panic = flags[CircuitFlags::HaltPanic];
+            assert!(!halt || flags[CircuitFlags::Jump], "{instr:?}");
+            assert!(!halt_panic || halt, "{instr:?}");
+            assert_eq!(
+                halt,
+                matches!(
+                    instr,
+                    JoltInstruction::Success(_) | JoltInstruction::Panic(_)
+                ),
+                "{instr:?}",
+            );
+            assert_eq!(
+                halt_panic,
+                matches!(instr, JoltInstruction::Panic(_)),
+                "{instr:?}"
+            );
+            assert!(
+                !halt || !(flags[CircuitFlags::Load] || flags[CircuitFlags::Store]),
+                "{instr:?}",
             );
         }
     }

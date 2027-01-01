@@ -10,17 +10,15 @@
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use crate::support;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-use jolt_crypto::{Bn254G1, Pedersen};
-#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-use jolt_dory::DoryScheme;
-#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-use jolt_field::Fr;
+use jolt_prover::dory::{DoryCurveScheme, DoryField, DoryG1, DoryVc};
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_sumcheck::SumcheckProof;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_transcript::{Keccak, VerifierState};
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_verifier::JoltProofClaims;
+#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
+use jolt_zk::BlindFoldProof;
 
 #[test]
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
@@ -41,9 +39,9 @@ fn zk_committed_muldiv_verifier_proof_is_accepted() {
 fn zk_committed_muldiv_blindfold_shape_audit_matches_modular_protocol() {
     let case = crate::support::verifier_fixtures::zk_committed_muldiv_case();
     let modular = support::zk_audit::audit_zk_blindfold_protocol_shape::<
-        Fr,
-        DoryScheme,
-        Pedersen<Bn254G1>,
+        DoryField,
+        DoryCurveScheme,
+        DoryVc,
         VerifierState<'_, Keccak>,
         _,
     >(&case.preprocessing, &case.public_io, &case.proof, None)
@@ -76,9 +74,9 @@ fn zk_committed_muldiv_blindfold_shape_audit_matches_modular_protocol() {
 fn zk_muldiv_blindfold_shape_audit_matches_modular_protocol() {
     let case = crate::support::verifier_fixtures::zk_muldiv_case();
     let modular = support::zk_audit::audit_zk_blindfold_protocol_shape::<
-        Fr,
-        DoryScheme,
-        Pedersen<Bn254G1>,
+        DoryField,
+        DoryCurveScheme,
+        DoryVc,
         VerifierState<'_, Keccak>,
         _,
     >(&case.preprocessing, &case.public_io, &case.proof, None)
@@ -164,9 +162,7 @@ struct BlindFoldProofShape {
 }
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-fn blindfold_proof_shape(
-    proof: &jolt_blindfold::BlindFoldProof<Fr, Bn254G1>,
-) -> BlindFoldProofShape {
+fn blindfold_proof_shape(proof: &BlindFoldProof<DoryField, DoryG1>) -> BlindFoldProofShape {
     BlindFoldProofShape {
         auxiliary_rows: proof.auxiliary_row_commitments.len(),
         random_round_commitment_rows: proof.random_round_commitments.len(),

@@ -12,15 +12,18 @@
 
 #[path = "support/field.rs"]
 mod field;
+#[path = "support/fp128.rs"]
+mod fp128;
 #[path = "support/ops.rs"]
 mod ops;
 mod support;
 
 mod gpu {
-    use jolt_field::solinas::{Prime128Offset275, Prime128OffsetA7F7};
+    use jolt_field::solinas::{Prime128Offset275, Prime128Offset6A23801F};
     use jolt_metal::ErrorClass;
 
     use super::field::{edges, element, modulus, random_elements, TestField};
+    use super::fp128::{mul_u64_windows, mul_windows};
     use super::ops::{check_ops, library, run, Inputs, I64_EDGES, U64_EDGES, WRITE_NON_CANONICAL};
     use super::support::{gpu, SplitMix64};
 
@@ -76,43 +79,6 @@ mod gpu {
         fold2::<F>(lo, hi)
     }
 
-    /// `⌊((k + 1) · 2^128 − 1) / d⌋`, the largest `m` with `m · d` below
-    /// `(k + 1) · 2^128`.
-    fn window(k: u128, d: u128) -> u128 {
-        let (q, r) = (u128::MAX / d, u128::MAX % d);
-        (k + 1) * q + ((k + 1) * r + k) / d
-    }
-
-    /// Pairs whose product reaches the rare fold-2 branches.
-    ///
-    /// With `a = 2^127` and `b = 2m`, the product is `m · 2^128`, so the first
-    /// fold gives `C·m`. Taking `m = window(k, C)` puts `C·m` in
-    /// `[(k + 1) 2^128 − C, (k + 1) 2^128)`: for `k = 0` that is `[p, 2^128)`
-    /// (canonicalize), and for `k ≥ 1` it is `t2 = k` with
-    /// `t ≥ 2^128 − C·k` (overflow).
-    fn mul_windows<F: TestField>() -> Vec<(u128, u128)> {
-        let p = modulus::<F>();
-        [0, 1, 2, 3]
-            .into_iter()
-            .map(|k| 2 * window(k, F::OFFSET))
-            .filter(|&b| b < p)
-            .flat_map(|b| [(1 << 127, b), (b, 1 << 127)])
-            .collect()
-    }
-
-    /// Scalar products that reach the rare fold-2 branches of `mul_u64`:
-    /// `a = window(k, s)` puts `a · s` in `[(k + 1) 2^128 − s, (k + 1) 2^128)`,
-    /// which is inside the branch's window when `s ≤ C · max(k, 1)`.
-    fn mul_u64_windows<F: TestField>() -> Vec<(u128, u64)> {
-        let p = modulus::<F>();
-        let c = u64::try_from(F::OFFSET).unwrap();
-        [(0, 1), (0, 3), (0, c), (1, c), (2, 2 * c), (7, 5 * c)]
-            .into_iter()
-            .map(|(k, s)| (window(k, u128::from(s)), s))
-            .filter(|&(a, _)| a < p)
-            .collect()
-    }
-
     fn conformance<F: TestField>(test: &'static str, seed: u64) {
         let (_gpu, device) = gpu(test);
         let library = library::<F>(&device, &[], &[]);
@@ -127,7 +93,13 @@ mod gpu {
             .collect();
         pairs.extend(mul_windows::<F>());
         let random = random_elements::<F>(&mut words, 2 * RANDOM);
-        pairs.extend(random.chunks_exact(2).map(|pair| (pair[0], pair[1])));
+        pairs.extend(
+            random
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| (pair[0], pair[1])),
+        );
         let mul_branches: Vec<Fold2> = pairs.iter().map(|&(a, b)| mul_branch::<F>(a, b)).collect();
         for branch in [Fold2::Plain, Fold2::Canonicalize, Fold2::Overflow] {
             assert!(
@@ -198,8 +170,8 @@ mod gpu {
     }
 
     #[test]
-    fn fp128_a7f7_matches_jolt_field() {
-        conformance::<Prime128OffsetA7F7>("fp128_a7f7_matches_jolt_field", 0xf128_a7f7);
+    fn fp128_6a23801f_matches_jolt_field() {
+        conformance::<Prime128Offset6A23801F>("fp128_6a23801f_matches_jolt_field", 0xf128_6a23801f);
     }
 
     #[test]
@@ -210,11 +182,12 @@ mod gpu {
     #[test]
     fn non_canonical_output_is_rejected_on_read_back() {
         let (_gpu, device) = gpu("non_canonical_output_is_rejected_on_read_back");
-        let library = library::<Prime128OffsetA7F7>(&device, &[], &[]);
+        let library = library::<Prime128Offset6A23801F>(&device, &[], &[]);
         // SAFETY: the noncanonical writer only writes its thread index in the fresh three-element output.
-        let error =
-            unsafe { run::<Prime128OffsetA7F7>(&device, &library, WRITE_NON_CANONICAL, vec![], 3) }
-                .unwrap_err();
+        let error = unsafe {
+            run::<Prime128Offset6A23801F>(&device, &library, WRITE_NON_CANONICAL, vec![], 3)
+        }
+        .unwrap_err();
         assert_eq!(error.class(), ErrorClass::Fault, "{error}");
         assert!(error.to_string().contains("element 0"), "{error}");
     }

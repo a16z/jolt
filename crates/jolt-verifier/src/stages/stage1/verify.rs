@@ -1,7 +1,7 @@
 use jolt_claims::protocols::jolt::{geometry::spartan::SpartanOuterDimensions, JoltRelationId};
 use jolt_crypto::VectorCommitment;
 use jolt_field::Ring;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_transcript::FieldTranscript;
 
 use super::outer_remainder::{outer_remainder_input_values_from_uniskip_output, OuterRemainder};
@@ -27,7 +27,7 @@ pub fn verify<PCS, VC, T, ZkProof>(
     transcript: &mut T,
 ) -> Result<Stage1Output<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {
@@ -87,7 +87,7 @@ where
             1,
         )?;
 
-        // Append the 35 produced openings in canonical (declaration) order, matching
+        // Append the produced openings in canonical (declaration) order, matching
         // the prover's commitment order.
         sumchecks.append_output_claims(transcript, &claims.outer);
 
@@ -98,8 +98,10 @@ where
     }
 
     {
-        // The committed path grinds no stage-1 nonce (ZK runs over BN254 only,
-        // where no site needs one), so the slot must stay empty.
+        // The committed path grinds no stage-1 nonce, so the slot must stay
+        // empty: the committed sumcheck and BlindFold call
+        // `jolt_transcript::require_no_pow`, which rejects any field in which
+        // a site would need one.
         pow_nonces.require_absent(PowSite::Stage1)?;
         let uniskip = uniskip::verify_zk(
             checked,

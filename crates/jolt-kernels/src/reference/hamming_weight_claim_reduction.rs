@@ -2,18 +2,20 @@
 //! the committed chunk domain.
 //!
 //! The summand is
-//! `Σ_i G_i(k) · (γ^{3i} + γ^{3i+1}·eq(r_addr_bool, k) + γ^{3i+2}·eq(r_addr_virt_i, k))`
-//! — reducing each checked one-hot polynomial's Hamming-weight, booleanity,
-//! and virtualization claims to one fresh opening. Each `G_i(k) =
-//! Σ_j eq(r_cycle, j) · ra_i(k, j)` is the cycle fold of the committed one-hot
-//! grid at the shared stage-6b cycle point (the booleanity opening point's
-//! cycle suffix — every stage-6b member bound the same cycle challenges, so
-//! all three reduced claim families live at that cycle). The eq publics are
-//! one multilinear each over the chunk domain.
+//! `Σ_i G_i(k) · (h_i·γ^{3i} + γ^{3i+1}·eq(r_addr_bool, k) + γ^{3i+2}·eq(r_addr_virt_i, k))`,
+//! with `h_i` = 1 for instruction and bytecode and 0 for RAM — reducing each
+//! checked one-hot polynomial's booleanity and virtualization claims (plus the
+//! instruction and bytecode Hamming-weight claims) to one fresh opening. Each
+//! `G_i(k) = Σ_j eq(r_cycle, j) · ra_i(k, j)` is the cycle fold of the committed
+//! one-hot grid at the shared stage-6b cycle point (the booleanity opening
+//! point's cycle suffix — every stage-6b member bound the same cycle
+//! challenges, so the reduced booleanity and virtualization claims all live at
+//! that cycle). The eq publics are one multilinear each over the chunk domain.
 
 use std::collections::BTreeMap;
 
 use crate::ProverInputs;
+use jolt_claims::protocols::jolt::geometry::claim_reductions::hamming_weight::gamma_pow;
 use jolt_claims::protocols::jolt::{
     HammingWeightClaimReductionPublic, JoltCommittedPolynomial, JoltDerivedId, JoltPolynomialId,
     JoltRelationId,
@@ -92,33 +94,35 @@ impl<F: JoltField> PrepareKernel<F, HammingWeightClaimReduction<F>> for Referenc
         let k = 1u64 << dimensions.log_k_chunk;
         let eq_at_digit_zero =
             |point: &[F]| point.iter().map(|value| F::one() - *value).product::<F>();
-        for term in &relation.symbolic().output_expression::<F>().terms {
-            for factor in &term.factors {
-                match factor {
-                    Source::Opening(_) => {}
-                    Source::Derived(id) => {
-                        if derived_tables.contains_key(id) {
-                            continue;
-                        }
-                        let table = match id {
-                            JoltDerivedId::HammingWeightClaimReduction(
-                                HammingWeightClaimReductionPublic::EqBooleanityAtDigitZero,
-                            ) => Some(vec![eq_at_digit_zero(r_address); k as usize]),
-                            JoltDerivedId::HammingWeightClaimReduction(
-                                HammingWeightClaimReductionPublic::EqVirtualizationAtDigitZero(
-                                    index,
-                                ),
-                            ) => virtualization_points
-                                .get(*index)
-                                .map(|point| vec![eq_at_digit_zero(point); k as usize]),
-                            _ => None,
-                        };
-                        if let Some(table) = table {
-                            let _ = derived_tables.insert(*id, Polynomial::new(table));
-                        }
+        for factor in relation.symbolic().output_expression::<F>().sources() {
+            match factor {
+                Source::Opening(_) => {}
+                Source::Derived(id) => {
+                    if derived_tables.contains_key(id) {
+                        continue;
                     }
-                    Source::Challenge(_) => {}
+                    let table = match id {
+                        JoltDerivedId::HammingWeightClaimReduction(
+                            HammingWeightClaimReductionPublic::EqBooleanityAtDigitZero,
+                        ) => Some(vec![eq_at_digit_zero(r_address); k as usize]),
+                        JoltDerivedId::HammingWeightClaimReduction(
+                            HammingWeightClaimReductionPublic::EqVirtualizationAtDigitZero(index),
+                        ) => virtualization_points
+                            .get(*index)
+                            .map(|point| vec![eq_at_digit_zero(point); k as usize]),
+                        JoltDerivedId::HammingWeightClaimReduction(
+                            HammingWeightClaimReductionPublic::GammaPow(exponent),
+                        ) => Some(vec![
+                            gamma_pow(inputs.challenges.gamma, *exponent);
+                            k as usize
+                        ]),
+                        _ => None,
+                    };
+                    if let Some(table) = table {
+                        let _ = derived_tables.insert(*id, Polynomial::new(table));
+                    }
                 }
+                Source::Challenge(_) => {}
             }
         }
 

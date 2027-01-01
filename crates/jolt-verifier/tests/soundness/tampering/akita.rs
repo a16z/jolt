@@ -62,8 +62,8 @@ use jolt_verifier::stages::{
     },
     stage6b::outputs::{
         BytecodeReductionCyclePhaseOutputClaims, InstructionRaVirtualizationOutputClaims,
-        ProgramImageReductionCyclePhaseOutputClaims, RamHammingBooleanityOutputClaims,
-        RamRaVirtualizationOutputClaims, Stage6bOutputClaims,
+        ProgramImageReductionCyclePhaseOutputClaims, RamRaVirtualizationOutputClaims,
+        Stage6bOutputClaims,
     },
     stage7::{
         committed_reduction_address_phase::{
@@ -80,7 +80,7 @@ use crate::support::akita_fixtures::{
     akita_advice_case, akita_committed_muldiv_case, akita_muldiv_case, AkitaFixtureCase,
     AkitaJoltProof,
 };
-use crate::support::assert_rejects;
+use crate::support::{assert_rejects, tamper_manifest};
 
 type AkitaCommitment = <AkitaScheme as jolt_crypto::Commitment>::Output;
 
@@ -149,7 +149,6 @@ fn visit_stage1<F: JoltField>(claims: &mut Stage1OutputClaims<F>, f: &mut dyn Fn
         next_is_virtual,
         next_is_first_in_sequence,
         lookup_output,
-        should_jump,
         add_operands,
         subtract_operands,
         multiply_operands,
@@ -164,6 +163,8 @@ fn visit_stage1<F: JoltField>(claims: &mut Stage1OutputClaims<F>, f: &mut dyn Fn
         is_compressed,
         is_first_in_sequence,
         is_last_in_sequence,
+        halt,
+        halt_panic,
     } = outer_remainder;
     for scalar in [
         left_instruction_input,
@@ -186,7 +187,6 @@ fn visit_stage1<F: JoltField>(claims: &mut Stage1OutputClaims<F>, f: &mut dyn Fn
         next_is_virtual,
         next_is_first_in_sequence,
         lookup_output,
-        should_jump,
         add_operands,
         subtract_operands,
         multiply_operands,
@@ -201,6 +201,8 @@ fn visit_stage1<F: JoltField>(claims: &mut Stage1OutputClaims<F>, f: &mut dyn Fn
         is_compressed,
         is_first_in_sequence,
         is_last_in_sequence,
+        halt,
+        halt_panic,
     ] {
         f(scalar);
     }
@@ -223,7 +225,7 @@ fn visit_stage2<F: JoltField>(claims: &mut Stage2OutputClaims<F>, f: &mut dyn Fn
     let ProductRemainderOutputClaims {
         left_instruction_input,
         right_instruction_input,
-        jump_flag,
+        is_noop,
         write_lookup_output_to_rd,
         lookup_output,
         branch_flag,
@@ -245,7 +247,7 @@ fn visit_stage2<F: JoltField>(claims: &mut Stage2OutputClaims<F>, f: &mut dyn Fn
         inc,
         left_instruction_input,
         right_instruction_input,
-        jump_flag,
+        is_noop,
         write_lookup_output_to_rd,
         lookup_output,
         branch_flag,
@@ -399,7 +401,6 @@ fn visit_stage6b<F: JoltField>(claims: &mut Stage6bOutputClaims<F>, f: &mut dyn 
     let Stage6bOutputClaims {
         bytecode_read_raf,
         booleanity,
-        ram_hamming_booleanity,
         ram_ra_virtualization,
         instruction_ra_virtualization,
         bytecode_reduction,
@@ -427,8 +428,6 @@ fn visit_stage6b<F: JoltField>(claims: &mut Stage6bOutputClaims<F>, f: &mut dyn 
     for scalar in ram_ra.iter_mut() {
         f(scalar);
     }
-    let RamHammingBooleanityOutputClaims { ram_hamming_weight } = ram_hamming_booleanity;
-    f(ram_hamming_weight);
     let RamRaVirtualizationOutputClaims {
         ram_ra: virt_ram_ra,
     } = ram_ra_virtualization;
@@ -745,6 +744,73 @@ fn akita_proof_shape_tampers_reject() {
         &committed.proof,
         None,
     ));
+}
+
+/// Akita writes its opening into Jolt's argument string, so the verifier
+/// must read all of it: an appended byte fails the end-of-proof check, and a
+/// flipped byte inside Akita's messages fails the opening.
+#[test]
+fn akita_argument_string_tampers_reject() {
+    let _ = tamper_manifest::required_target("proof.narg");
+    let muldiv = akita_muldiv_case();
+    assert!(
+        !muldiv.proof.narg.is_empty(),
+        "the embedded Akita opening must write into the argument string"
+    );
+
+    let mut proof = muldiv.proof.clone();
+    proof.narg.push(0);
+    assert!(
+        matches!(
+            muldiv.verify_proof(&proof),
+            Err(VerifierError::NargNotConsumed)
+        ),
+        "an appended argument-string byte must fail the end-of-proof check"
+    );
+
+    let mut proof = muldiv.proof.clone();
+    let middle = proof.narg.len() / 2;
+    proof.narg[middle] ^= 1;
+    assert_rejects(muldiv.verify_proof(&proof));
+
+    let mut proof = muldiv.proof.clone();
+    let _ = proof.narg.pop();
+    assert_rejects(muldiv.verify_proof(&proof));
+}
+
+fn with_schedule_selection(proof: &AkitaJoltProof, selection: [u8; 32]) -> AkitaJoltProof {
+    let mut opening =
+        serde_json::to_value(&proof.joint_opening_proof).expect("opening proof should serialize");
+    *opening
+        .get_mut("schedule_selection")
+        .expect("opening proof should expose its schedule selection") =
+        serde_json::to_value(selection).expect("selection should serialize");
+    let mut tampered = proof.clone();
+    tampered.joint_opening_proof =
+        serde_json::from_value(opening).expect("changed opening proof should deserialize");
+    tampered
+}
+
+/// The trace batch's schedule row is the prover's choice; Jolt no longer
+/// absorbs it, so the verifier must reject any row other than the one the
+/// opening was proved under: a digest outside the catalog, and another
+/// fixture's valid row.
+#[test]
+fn akita_schedule_selection_tampers_reject() {
+    let muldiv = akita_muldiv_case();
+    let honest = muldiv.proof.joint_opening_proof.schedule_row_digest();
+
+    for byte in [0, 31] {
+        let mut selection = honest;
+        selection[byte] ^= 1;
+        assert_rejects(muldiv.verify_proof(&with_schedule_selection(&muldiv.proof, selection)));
+    }
+
+    for donor in [akita_advice_case(), akita_committed_muldiv_case()] {
+        let selection = donor.proof.joint_opening_proof.schedule_row_digest();
+        assert_ne!(selection, honest, "the donor must select a different row");
+        assert_rejects(muldiv.verify_proof(&with_schedule_selection(&muldiv.proof, selection)));
+    }
 }
 
 /// The advice case fails closed when its trusted-advice commitment is absent:

@@ -8,7 +8,7 @@ use jolt_crypto::{Bn254, JoltGroup};
 use jolt_dory::DoryScheme;
 use jolt_field::{Fr, One, Ring, Zero};
 use jolt_hyperkzg::{HyperKZGScheme, HyperKZGSetupParams};
-use jolt_openings::CommitmentScheme;
+use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 use jolt_poly::CompressedPoly;
 use jolt_r1cs::ConstraintMatrices;
 use jolt_spartan_prover::prove;
@@ -46,7 +46,7 @@ fn transcript() -> ProverState<Blake2b512> {
 
 fn hyperkzg_setup() -> (
     <HyperKZGScheme as CommitmentScheme>::ProverSetup,
-    <HyperKZGScheme as CommitmentScheme>::VerifierSetup,
+    <HyperKZGScheme as VerifierCommitmentScheme>::VerifierSetup,
 ) {
     let beta = Fr::from_u64(7);
     HyperKZGScheme::setup(HyperKZGSetupParams {

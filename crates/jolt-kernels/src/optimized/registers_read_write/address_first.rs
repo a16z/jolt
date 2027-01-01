@@ -5,6 +5,7 @@
 //! checkpoints parallelize the handoff to five cycle tables; the dead address
 //! equality buffer becomes the rs1 table. Gruen factoring handles the tail.
 
+use crate::optimized::support::eq_round_error;
 use core::mem::MaybeUninit;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
@@ -27,7 +28,8 @@ use rayon::prelude::*;
 use super::rows::{raw_rd_inc, RegisterCycleRow, SharedRdIndices};
 use crate::optimized::prefix_product::PrefixColumn;
 use crate::optimized::support::{
-    map_indices, pin_derived_term, BundleStore, GruenRoundMessage, RoundProgress,
+    fallible_collect_bytes, map_indices, pin_derived_term, pool_workers, BundleStore,
+    GruenRoundMessage, RoundProgress,
 };
 use crate::{KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError};
 
@@ -89,8 +91,46 @@ pub(super) struct AddressFirstKernel<F: JoltField> {
 }
 
 impl<F: JoltField> AddressFirstKernel<F> {
+    /// Peak bytes over the `prefix_cycles` cycles before the trace's constant
+    /// suffix that `prepare` keeps, or `None` past `usize::MAX`: the most of
+    /// the access rows' fallible collect (`fallible_collect_bytes`), the
+    /// handoff to the cycle rounds and the cycle rounds. The handoff holds the
+    /// rows, the increment checkpoints, the final register values and the `K`
+    /// bound address weights while it fills the five `prefix_cycles`-entry
+    /// cycle tables (`rs1` in the address eq table's allocation) through one
+    /// checkpoint value per chunk task; the cycle rounds hold the five tables
+    /// and reserve half their initial prefix for a possible binding
+    /// shrink copy. Preparation after the collect and
+    /// the address rounds hold the rows, the checkpoints, the eq table and at
+    /// most `K` checkpoint values per chunk task, less than the handoff; the
+    /// eq table's tensor factors, live while it fills, are not counted.
+    pub(super) fn peak_bytes(prefix_cycles: usize) -> Option<usize> {
+        let field = |count: usize| count.checked_mul(size_of::<F>());
+        let checkpoint = size_of::<[i128; 1 << REGISTER_ADDRESS_BITS]>();
+        let chunks = prefix_cycles.div_ceil(CHUNK);
+        let tables = field(prefix_cycles.checked_mul(5)?)?;
+        let handoff = [
+            prefix_cycles.checked_mul(size_of::<Access>())?,
+            chunks.checked_mul(checkpoint)?,
+            checkpoint,
+            field(1 << REGISTER_ADDRESS_BITS)?,
+            tables,
+            field(pool_workers().min(chunks))?,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)?;
+        let cycle_rounds = tables.checked_add(field(prefix_cycles.div_ceil(2))?)?;
+        Some(
+            fallible_collect_bytes::<Access>(prefix_cycles)?
+                .max(handoff)
+                .max(cycle_rounds),
+        )
+    }
+
+    /// `rd_carry` is the session that receives the rows' `rd` indices for the
+    /// default stage-5 kernel, if any.
     pub(super) fn prepare(
-        session: &mut ProofSession,
+        rd_carry: Option<&mut ProofSession>,
         witness: &dyn JoltWitnessPlane<F>,
         inputs: &ProverInputs<'_, F, RegistersReadWriteChecking<F>>,
     ) -> Result<Self, KernelError<F>> {
@@ -114,20 +154,19 @@ impl<F: JoltField> AddressFirstKernel<F> {
             .collect::<Result<_, _>>()?;
         let mut checkpoints = Vec::with_capacity(rows.len().div_ceil(CHUNK));
         let mut values = [0i128; 1 << REGISTER_ADDRESS_BITS];
-        let rd_indices = rows
-            .iter()
-            .enumerate()
-            .map(|(cycle, row)| {
-                if cycle % CHUNK == 0 {
-                    checkpoints.push(values);
-                }
-                if let Some(rd) = row.rd {
-                    values[usize::from(rd)] += row.inc;
-                }
-                row.rd
-            })
-            .collect();
-        session.park(SharedRdIndices::new(rd_indices, cycles));
+        let rd_indices = rows.iter().enumerate().map(|(cycle, row)| {
+            if cycle % CHUNK == 0 {
+                checkpoints.push(values);
+            }
+            if let Some(rd) = row.rd {
+                values[usize::from(rd)] += row.inc;
+            }
+            row.rd
+        });
+        match rd_carry {
+            Some(session) => session.park(SharedRdIndices::new(rd_indices.collect(), cycles)),
+            None => rd_indices.for_each(drop),
+        }
         let gruen =
             GruenSplitEqPolynomial::new(&inputs.points.rd_write_value, BindingOrder::LowToHigh);
         Ok(Self {
@@ -219,7 +258,8 @@ impl<F: JoltField> AddressFirstKernel<F> {
         UnivariatePoly::from_evals_and_hint(claim, &evals)
     }
 
-    fn bind(&mut self, r: F) {
+    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
+        let round = self.progress.bound();
         match &mut self.phase {
             Phase::Address {
                 rows,
@@ -323,17 +363,22 @@ impl<F: JoltField> AddressFirstKernel<F> {
                 val,
                 inc,
             } => {
+                let gruen_round = self
+                    .gruen
+                    .round_mut()
+                    .ok_or_else(|| eq_round_error(round))?;
                 for table in [rs1, rs2, wa, val, inc] {
                     let _ = table.bind(r);
                 }
-                self.gruen.bind(r);
+                gruen_round.bind(r);
             }
         }
         self.progress.advance();
+        Ok(())
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for AddressFirstKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for AddressFirstKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -342,9 +387,9 @@ impl<F: JoltField> ProveRounds<F> for AddressFirstKernel<F> {
         bind: Option<F>,
         round: usize,
         claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(r) = bind {
-            self.bind(r);
+            self.bind(r)?;
         }
         match &self.phase {
             Phase::Address {
@@ -381,31 +426,34 @@ impl<F: JoltField> ProveRounds<F> for AddressFirstKernel<F> {
                     |_x_out, e_out, acc| acc.map(|value| e_out * value),
                     |a, b| [a[0] + b[0], a[1] + b[1]],
                 );
-                self.gruen.checked_cubic(q[0], q[1], claim, round, || {
-                    self.gruen.par_fold_out_in_prefix(
-                        rs1.values.len().div_ceil(2),
-                        F::zero,
-                        |sum, pair, _, weight| {
-                            let row = 2 * pair + 1;
-                            *sum += weight
-                                * summand(
-                                    rs1.value(row),
-                                    rs2.value(row),
-                                    wa.value(row),
-                                    val.value(row),
-                                    inc.value(row),
-                                );
-                        },
-                        |_, weight, sum| weight * sum,
-                        |a, b| a + b,
-                    )
-                })
+                Ok(self
+                    .gruen
+                    .round()
+                    .ok_or_else(|| eq_round_error(round))?
+                    .checked_cubic(q[0], q[1], claim, round, || {
+                        self.gruen.par_fold_out_in_prefix(
+                            rs1.values.len().div_ceil(2),
+                            F::zero,
+                            |sum, pair, _, weight| {
+                                let row = 2 * pair + 1;
+                                *sum += weight
+                                    * summand(
+                                        rs1.value(row),
+                                        rs2.value(row),
+                                        wa.value(row),
+                                        val.value(row),
+                                        inc.value(row),
+                                    );
+                            },
+                            |_, weight, sum| weight * sum,
+                            |a, b| a + b,
+                        )
+                    })?)
             }
         }
     }
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

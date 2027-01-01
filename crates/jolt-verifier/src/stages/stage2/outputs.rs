@@ -256,7 +256,7 @@ mod tests {
         }))
         .unwrap();
         Stage2BatchSumchecks::<Fr> {
-            ram_read_write: RamReadWriteChecking::new(dimensions, log_k, Vec::new()),
+            ram_read_write: RamReadWriteChecking::new(dimensions, log_k, Vec::new(), Vec::new()),
             product_remainder: ProductRemainder::new(
                 SpartanProductDimensions::new(log_t),
                 fr(1),
@@ -359,7 +359,7 @@ mod tests {
             product_remainder: ProductRemainderOutputClaims {
                 left_instruction_input: fr(4),
                 right_instruction_input: fr(5),
-                jump_flag: fr(6),
+                is_noop: fr(6),
                 write_lookup_output_to_rd: fr(7),
                 lookup_output: fr(8),
                 branch_flag: fr(9),
@@ -462,7 +462,7 @@ mod tests {
     }
 
     /// Pins the reduction's alias declarations: each aliased id is distinct and
-    /// referenced by the reduction's own output `Expr` (so the batch fold
+    /// referenced by the reduction's own output expression (so the batch fold
     /// constrains the wire cell), and each canonical source is absorbed by the
     /// product remainder (so the value the copy is checked against is
     /// Fiat-Shamir-bound). The point-slice identity the value-only check relies
@@ -496,7 +496,7 @@ mod tests {
             );
             assert!(
                 expression_openings.contains(&aliased),
-                "aliased opening {aliased:?} is not referenced by the reduction's output Expr",
+                "aliased opening {aliased:?} is not referenced by the reduction's output expression",
             );
             assert!(
                 source_wire_openings.contains(&source.into()),

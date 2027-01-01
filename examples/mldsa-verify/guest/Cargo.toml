@@ -1,0 +1,23 @@
+[package]
+name = "mldsa-verify-guest"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+guest = []
+field-inline = ["jolt/field-inline"]
+
+[dependencies]
+jolt = { package = "jolt-sdk", path = "../../../jolt-sdk" }
+mldsa-verifier = { path = "../verifier" }
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[[bin]]
+name = "mldsa-verify-guest"
+path = "src/main.rs"
+test = false
+bench = false

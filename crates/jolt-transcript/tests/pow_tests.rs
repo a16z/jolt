@@ -27,7 +27,7 @@ fn verifier(narg: &[u8]) -> VerifierState<'_, Keccak> {
 
 fn bytes(values: &[F8]) -> Vec<u8> {
     let mut out = vec![0u8; values.len()];
-    for (value, byte) in values.iter().zip(out.chunks_exact_mut(1)) {
+    for (value, byte) in values.iter().zip(out.as_chunks_mut::<1>().0) {
         value.to_bytes_le(byte);
     }
     out
@@ -261,11 +261,11 @@ fn verifier_message_oracle_matches_sending_then_squeezing_and_leaves_the_transcr
     let mut live = prover();
     let search = ProverTranscript::verifier_message_oracle(&live);
     let mut probed = [0u8; 200];
-    search(b"candidate", &mut probed);
+    search(b"candidate-012345", &mut probed);
 
     // One prover message of the candidate's bytes, absorbed in one call.
     let mut sent = prover();
-    sent.send(b"candidate");
+    sent.send(b"candidate-012345");
     assert_eq!(sent.verifier_message::<[u8; 200]>(), probed);
 
     let mut untouched = prover();

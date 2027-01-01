@@ -133,6 +133,7 @@ fn production_sources(workspace: &Path) -> Vec<PackageSource> {
                     "jolt-verifier"
                         | "jolt-dory"
                         | "jolt-akita"
+                        | "jolt-akita-verifier"
                         | "jolt-spartan-verifier"
                         | "jolt-hyperkzg"
                 )
@@ -453,6 +454,10 @@ impl<'ast> Visit<'ast> for InventoryVisitor {
         if is_named_absorb || is_transcript_method {
             self.record_absorb(&method, expression);
         }
+        if hands_off_transcript(&method) && receives_transcript {
+            self.record_absorb(&method, expression);
+            self.record_challenge(&method);
+        }
         visit::visit_expr_method_call(self, expression);
     }
 
@@ -479,6 +484,12 @@ impl<'ast> Visit<'ast> for InventoryVisitor {
         {
             self.record_absorb(name, expression);
         }
+        // A protocol that runs on the caller's transcript (Akita's embedded
+        // opening) absorbs and draws there, outside this scan.
+        if hands_off_transcript(name) && arguments.to_ascii_lowercase().contains("transcript") {
+            self.record_absorb(name, expression);
+            self.record_challenge(name);
+        }
         visit::visit_expr_call(self, expression);
     }
 
@@ -500,6 +511,16 @@ impl<'ast> Visit<'ast> for InventoryVisitor {
                 context,
                 invocation.tokens.to_string().replace(' ', "")
             ));
+        }
+        // Macro bodies are opaque token streams, so find hand-offs by text.
+        let tokens = invocation.tokens.to_string().replace(' ', "");
+        if tokens.to_ascii_lowercase().contains("transcript") {
+            for name in HANDS_OFF_TRANSCRIPT {
+                if tokens.contains(&format!(".{name}(")) || tokens.contains(&format!("::{name}(")) {
+                    self.record_absorb(name, &invocation.tokens);
+                    self.record_challenge(name);
+                }
+            }
         }
         visit::visit_macro(self, invocation);
     }
@@ -555,6 +576,15 @@ fn prover_only_name(name: &str) -> bool {
     name.starts_with("prove") || name.starts_with("commit_round")
 }
 
+/// Calls that hand the caller's transcript to a protocol outside the scanned
+/// crates. Calls between scanned crates (`verify_batch`) are already covered
+/// by their callee's sites, and `check_eof` neither absorbs nor draws.
+const HANDS_OFF_TRANSCRIPT: [&str; 1] = ["batched_verify_embedded"];
+
+fn hands_off_transcript(name: &str) -> bool {
+    HANDS_OFF_TRANSCRIPT.contains(&name)
+}
+
 fn is_challenge_call(name: &str) -> bool {
     matches!(name, "challenge" | "challenge_vector" | "challenge_powers")
 }
@@ -562,7 +592,15 @@ fn is_challenge_call(name: &str) -> bool {
 fn is_absorb_method(name: &str) -> bool {
     matches!(
         name,
-        "append" | "append_bytes" | "append_to_transcript" | "append_values" | "check_public_grind"
+        "append"
+            | "append_bytes"
+            | "append_private"
+            | "append_to_transcript"
+            | "append_values"
+            | "bind_derived"
+            | "check_public_grind"
+            | "receive_values"
+            | "send_values"
     )
 }
 
@@ -572,6 +610,7 @@ fn is_source_type(name: &str) -> bool {
         "AkitaJointOpeningProof"
             | "ClearProofClaims"
             | "CommittedProgramPreprocessing"
+            | "FieldProgramWire"
             | "JoltCommitments"
             | "JoltDevice"
             | "JoltProgramPreprocessing"

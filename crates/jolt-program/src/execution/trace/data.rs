@@ -63,6 +63,12 @@ impl TraceData {
         Ok(data)
     }
 
+    /// Recover all execution rows, including padding, for buffer reuse.
+    /// Any field-event sidecar is discarded.
+    pub fn into_rows(self) -> Vec<JoltTraceRow> {
+        self.rows
+    }
+
     pub fn rows(&self) -> &[JoltTraceRow] {
         &self.rows
     }
@@ -77,6 +83,15 @@ impl TraceData {
 
     pub fn proof_len(&self) -> usize {
         self.proof_len
+    }
+
+    /// Bytes the row and field-event buffers hold on the heap, at capacity.
+    pub fn heap_bytes(&self) -> usize {
+        #[cfg(feature = "field-inline")]
+        let events = self.field_events.capacity() * size_of::<FieldEvent>();
+        #[cfg(not(feature = "field-inline"))]
+        let events = 0;
+        self.rows.capacity() * size_of::<JoltTraceRow>() + events
     }
 
     #[expect(

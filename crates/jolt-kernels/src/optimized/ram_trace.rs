@@ -1,9 +1,11 @@
 //! Sparse per-cycle RAM addresses and values shared across RAM kernels.
-//! [`SharedRamAddresses`] survives stages 2–6b; [`RamAccessColumns`] owns the
-//! stage-2-only values.
+//! [`SharedRamAddresses`] survives stages 2–6b; each [`RamAccessColumns`] owns
+//! one generation of values, collected in stage 2 and again in stage 4.
 
 use core::marker::PhantomData;
 use std::ops::Index;
+#[cfg(feature = "parallel")]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use jolt_field::JoltField;
@@ -25,7 +27,11 @@ const SPLIT_CHUNK: usize = 1 << 16;
 #[cfg(feature = "parallel")]
 const PAR_CHUNK: usize = 1 << 14;
 
-/// `addresses` sentinel for cycles with no (remappable) RAM access.
+/// `addresses` sentinel for cycles with no (remappable) RAM access. The RAM
+/// geometry admits `log_K = 32`, but `encode_address` refuses a remapped
+/// address equal to the sentinel, so the optimized kernels cannot prove an
+/// access to the last word of a `2^32`-word domain; they fail instead of
+/// treating it as no access.
 pub(crate) const NO_ACCESS: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WitnessBundle)]
@@ -55,11 +61,36 @@ fn encode_address<F: JoltField>(address: Option<u64>) -> Result<u32, KernelError
     }
 }
 
+/// Bytes `value_generations` collected generations of RAM access columns
+/// hold over `prefix_cycles` cycles before the trace's constant suffix, or
+/// `None` past `usize::MAX`: the `u32` address column once, one backing
+/// however many handles and generations share it, and the two `u64` value
+/// columns of each [`RamAccessColumns::collect_full`] call, each truncated to
+/// at most `prefix_cycles` entries. Excludes allocator slack.
+pub fn ram_access_columns_bytes(prefix_cycles: usize, value_generations: usize) -> Option<usize> {
+    let row_bytes = value_generations
+        .checked_mul(2 * size_of::<u64>())?
+        .checked_add(size_of::<u32>())?;
+    prefix_cycles.checked_mul(row_bytes)
+}
+
+/// Bytes a [`RamAccessColumns::collect_full`] call holds while it collects,
+/// beyond its generation's share of [`ram_access_columns_bytes`], or `None`
+/// past `usize::MAX`: each value column's row at the constant suffix,
+/// collected before the truncation, and the copy one column's
+/// `shrink_to_fit` may allocate beside the other. Excludes collector
+/// bookkeeping.
+pub fn ram_value_collection_bytes(prefix_cycles: usize) -> Option<usize> {
+    prefix_cycles.checked_add(2)?.checked_mul(size_of::<u64>())
+}
+
 /// A logical RAM address column with an implicit no-access suffix.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct RamAddresses {
     values: Vec<u32>,
     cycles: usize,
+    /// `validate_addresses` reuses this maximum instead of rescanning the trace for each RAM kernel.
+    max_address: Option<u32>,
 }
 
 impl RamAddresses {
@@ -71,7 +102,16 @@ impl RamAddresses {
             .map_or(0, |i| i + 1);
         values.truncate(prefix);
         values.shrink_to_fit();
-        Self { values, cycles }
+        let accessed = |address: &u32| *address != NO_ACCESS;
+        #[cfg(feature = "parallel")]
+        let max_address = values.par_iter().copied().filter(accessed).max();
+        #[cfg(not(feature = "parallel"))]
+        let max_address = values.iter().copied().filter(accessed).max();
+        Self {
+            values,
+            cycles,
+            max_address,
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -113,31 +153,18 @@ pub(crate) struct SharedRamAddresses(pub(crate) Arc<RamAddresses>);
 
 impl SharedRamAddresses {
     /// Collect once, then return shared references.
-    #[expect(
-        clippy::expect_used,
-        reason = "the entry is parked by this function right above the read"
-    )]
     pub fn shared<F: JoltField>(
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
         log_t: usize,
     ) -> Result<Arc<RamAddresses>, KernelError<F>> {
-        if session.state::<Self>().is_none() {
-            let cycles = 1usize << log_t;
-            let [addresses] = collect_split_columns::<F, RamAddressBundle, u32, 1>(
-                witness,
-                cycles,
-                [NO_ACCESS],
-                |bundle| encode_address(bundle.address.0).map(|address| [address]),
-            )?;
-            session.park(Self(Arc::new(RamAddresses::new(addresses, cycles))));
-        }
-        let addresses = Arc::clone(
-            &session
-                .state::<Self>()
-                .expect("RAM address column parked above")
-                .0,
-        );
+        let addresses = if let Some(shared) = session.state::<Self>() {
+            Arc::clone(&shared.0)
+        } else {
+            let addresses = collect_addresses(witness, log_t)?;
+            session.park(Self(Arc::clone(&addresses)));
+            addresses
+        };
         // Reuse by type must not cross trace domains.
         if addresses.len() != 1usize << log_t {
             return Err(KernelError::TableSizeMismatch {
@@ -148,6 +175,21 @@ impl SharedRamAddresses {
         }
         Ok(addresses)
     }
+}
+
+/// Remapped addresses with the trace's implicit no-access suffix.
+pub(crate) fn collect_addresses<F: JoltField>(
+    witness: &dyn JoltWitnessPlane<F>,
+    log_t: usize,
+) -> Result<Arc<RamAddresses>, KernelError<F>> {
+    let cycles = 1usize << log_t;
+    let [addresses] = collect_split_columns::<F, RamAddressBundle, u32, 1>(
+        witness,
+        cycles,
+        [NO_ACCESS],
+        |bundle| encode_address(bundle.address.0).map(|address| [address]),
+    )?;
+    Ok(Arc::new(RamAddresses::new(addresses, cycles)))
 }
 
 fn collect_split_columns<F: JoltField, B, T, const N: usize>(
@@ -293,6 +335,8 @@ pub(crate) struct RamAccessColumns {
     pub pre_values: Vec<u64>,
     /// Post-access word value per cycle (equals the pre-value for reads).
     pub post_values: Vec<u64>,
+    #[cfg(feature = "parallel")]
+    pub first_accesses: Option<Vec<u32>>,
 }
 
 impl RamAccessColumns {
@@ -300,9 +344,8 @@ impl RamAccessColumns {
     ///
     /// Two bundle passes instead of one fused pass: the `u32` address column
     /// outlives the `u64` values by four stages, so it is collected on its
-    /// own. Stage 4 calls this again rather than parking the values from
-    /// stage 2 — re-reading the trace is cheaper than keeping `16·T` bytes
-    /// resident across stages 2–4.
+    /// own. Unless stage 2 retains the columns for stage 4, a second trace read avoids holding
+    /// up to `16·T` bytes of value data between stages.
     pub fn collect_full<F: JoltField>(
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
@@ -310,12 +353,18 @@ impl RamAccessColumns {
     ) -> Result<Self, KernelError<F>> {
         let cycles = 1usize << log_t;
         let addresses = SharedRamAddresses::shared(session, witness, log_t)?;
-        let [mut pre_values, mut post_values] = collect_split_columns::<F, RamValueBundle, u64, 2>(
+
+        let values = collect_split_columns::<F, RamValueBundle, u64, 2>(
             witness,
             cycles,
             [0, 0],
-            |bundle| Ok([bundle.pre_value.0, bundle.post_value.0]),
+            |bundle| Ok(RamAccessColumns::split_values(bundle)),
         )?;
+        Ok(Self::from_values(addresses, values))
+    }
+
+    fn from_values(addresses: Arc<RamAddresses>, values: [Vec<u64>; 2]) -> Self {
+        let [mut pre_values, mut post_values] = values;
         let prefix = pre_values
             .iter()
             .zip(&post_values)
@@ -325,11 +374,40 @@ impl RamAccessColumns {
         post_values.truncate(prefix);
         pre_values.shrink_to_fit();
         post_values.shrink_to_fit();
-        Ok(Self {
+        Self {
             addresses,
             pre_values,
             post_values,
-        })
+            #[cfg(feature = "parallel")]
+            first_accesses: None,
+        }
+    }
+
+    /// Earliest cycle for each address, or `u32::MAX` if untouched. Callers limit the
+    /// scanned prefix to at most `u32::MAX` rows so no cycle index equals the sentinel.
+    #[cfg(feature = "parallel")]
+    fn find_first_accesses(&self, addresses: usize) -> Vec<u32> {
+        let first: Vec<AtomicU32> = (0..addresses)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(u32::MAX))
+            .collect();
+        self.addresses
+            .prefix()
+            .par_iter()
+            .enumerate()
+            .for_each(|(cycle, &address)| {
+                if let Some(slot) = first.get(address as usize) {
+                    let c = cycle as u32;
+                    if c < slot.load(Ordering::Relaxed) {
+                        let _ = slot.fetch_min(c, Ordering::Relaxed);
+                    }
+                }
+            });
+        first.into_iter().map(AtomicU32::into_inner).collect()
+    }
+
+    fn split_values(bundle: &RamValueBundle) -> [u64; 2] {
+        [bundle.pre_value.0, bundle.post_value.0]
     }
 
     #[inline]
@@ -351,25 +429,56 @@ impl RamAccessColumns {
         self.pre_values.len().max(self.post_values.len())
     }
 
-    /// Recover initial values from each address's first access; untouched
-    /// addresses retain their final value.
-    ///
-    /// WARNING: RAM sumchecks enforce the assumed trace/final-image agreement.
     pub fn reconstruct_val_init<F: JoltField>(&self, val_final: Vec<F>) -> Vec<F> {
-        let mut val_init = val_final;
-        let mut seen = vec![false; val_init.len()];
-        for (cycle, &address) in self.addresses.prefix().iter().enumerate() {
-            if address == NO_ACCESS {
-                continue;
-            }
-            let address = address as usize;
-            if !seen[address] {
-                seen[address] = true;
-                val_init[address] = F::from_u64(self.pre_value(cycle));
-            }
+        #[cfg(feature = "parallel")]
+        if u32::try_from(self.addresses.prefix().len()).is_ok() {
+            let found;
+            let first = if let Some(first) = &self.first_accesses {
+                first
+            } else {
+                found = self.find_first_accesses(val_final.len());
+                &found
+            };
+            let mut val_init = val_final;
+            val_init
+                .par_iter_mut()
+                .zip(first)
+                .for_each(|(value, &cycle)| {
+                    if cycle != u32::MAX {
+                        *value = F::from_u64(self.pre_value(cycle as usize));
+                    }
+                });
+            return val_init;
         }
-        val_init
+        val_init_from_first_accesses(
+            val_final,
+            self.addresses
+                .prefix()
+                .iter()
+                .enumerate()
+                .filter(|(_, address)| **address != NO_ACCESS)
+                .map(|(cycle, &address)| (address as usize, self.pre_value(cycle))),
+        )
     }
+}
+
+/// Recover initial values from cycle-ordered accesses; untouched addresses
+/// retain their final value.
+///
+/// WARNING: RAM sumchecks enforce the assumed trace/final-image agreement.
+pub(crate) fn val_init_from_first_accesses<F: JoltField>(
+    val_final: Vec<F>,
+    accesses: impl Iterator<Item = (usize, u64)>,
+) -> Vec<F> {
+    let mut val_init = val_final;
+    let mut seen = vec![false; val_init.len()];
+    for (address, pre_value) in accesses {
+        if !seen[address] {
+            seen[address] = true;
+            val_init[address] = F::from_u64(pre_value);
+        }
+    }
+    val_init
 }
 
 pub(crate) fn validate_addresses<F: JoltField>(
@@ -377,9 +486,8 @@ pub(crate) fn validate_addresses<F: JoltField>(
     ram_k: usize,
 ) -> Result<(), KernelError<F>> {
     if addresses
-        .prefix()
-        .iter()
-        .any(|&address| address != NO_ACCESS && address as usize >= ram_k)
+        .max_address
+        .is_some_and(|address| address as usize >= ram_k)
     {
         return Err(KernelError::InvariantViolation {
             reason: "RAM access address remapped beyond ram_K",
@@ -388,75 +496,129 @@ pub(crate) fn validate_addresses<F: JoltField>(
     Ok(())
 }
 
-/// Address fold: `out[j] = eq_address[addresses[j]]`, or zero without access.
-pub(crate) fn fold_addresses<F: JoltField>(addresses: &RamAddresses, eq_address: &[F]) -> Vec<F> {
-    let mut values: Vec<F> = addresses
-        .prefix()
-        .iter()
-        .map(|&address| {
-            if address == NO_ACCESS {
-                F::zero()
-            } else {
-                eq_address[address as usize]
-            }
-        })
-        .collect();
-    values.resize(addresses.len(), F::zero());
-    values
-}
+/// Bytes of `ram_k`-entry sums [`fold_parts`] may hold beside its result.
+#[cfg(feature = "parallel")]
+const FOLD_PART_BYTES: usize = 256 << 20;
 
-const FOLD_CYCLES_CHUNK: usize = 1 << 20;
+/// Sums a `ram_k`-entry table over `items`, in contiguous parts on the pool
+/// under `parallel`: `add_part(sum, first, part)` adds the terms of `part`,
+/// whose first item is `items[first]`, into the part's own zeroed `sum`, and
+/// the sums are added.
+pub(crate) fn fold_parts<F: JoltField, T: Sync>(
+    items: &[T],
+    ram_k: usize,
+    add_part: impl Fn(&mut [F], usize, &[T]) + Sync,
+) -> Vec<F> {
+    let fold_part = |first: usize, part: &[T]| {
+        let mut sum = vec![F::zero(); ram_k];
+        add_part(&mut sum, first, part);
+        sum
+    };
+
+    #[cfg(feature = "parallel")]
+    {
+        let extra_parts = FOLD_PART_BYTES / (ram_k * size_of::<F>()).max(1);
+        let parts = rayon::current_num_threads().min(1 + extra_parts);
+        // A part shorter than the address space would spend more on its sum
+        // than on its items.
+        let part_len = items.len().div_ceil(parts).max(ram_k).max(1);
+        items
+            .par_chunks(part_len)
+            .enumerate()
+            .map(|(index, part)| fold_part(index * part_len, part))
+            .reduce_with(|mut sum, part| {
+                sum.par_iter_mut()
+                    .zip(part)
+                    .with_min_len(1 << 12)
+                    .for_each(|(sum, value)| *sum += value);
+                sum
+            })
+            .unwrap_or_else(|| vec![F::zero(); ram_k])
+    }
+    #[cfg(not(feature = "parallel"))]
+    fold_part(0, items)
+}
 
 /// Cycle fold of the one-hot `ra` grid:
 /// `out[k] = Σ_j eq(r_cycle, j) · ra(k, j) = Σ_{j : addresses[j] = k} eq_cycle[j]`.
-/// Eq values are generated in chunks from `e_hi ⊗ e_lo`.
 pub(crate) fn fold_cycles<F: JoltField>(
     addresses: &RamAddresses,
     r_cycle: &[F],
     ram_k: usize,
 ) -> Vec<F> {
-    let addresses = addresses.prefix();
     let mid = r_cycle.len() / 2;
     let (r_hi, r_lo) = r_cycle.split_at(mid);
     let e_hi = EqPolynomial::<F>::evals(r_hi, None);
     let e_lo = EqPolynomial::<F>::evals(r_lo, None);
     let lo_bits = r_lo.len();
     let lo_mask = e_lo.len() - 1;
-
-    let mut out = vec![F::zero(); ram_k];
-    let mut staging: Vec<F> = vec![F::zero(); FOLD_CYCLES_CHUNK.min(addresses.len())];
-    for (chunk_index, chunk) in addresses.chunks(FOLD_CYCLES_CHUNK).enumerate() {
-        let base = chunk_index * FOLD_CYCLES_CHUNK;
-        let staging = &mut staging[..chunk.len()];
-        let fill = |(offset, slot): (usize, &mut F)| {
-            let j = base + offset;
-            *slot = e_hi[j >> lo_bits] * e_lo[j & lo_mask];
-        };
-        #[cfg(feature = "parallel")]
-        staging
-            .par_iter_mut()
-            .enumerate()
-            .with_min_len(1 << 10)
-            .for_each(fill);
-        #[cfg(not(feature = "parallel"))]
-        staging.iter_mut().enumerate().for_each(fill);
-
-        for (&address, &eq) in chunk.iter().zip(staging.iter()) {
+    fold_parts(addresses.prefix(), ram_k, |out, first_cycle, part| {
+        for (offset, &address) in part.iter().enumerate() {
             if address != NO_ACCESS {
-                out[address as usize] += eq;
+                let j = first_cycle + offset;
+                out[address as usize] += e_hi[j >> lo_bits] * e_lo[j & lo_mask];
             }
         }
-    }
-    out
+    })
 }
 
 #[cfg(test)]
-#[expect(clippy::panic, reason = "test module")]
+#[expect(clippy::panic, clippy::unwrap_used, reason = "test module")]
 mod tests {
     use jolt_field::Fr;
     use jolt_witness::testing::with_sample_backend;
 
     use super::*;
+    use crate::optimized::testing::{with_ram_fixture, FixtureShape, RamOp};
+
+    fn requested_bytes<T>(column: &Vec<T>) -> usize {
+        column.capacity() * size_of::<T>()
+    }
+
+    /// Collected RAM access columns request exactly the bytes
+    /// `ram_access_columns_bytes` reserves over the fixture's proof rows, whose
+    /// last row accesses RAM: stage 2's generation alone and with stage 4's
+    /// beside it, as while stage 2's awaits its background drop. Every
+    /// collection shares the parked address backing, counted once, and brings
+    /// two value columns of its own.
+    #[test]
+    fn access_column_generations_request_the_reserved_bytes() {
+        let shape = FixtureShape {
+            log_t: 6,
+            ram_k: 16,
+        };
+        let ops = vec![
+            RamOp::Write { word: 2, post: 7 },
+            RamOp::Read { word: 2 },
+            RamOp::None,
+            RamOp::Write { word: 3, post: 9 },
+        ];
+        with_ram_fixture(shape, ops, |witness| {
+            let prefix_cycles = witness.random_access().unwrap().physical_cycles();
+            assert!(prefix_cycles < 1 << shape.log_t);
+            let mut session = ProofSession::default();
+            let stage2 =
+                RamAccessColumns::collect_full::<Fr>(&mut session, witness, shape.log_t).unwrap();
+            let addresses =
+                SharedRamAddresses::shared::<Fr>(&mut session, witness, shape.log_t).unwrap();
+            let values = |columns: &RamAccessColumns| {
+                requested_bytes(&columns.pre_values) + requested_bytes(&columns.post_values)
+            };
+            assert!(Arc::ptr_eq(&stage2.addresses, &addresses));
+            assert_eq!(
+                requested_bytes(&addresses.values) + values(&stage2),
+                ram_access_columns_bytes(prefix_cycles, 1).unwrap()
+            );
+
+            let stage4 =
+                RamAccessColumns::collect_full::<Fr>(&mut session, witness, shape.log_t).unwrap();
+            assert!(Arc::ptr_eq(&stage4.addresses, &addresses));
+            assert_eq!(
+                requested_bytes(&addresses.values) + values(&stage2) + values(&stage4),
+                ram_access_columns_bytes(prefix_cycles, 2).unwrap()
+            );
+        });
+    }
 
     #[test]
     fn rejects_session_carry_from_another_cycle_domain() {
@@ -477,5 +639,38 @@ mod tests {
                 }
             ));
         });
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn find_first_accesses_matches_serial_reference_under_hot_contention() {
+        let addresses_count = 64usize;
+        let trace_addrs: Vec<u32> = (0..65_536)
+            .map(|c| match c {
+                12_345 | 50_000 => 40,
+                65_535 => 63,
+                c if c % 3 == 0 => (c % 7) as u32,
+                c if c % 17 == 1 => (addresses_count + 5) as u32,
+                _ => NO_ACCESS,
+            })
+            .collect();
+        let mut expected = vec![u32::MAX; addresses_count];
+        for (cycle, &addr) in trace_addrs.iter().enumerate() {
+            if let Some(first) = expected.get_mut(addr as usize) {
+                *first = (*first).min(cycle as u32);
+            }
+        }
+        let mk = |addrs: Vec<u32>| RamAccessColumns {
+            addresses: Arc::new(addrs.into()),
+            pre_values: Vec::new(),
+            post_values: Vec::new(),
+            first_accesses: None,
+        };
+        assert_eq!(
+            mk(trace_addrs).find_first_accesses(addresses_count),
+            expected
+        );
+        assert_eq!(mk(Vec::new()).find_first_accesses(8), vec![u32::MAX; 8]);
+        assert_eq!(mk(Vec::new()).find_first_accesses(0), Vec::<u32>::new());
     }
 }

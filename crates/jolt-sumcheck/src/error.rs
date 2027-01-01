@@ -1,9 +1,15 @@
+use std::error::Error;
+
 use jolt_field::Field;
 use jolt_transcript::VerificationError;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SumcheckError<F: Field> {
+    /// A private transport failed inside a sumcheck recorder.
+    #[error("private sumcheck channel: {0}")]
+    PrivateChannel(#[source] Box<dyn Error + Send + Sync>),
+
     /// Round check failed: the domain sum did not match the expected value
     /// carried forward from the previous round.
     #[error("round {round}: expected sum {expected}, got {actual}")]
@@ -18,19 +24,42 @@ pub enum SumcheckError<F: Field> {
     /// A round polynomial exceeded the declared degree bound.
     #[error("degree bound exceeded: degree {got}, max {max}")]
     DegreeBoundExceeded {
-        /// Actual degree of the offending round polynomial.
+        /// Reported degree; fixed-work validation may include trailing zeros.
         got: usize,
         /// Maximum allowed degree from the claim.
         max: usize,
     },
 
-    /// A batch with rounds to prove declared a maximum degree of zero. A
-    /// sumcheck round polynomial must have degree at least 1 — the same
-    /// invariant `SumcheckClaim::new` enforces on the verify side.
-    #[error("batch declares max degree 0 with {max_num_vars} rounds to prove")]
+    /// A batch member's round polynomial exceeded the round's scheduled
+    /// degree bound.
+    #[error("round {round}: batch member {member} sent degree {got}, schedule allows {max}")]
+    RoundDegreeBoundExceeded {
+        round: usize,
+        member: usize,
+        /// Degree of the member's polynomial, ignoring zero leading
+        /// coefficients.
+        got: usize,
+        max: usize,
+    },
+
+    /// A batch member declared a round degree above its own degree bound.
+    #[error("batch member {member} declares round {round} at degree {got}, above its bound {max}")]
+    MemberRoundDegreeAboveBound {
+        member: usize,
+        round: usize,
+        got: usize,
+        max: usize,
+    },
+
+    /// A batch's degree schedule gives one of its rounds degree zero. A
+    /// sumcheck round polynomial must have degree at least 1, the invariant
+    /// `SumcheckClaim::new` enforces on the verify side.
+    #[error("batch schedules round {round} of its {max_num_vars} at degree 0")]
     ZeroBatchDegree {
         /// Number of rounds that would need round polynomials.
         max_num_vars: usize,
+        /// The first round scheduled at degree 0.
+        round: usize,
     },
 
     /// A batch member declared more rounds than the batch contains.
@@ -254,10 +283,44 @@ pub enum SumcheckError<F: Field> {
     #[error("integer sumcheck domain of size {domain_size} is not distinct in the field")]
     IntegerDomainNotDistinct { domain_size: usize },
 
+    /// A sumcheck round declared degree bound zero where at least one is required.
+    #[error("sumcheck degree bound must be at least 1")]
+    ZeroDegreeBound,
+
+    /// The prover kernel's round count disagrees with the instance.
+    #[error("sumcheck instance declares {expected} rounds, prover reports {got}")]
+    RoundCountMismatch { expected: usize, got: usize },
+
+    /// An equality-factored instance's equality point has the wrong length.
+    #[error("equality point has {got} coordinates for {expected} rounds")]
+    EqualityPointLengthMismatch { expected: usize, got: usize },
+
+    /// A single-instance shape whose proof size `degree × rounds` overflows.
+    #[error("sumcheck shape of {rounds} rounds at degree {degree} is not representable")]
+    ShapeOverflow { rounds: usize, degree: usize },
+
+    /// An equality-factored instance declared no rounds.
+    #[error("equality-factored sumcheck needs at least one round")]
+    EqFactoredZeroRounds,
+
+    /// A fixed-width round carries a different number of wire coefficients
+    /// than its public degree bound.
+    #[error("round {round}: expected {expected} wire coefficients, got {got}")]
+    WrongRoundWidth {
+        round: usize,
+        expected: usize,
+        got: usize,
+    },
+
     /// The transcript refused a challenge draw: the challenge codec does not
     /// support the request, or its rejection pool ran out.
     #[error("transcript rejected a challenge draw")]
     TranscriptRejected,
+
+    /// A kernel asked its split-eq state for a round handle at `round`, and the
+    /// state returned `None` because every one of its rounds is already bound.
+    #[error("round {round}: the equality state has no unbound round")]
+    InvalidEqRoundState { round: usize },
 }
 
 impl<F: Field> From<VerificationError> for SumcheckError<F> {

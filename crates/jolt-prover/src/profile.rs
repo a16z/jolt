@@ -14,13 +14,16 @@
 //!
 //! Pipeline: guest compile/decode, modular preprocessing and trace
 //! (`TracerBackend`), derived `ProverConfig`, `TraceBackend` witness, the
-//! compiled protocol's prove over the selected backend — `dory::prove`, or
-//! `akita::prove` on the Akita build (artifact names gain an `_akita`
-//! suffix so the two protocols' runs never collide) — and a full
-//! `jolt_verifier::verify` as the correctness gate. PCS setup, prove, and
+//! compiled protocol's prove over the selected backend — `dory::prove` over
+//! BN254 by default or over BLS12-381 on the `bls12-381` build, or
+//! `akita::prove` on the Akita build (BLS12-381 and Akita artifact names gain
+//! a `_bls12_381` or `_akita` suffix so the protocols' runs never collide) —
+//! and a full `jolt_verifier::verify` as the correctness gate. PCS setup, prove, and
 //! verifier latency under explicit host-parallel and single-threaded
-//! pools are measured separately; guest compilation, tracer execution, and
-//! non-PCS preprocessing remain excluded.
+//! pools are measured separately. With a prebuilt ELF and fixed input file,
+//! `--result-json` also reports the interval through proof serialization,
+//! including tracing, program preprocessing, and PCS setup.
+//! Compilation stays outside that end-to-end interval.
 
 #![expect(
     clippy::expect_used,
@@ -30,31 +33,31 @@
     reason = "profile harness: fail loudly and report to stdout"
 )]
 
+use std::error::Error;
 use std::fs;
 use std::io::{Result, Write as _};
 #[cfg(not(feature = "akita"))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "akita")]
-use std::result::Result as ParseResult;
+use std::result::Result as StdResult;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 #[cfg(feature = "akita")]
-use jolt_akita::AkitaChunkProfile;
-#[cfg(not(feature = "akita"))]
-use jolt_crypto::{Bn254G1, Pedersen};
-#[cfg(not(feature = "akita"))]
-use jolt_dory::DoryScheme;
-#[cfg(not(feature = "akita"))]
-use jolt_field::Fr;
+use jolt_akita::{AkitaChunkProfile, AkitaField};
+use jolt_field::JoltField;
+use jolt_host::memory::Allocatable;
+use jolt_host::{GuestElf, JoltProgramSource, Program};
 // Keep the inline libraries linked so their host-side registrations reach the tracer.
-#[cfg(all(feature = "field-inline", feature = "akita"))]
-use jolt_akita::AkitaField;
-use jolt_host::{JoltProgramSource, Program};
 use jolt_inlines_keccak256 as _;
+use jolt_inlines_secp256k1 as _;
 use jolt_inlines_sha2 as _;
+use jolt_kernels::optimized::StreamingFamilies;
+#[cfg(feature = "cuda")]
+use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
+#[cfg(feature = "cuda")]
+use jolt_profiling::summary::DeviceSummary;
 use jolt_profiling::summary::{finalize_trace, ProfileSummary, SummaryContext};
 use jolt_profiling::{
     format_memory_size, report_stage_boundaries, setup_tracing_with_trace_path, PeakMemory,
@@ -64,10 +67,10 @@ use jolt_program::execution::{JoltProgram, TraceOutput};
 use jolt_program::preprocess::JoltProgramPreprocessing;
 #[cfg(feature = "field-inline")]
 use jolt_riscv::RV64IMAC_JOLT_FIELD_INLINE;
-#[cfg(all(feature = "field-inline", not(feature = "akita")))]
-type FieldInlineField = Fr;
-#[cfg(all(feature = "field-inline", feature = "akita"))]
-type FieldInlineField = AkitaField;
+#[cfg(not(feature = "akita"))]
+type ProofField = DoryField;
+#[cfg(feature = "akita")]
+type ProofField = AkitaField;
 #[cfg(not(feature = "akita"))]
 use jolt_transcript::{Keccak, ProverState, VerifierState};
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
@@ -75,9 +78,13 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 use rayon::ThreadPoolBuilder;
 use tracer::execution_backend::TracerBackend;
 
+#[cfg(not(feature = "akita"))]
+use crate::dory::{Curve, DoryCurveScheme, DoryField, DoryVc};
 use crate::JoltBackend;
 use crate::JoltSharedPreprocessing;
+use crate::MemoryBudget;
 use crate::ProverConfig;
+use crate::ProverError;
 
 // Empirically measured RV64IMAC cycles per operation. These values keep
 // current benchmark scales comparable with prior results.
@@ -94,19 +101,35 @@ fn scale_to_target_ops(target_cycles: usize, cycles_per_op: f64) -> u32 {
 }
 
 /// The compiled protocol's artifact-name suffix: one compiled harness proves
-/// exactly one protocol, and the Akita runs must never collide with the
-/// homomorphic runs' trace names, `latest_` links, or CSV rows (the Dory
-/// names stay unsuffixed — they are the paths existing consumers key on).
-#[cfg(not(feature = "akita"))]
+/// exactly one protocol, and the Akita and BLS12-381 Dory runs must never
+/// collide with the BN254 Dory runs' trace names, `latest_` links, or CSV rows
+/// (the BN254 Dory names stay unsuffixed — they are the paths existing
+/// consumers key on).
+#[cfg(not(any(feature = "akita", feature = "bls12-381")))]
 const PROTOCOL_SUFFIX: &str = "";
+#[cfg(all(feature = "bls12-381", not(feature = "akita")))]
+const PROTOCOL_SUFFIX: &str = "_bls12_381";
 #[cfg(feature = "akita")]
 const PROTOCOL_SUFFIX: &str = "_akita";
 
+/// The compiled protocol's name: `dory` (BN254 Dory), `dory-bls12-381`, or
+/// `akita`. It is `run.protocol` in `summary.json`, `pcs` in `--result-json`,
+/// and the `--protocol` value `scripts/benchmark_summary.py` selects its rows
+/// by. `scripts/bench/run.py` accepts only `dory` and `akita` suite cases, so
+/// BLS12-381 runs are local only.
+#[cfg(not(any(feature = "akita", feature = "bls12-381")))]
+const PROTOCOL: &str = "dory";
+#[cfg(all(feature = "bls12-381", not(feature = "akita")))]
+const PROTOCOL: &str = "dory-bls12-381";
+#[cfg(feature = "akita")]
+const PROTOCOL: &str = "akita";
+
 /// The run identity `modular_{workload}{protocol}_{scale}{backend}` — the
 /// trace-name stem shared by the run directory, the `latest_` link (which
-/// the sweep's resume check reads), and the artifact lock. The reference
+/// the sweep's resume check reads), and the artifact lock. The BN254 reference
 /// Dory names stay bare `modular_{workload}_{scale}` — the deterministic
-/// paths `jolt-eval` telemetry reads.
+/// paths `jolt-eval` telemetry reads; BLS12-381 Dory writes
+/// `modular_{workload}_bls12_381_{scale}`.
 fn trace_name(workload: Workload, scale: u32, backend: BackendKind) -> String {
     format!(
         "modular_{}{PROTOCOL_SUFFIX}_{scale}{}",
@@ -115,9 +138,8 @@ fn trace_name(workload: Workload, scale: u32, backend: BackendKind) -> String {
     )
 }
 
-/// The scalable workloads the harness supports, with the default scales
-/// pinned in `specs/prover-telemetry.md` (`jolt-eval` owns the normative
-/// measurement-scale table and always passes `--scale` explicitly).
+/// Profiling workloads. The secp256k1 batch uses explicit operation counts
+/// from `scripts/bench/suites.json`, not the telemetry specification's scales.
 #[derive(Debug, Copy, Clone, ValueEnum)]
 pub enum Workload {
     Fibonacci,
@@ -125,6 +147,7 @@ pub enum Workload {
     Sha3Chain,
     #[value(name = "btreemap")]
     BTreeMap,
+    Secp256k1Batch,
     /// The eq-MLE field-inline guest (`examples/field-ops`): the workload
     /// that exercises the field-inline columns and kernels. Fixed-size (its input does
     /// not scale), so it is not in the default sweep list.
@@ -134,15 +157,28 @@ pub enum Workload {
 }
 
 impl Workload {
-    /// The canonical name, also the guest crate prefix (`{name}-guest`).
+    /// The canonical workload name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Fibonacci => "fibonacci",
             Self::Sha2Chain => "sha2-chain",
             Self::Sha3Chain => "sha3-chain",
             Self::BTreeMap => "btreemap",
+            Self::Secp256k1Batch => "secp256k1-batch",
             #[cfg(feature = "field-inline")]
             Self::FieldOps => "field-ops",
+        }
+    }
+
+    fn program(self) -> Program {
+        match self {
+            Self::Secp256k1Batch => {
+                let mut program = Program::new("secp256k1-ecdsa-verify-guest");
+                program.add_guest_feature("batch-bench");
+                program.set_func("verify_batch");
+                program
+            }
+            _ => Program::new(&format!("{}-guest", self.as_str())),
         }
     }
 
@@ -160,33 +196,36 @@ impl Workload {
             Self::Sha2Chain => 22,
             Self::Sha3Chain => 22,
             Self::BTreeMap => 20,
+            Self::Secp256k1Batch => 20,
             #[cfg(feature = "field-inline")]
             Self::FieldOps => 16,
         }
     }
 
     fn input(self, target: usize) -> Vec<u8> {
+        let cycles_per_op = match self {
+            Self::Fibonacci => CYCLES_PER_FIBONACCI_UNIT,
+            Self::Sha2Chain => CYCLES_PER_SHA256,
+            Self::Sha3Chain => CYCLES_PER_SHA3,
+            Self::BTreeMap => CYCLES_PER_BTREEMAP_OP,
+            Self::Secp256k1Batch => return self.input_for_operations(1),
+            #[cfg(feature = "field-inline")]
+            Self::FieldOps => return eqpoly_inputs(),
+        };
+        self.input_for_operations(scale_to_target_ops(target, cycles_per_op))
+    }
+
+    fn input_for_operations(self, operations: u32) -> Vec<u8> {
         match self {
-            Self::Fibonacci => {
-                postcard::to_stdvec(&scale_to_target_ops(target, CYCLES_PER_FIBONACCI_UNIT))
-                    .expect("serialize input")
+            Self::Fibonacci | Self::BTreeMap => {
+                postcard::to_stdvec(&operations).expect("serialize input")
             }
-            Self::Sha2Chain => [
+            Self::Sha2Chain | Self::Sha3Chain => [
                 postcard::to_stdvec(&[5u8; 32]).expect("serialize input"),
-                postcard::to_stdvec(&scale_to_target_ops(target, CYCLES_PER_SHA256))
-                    .expect("serialize input"),
+                postcard::to_stdvec(&operations).expect("serialize input"),
             ]
             .concat(),
-            Self::Sha3Chain => [
-                postcard::to_stdvec(&[5u8; 32]).expect("serialize input"),
-                postcard::to_stdvec(&scale_to_target_ops(target, CYCLES_PER_SHA3))
-                    .expect("serialize input"),
-            ]
-            .concat(),
-            Self::BTreeMap => {
-                postcard::to_stdvec(&scale_to_target_ops(target, CYCLES_PER_BTREEMAP_OP))
-                    .expect("serialize input")
-            }
+            Self::Secp256k1Batch => prepare::secp256k1_inputs(operations),
             #[cfg(feature = "field-inline")]
             Self::FieldOps => eqpoly_inputs(),
         }
@@ -202,7 +241,7 @@ impl Workload {
 #[cfg(feature = "field-inline")]
 fn eqpoly_inputs() -> Vec<u8> {
     const EQ_PAIRS: [[u64; 2]; 4] = [[3, 5], [7, 2], [11, 13], [1, 9]];
-    jolt_host::field_inline::eqpoly_inputs::<FieldInlineField>(EQ_PAIRS)
+    jolt_host::field_inline::eqpoly_inputs::<ProofField>(EQ_PAIRS)
         .expect("field-ops input encoding")
 }
 
@@ -230,6 +269,56 @@ impl OutputFormat {
     }
 }
 
+// jolt-kernels-cuda builds its device kernels for BN254's scalar field on the
+// Dory path, so `CudaBackend::install` cannot take a BLS12-381 backend.
+#[cfg(all(feature = "cuda", feature = "bls12-381"))]
+compile_error!("the profile harness cannot combine the `bls12-381` and `cuda` features");
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct CudaArgs {
+    /// Comma-separated CUDA ordinals in worker order (default 0).
+    #[arg(long, value_delimiter = ',')]
+    pub gpus: Option<Vec<u32>>,
+    /// Fail when a CUDA slot declines a request.
+    #[arg(long)]
+    pub cuda_strict: bool,
+    /// Bytes to leave free per device at admission.
+    #[arg(long)]
+    pub cuda_reserve: Option<u64>,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaArgs {
+    fn backend(&self) -> ProfileResult<CudaBackend> {
+        let mut config = CudaConfig::default();
+        if let Some(devices) = &self.gpus {
+            config.devices.clone_from(devices);
+        }
+        if self.cuda_strict {
+            config.policy = Policy::Strict;
+        }
+        if let Some(bytes) = self.cuda_reserve {
+            config.reserve_bytes = bytes;
+        }
+        let backend = CudaBackend::new(config)?;
+        for device in backend.descriptors() {
+            let descriptor = DeviceSummary {
+                ordinal: device.ordinal,
+                name: device.name.clone(),
+                compute_capability: device.compute_capability.to_string(),
+                sm_count: device.sm_count,
+                total_memory: device.total_memory,
+                pci: device.pci.to_string(),
+                memory_pools_supported: device.memory_pools_supported,
+                driver_version: device.driver_version.to_string(),
+            };
+            tracing::info!(cuda_device = %serde_json::to_string(&descriptor)?, "cuda_device");
+        }
+        Ok(backend)
+    }
+}
+
 /// Prover backend selector. `reference` is the naive test oracle (absolute
 /// numbers provisional, attribution meaningful relatively); `optimized` is
 /// the performance tier, slotting into the same instrumented seams.
@@ -237,6 +326,8 @@ impl OutputFormat {
 pub enum BackendKind {
     Reference,
     Optimized,
+    #[cfg(feature = "cuda")]
+    Cuda,
 }
 
 impl BackendKind {
@@ -248,6 +339,8 @@ impl BackendKind {
         match self {
             Self::Reference => "reference",
             Self::Optimized => "optimized",
+            #[cfg(feature = "cuda")]
+            Self::Cuda => "cuda",
         }
     }
 
@@ -258,12 +351,14 @@ impl BackendKind {
         match self {
             Self::Reference => "",
             Self::Optimized => "_optimized",
+            #[cfg(feature = "cuda")]
+            Self::Cuda => "_cuda",
         }
     }
 }
 
 #[cfg(feature = "akita")]
-fn parse_akita_chunk_profile(value: &str) -> ParseResult<AkitaChunkProfile, String> {
+fn parse_akita_chunk_profile(value: &str) -> StdResult<AkitaChunkProfile, String> {
     let (chunks, levels) = value
         .strip_prefix('w')
         .and_then(|value| value.split_once('r'))
@@ -299,13 +394,159 @@ pub struct ProfileArgs {
     #[clap(long, value_enum, default_value = "reference")]
     pub backend: BackendKind,
 
+    #[cfg(feature = "cuda")]
+    #[clap(flatten)]
+    pub cuda: CudaArgs,
+
+    /// Comma-separated streaming kernel families: instruction-input, spartan, ram,
+    /// registers, instruction-rows. An `akita` build also accepts ring-switch: the
+    /// Akita opening transforms the setup-matrix rows of its ring-switch relations
+    /// as it reads them instead of caching their NTT form, which lowers the
+    /// opening's memory and costs time on large traces.
+    /// Requires the optimized or CUDA backend. Uses row recomputation or sparse RAM events,
+    /// not a process-memory limit. Cannot be combined with --memory-budget:
+    /// its reservations price only eager kernels.
+    #[clap(long, value_parser = parse_streaming_selection, conflicts_with = "memory_budget")]
+    pub streaming: Option<StreamingSelection>,
+
+    /// Prebuilt guest ELF; bypasses guest compilation in this process.
+    #[clap(long)]
+    pub guest_elf: Option<PathBuf>,
+
+    /// Exact postcard input bytes, prepared separately from measurement.
+    #[clap(long)]
+    pub input_file: Option<PathBuf>,
+
+    /// Full-resolution metrics, written only after both verifications pass.
+    #[clap(long, requires_all = ["guest_elf", "input_file"])]
+    pub result_json: Option<PathBuf>,
+
     /// Akita witness geometry as w<chunks>r<levels>, for example w2r3.
     #[cfg(feature = "akita")]
     #[clap(long, value_parser = parse_akita_chunk_profile, default_value = "w1r0")]
     pub akita_chunk_profile: AkitaChunkProfile,
+
+    /// Memory budget: bytes as an integer with an optional binary suffix
+    /// (KiB, MiB, GiB or TiB; e.g. 32GiB), or `auto`. Requires `--backend
+    /// optimized`. `auto` is read from the host after tracing: what it can
+    /// still give this process (the smaller of `MemAvailable` and each cgroup
+    /// v2 `memory.max` on its path less that cgroup's usage other than file
+    /// cache) plus the buffers the process already holds and reserves below.
+    /// A host whose limits cannot be read fails an `auto` run.
+    /// The profile reserves against the budget in turn and returns an
+    /// error at the first reservation that does not fit. After tracing and
+    /// before PCS setup, it reserves the input, the trace output, the program
+    /// and program preprocessing buffers, the public-I/O clone's request,
+    /// and the optimized prover's named eager tables. Under Akita it also
+    /// reserves the one-hot setup's flat public matrix before allocating it.
+    /// Under Akita every budget fails for multi-chunk or field-inline setups,
+    /// which the matrix check does not price. Passing does not mean the whole
+    /// proof fits, and the budget does not cap process memory.
+    #[clap(long, value_parser = parse_memory_budget)]
+    pub memory_budget: Option<MemoryBudgetArg>,
+}
+
+/// `--memory-budget`'s value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryBudgetArg {
+    Bytes(MemoryBudget),
+    /// What the host can still give the process when the run reads it
+    /// ([`Allocatable::read`]), beside the owners the run already holds.
+    Auto,
+}
+
+/// `--memory-budget`: `auto`, or bytes, optionally scaled by a binary suffix.
+fn parse_memory_budget(value: &str) -> StdResult<MemoryBudgetArg, String> {
+    if value == "auto" {
+        return Ok(MemoryBudgetArg::Auto);
+    }
+    let (digits, shift) = [("KiB", 10), ("MiB", 20), ("GiB", 30), ("TiB", 40)]
+        .into_iter()
+        .find_map(|(suffix, shift)| value.strip_suffix(suffix).map(|digits| (digits, shift)))
+        .unwrap_or((value, 0));
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|count| count.checked_mul(1usize.checked_shl(shift)?))
+        .map(|bytes| MemoryBudgetArg::Bytes(MemoryBudget::from_bytes(bytes)))
+        .ok_or_else(|| {
+            format!(
+                "expected auto, or bytes with an optional KiB, MiB, GiB or TiB suffix, got {value:?}"
+            )
+        })
+}
+
+/// `--streaming`'s value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamingSelection {
+    /// The kernel families the backend installs.
+    pub families: StreamingFamilies,
+    /// Whether the Akita prover setup streams its openings' ring-switch NTT
+    /// operations ([`jolt_akita::AkitaProverSetup::with_streamed_ring_switch`]).
+    #[cfg(feature = "akita")]
+    pub ring_switch: bool,
+}
+
+fn parse_streaming_selection(value: &str) -> StdResult<StreamingSelection, String> {
+    let mut selection = StreamingSelection::default();
+    let families = &mut selection.families;
+    for family in value.split(',') {
+        match family {
+            "instruction-input" => families.instruction_input = true,
+            "spartan" => families.spartan = true,
+            "ram" => families.ram = true,
+            "registers" => families.registers = true,
+            "instruction-rows" => families.instruction_rows = true,
+            #[cfg(feature = "akita")]
+            "ring-switch" => selection.ring_switch = true,
+            _ => {
+                let expected = if cfg!(feature = "akita") {
+                    "instruction-input, spartan, ram, registers, instruction-rows or ring-switch"
+                } else {
+                    "instruction-input, spartan, ram, registers or instruction-rows"
+                };
+                return Err(format!("unknown family {family:?}; expected {expected}"));
+            }
+        }
+    }
+    Ok(selection)
 }
 
 impl ProfileArgs {
+    fn streaming_families(&self) -> Vec<String> {
+        let selection = self.streaming.unwrap_or_default();
+        let mut names = Vec::new();
+        if selection.families.instruction_input {
+            names.push("instruction-input".to_string());
+        }
+        if selection.families.spartan {
+            names.push("spartan".to_string());
+        }
+        if selection.families.ram {
+            names.push("ram".to_string());
+        }
+        if selection.families.registers {
+            names.push("registers".to_string());
+        }
+        if selection.families.instruction_rows {
+            names.push("instruction-rows".to_string());
+        }
+        #[cfg(feature = "akita")]
+        if selection.ring_switch {
+            names.push("ring-switch".to_string());
+        }
+        names
+    }
+
+    fn streaming_suffix(&self) -> String {
+        let names = self.streaming_families();
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!("_streaming_{}", names.join("_").replace('-', "_"))
+        }
+    }
+
     #[cfg(feature = "akita")]
     fn chunk_profile_suffix(&self) -> String {
         match self.akita_chunk_profile {
@@ -321,21 +562,21 @@ impl ProfileArgs {
         let name = self.name.as_str().to_string();
         #[cfg(feature = "akita")]
         let name = format!("{name}{}", self.chunk_profile_suffix());
-        name
+        format!("{name}{}", self.streaming_suffix())
     }
 
     fn benchmark_name(&self) -> String {
         let name = format!("{}{PROTOCOL_SUFFIX}", self.name.as_str());
         #[cfg(feature = "akita")]
         let name = format!("{name}{}", self.chunk_profile_suffix());
-        name
+        format!("{name}{}", self.streaming_suffix())
     }
 
     fn trace_name(&self, scale: u32) -> String {
         let name = trace_name(self.name, scale, self.backend);
         #[cfg(feature = "akita")]
         let name = format!("{name}{}", self.chunk_profile_suffix());
-        name
+        format!("{name}{}", self.streaming_suffix())
     }
 }
 
@@ -421,17 +662,52 @@ impl Drop for RunLock {
     }
 }
 
+/// A profile run's outcome; the errors are the ones [`run`] documents.
+type ProfileResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
+
 /// Runs one profile invocation end to end. The bin's `main` is a thin
 /// wrapper over this so the smoke test can call it in-process.
 ///
+/// # Errors
+///
+/// Returns a `--memory-budget` below what its checks reserve
+/// ([`ProverError::MemoryBudgetExceeded`](crate::ProverError::MemoryBudgetExceeded)),
+/// a host whose limits `--memory-budget auto` cannot read
+/// ([`MemoryDiscoveryError`](jolt_host::memory::MemoryDiscoveryError)),
+/// a failed prove and, under Akita, a PCS setup failure, such as a budgeted
+/// setup shape the matrix limit does not price.
+/// With `--backend cuda` it also returns a backend that cannot be built and,
+/// from the prove, a Strict decline or a device failure; the CUDA flags
+/// without that backend are an error.
+/// Streaming selections cannot be combined with the reference backend or
+/// with a memory budget, whose reservations price only eager kernels.
+///
 /// # Panics
 ///
-/// Panics on any pipeline failure (harness semantics), if `--scale` is out
+/// Panics on any other pipeline failure (harness semantics), if `--scale` is out
 /// of range, if another run of the same (workload, scale) holds the
 /// artifact lock, and if called twice in one process with a
 /// subscriber-installing format (the global tracing subscriber can only be
 /// set once).
-pub fn run(args: &ProfileArgs) -> ProfileArtifacts {
+pub fn run(args: &ProfileArgs) -> ProfileResult<ProfileArtifacts> {
+    #[cfg(feature = "cuda")]
+    if args.backend != BackendKind::Cuda
+        && (args.cuda.gpus.is_some() || args.cuda.cuda_strict || args.cuda.cuda_reserve.is_some())
+    {
+        return Err("--gpus, --cuda-strict and --cuda-reserve require --backend cuda".into());
+    }
+    if args.streaming.is_some() {
+        if args.memory_budget.is_some() {
+            return Err("--streaming cannot be combined with --memory-budget: streaming kernels are not priced".into());
+        }
+        if args.backend == BackendKind::Reference {
+            return Err("--streaming cannot be combined with --backend reference".into());
+        }
+    }
+    assert!(
+        args.memory_budget.is_none() || args.backend == BackendKind::Optimized,
+        "--memory-budget checks the optimized prover's reservation; pass --backend optimized"
+    );
     let scale = args.scale.unwrap_or_else(|| args.name.default_scale());
     validate_scale(scale);
     let trace_name = args.trace_name(scale);
@@ -465,11 +741,15 @@ pub fn run(args: &ProfileArgs) -> ProfileArtifacts {
         )),
     };
 
-    run_workload(args, scale, &run_dir);
+    run_workload(args, scale, &run_dir)?;
 
     // The workload's high-water mark, sampled before the flush-time trace
     // parse/rewrite below can inflate it with tooling allocations.
     let peak = PeakMemory::sample();
+
+    // The prover drops its session in the background, and a resident device
+    // trace reports its transfer totals from that drop.
+    jolt_kernels::mem::wait_for_background_work();
 
     // Dropping the guards flushes the chrome trace; only then can the
     // flush-time pipeline parse it.
@@ -478,13 +758,15 @@ pub fn run(args: &ProfileArgs) -> ProfileArtifacts {
     if args.format != OutputFormat::Chrome {
         report_stage_boundaries();
         update_latest_link(&trace_name, &run_dir);
-        return ProfileArtifacts::default();
+        return Ok(ProfileArtifacts::default());
     }
 
     let ctx = SummaryContext {
         workload: args.workload_name(),
         scale_log2: scale,
         backend: args.backend.as_str().to_string(),
+        protocol: PROTOCOL.to_string(),
+        streaming_families: args.streaming_families(),
     };
     let (summary_file, summary) =
         finalize_trace(&trace_path, &ctx, peak).expect("finalize chrome trace");
@@ -508,11 +790,11 @@ pub fn run(args: &ProfileArgs) -> ProfileArtifacts {
     println!("Trace:   {}", trace_path.display());
     println!("Summary: {}", summary_file.display());
 
-    ProfileArtifacts {
+    Ok(ProfileArtifacts {
         trace_path: Some(trace_path),
         summary_path: Some(summary_file),
         summary: Some(summary),
-    }
+    })
 }
 
 /// Points `benchmark-runs/latest_{trace_name}` at this run's directory —
@@ -553,6 +835,7 @@ pub fn run_sweep(args: &BenchmarkArgs) -> bool {
         ]
     });
     let exe = std::env::current_exe().expect("resolve current executable");
+    let backend = args.backend.as_str();
 
     let mut completed = 0u32;
     let mut skipped = 0u32;
@@ -562,7 +845,6 @@ pub fn run_sweep(args: &BenchmarkArgs) -> bool {
         println!("=== Running benchmarks at scale 2^{scale} ===");
         for &workload in &workloads {
             let name = workload.as_str();
-            let backend = args.backend.as_str();
             // A completed run flips the `latest_` link, so its presence is
             // the resume marker (dangling links read as absent).
             let latest_link = format!(
@@ -623,8 +905,8 @@ pub fn run_sweep(args: &BenchmarkArgs) -> bool {
     }
     println!();
     println!("Render results with:");
-    println!("  python3 scripts/benchmark_summary.py");
-    println!("  python3 scripts/plot_benchmarks.py");
+    println!("  python3 scripts/benchmark_summary.py --protocol {PROTOCOL} --backend {backend}");
+    println!("  python3 scripts/plot_benchmarks.py --backend {backend}");
     println!("  python3 scripts/plot_memory_usage.py");
 
     failed.is_empty()
@@ -632,10 +914,13 @@ pub fn run_sweep(args: &BenchmarkArgs) -> bool {
 
 struct ProvenRun {
     duration: Duration,
+    e2e_duration: Duration,
     setup_duration: Duration,
     verifier_parallel: VerificationRun,
     verifier_single_threaded: VerificationRun,
     proof_size: usize,
+    padded_trace_rows: usize,
+    public_output: Vec<u8>,
 }
 
 struct VerificationRun {
@@ -699,7 +984,56 @@ fn migrate_legacy_timings_csv(path: &Path) -> Result<()> {
     fs::write(path, migrated)
 }
 
-fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) {
+/// The budget of a run the host can still give `allocatable` bytes: those
+/// bytes plus the owners the run holds when its budget checks start, since the
+/// host's reading no longer includes them and the checks reserve each at this
+/// size: an input buffer of `input_capacity` bytes, the trace output with its
+/// trace, the program and its preprocessing. A sum past `usize` is the largest
+/// budget, which no reservation exceeds.
+fn automatic_budget(
+    allocatable: u64,
+    input_capacity: usize,
+    trace: &TraceOutput,
+    program: &JoltProgram,
+    preprocessing: &JoltProgramPreprocessing,
+) -> MemoryBudget {
+    MemoryBudget::from_bytes(
+        [
+            usize::try_from(allocatable).unwrap_or(usize::MAX),
+            input_capacity,
+            trace.heap_bytes(),
+            program.heap_bytes(),
+            preprocessing.heap_bytes(),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add),
+    )
+}
+
+fn reserve_profile_owners<F: JoltField>(
+    mut budget: MemoryBudget,
+    trace: &TraceOutput,
+    program: &JoltProgram,
+    preprocessing: &JoltProgramPreprocessing,
+) -> StdResult<MemoryBudget, ProverError<F>> {
+    // The eager check owns the trace reservation. The public-I/O clone that
+    // follows PCS setup requests the device buffers' lengths, not capacities.
+    let device = &trace.device;
+    for bytes in [
+        trace.heap_bytes() - trace.trace.heap_bytes(),
+        program.heap_bytes(),
+        preprocessing.heap_bytes(),
+        device.inputs.len(),
+        device.trusted_advice.len(),
+        device.untrusted_advice.len(),
+        device.outputs.len(),
+    ] {
+        budget = budget.reserve::<F>(bytes)?;
+    }
+    Ok(budget)
+}
+
+fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult<()> {
     let workload = args.name;
     let backend = args.backend;
     let bench_name = workload.as_str();
@@ -708,9 +1042,21 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) {
     let bench_target = (max_trace_length as f64 * SAFETY_MARGIN) as usize;
     tracing::info!("Running modular {bench_name} profile at scale 2^{scale}");
 
-    let input = workload.input(bench_target);
+    if args.result_json.is_some() {
+        assert_eq!(args.backend, BackendKind::Optimized);
+        assert_eq!(args.format, OutputFormat::None);
+        assert!(args.guest_elf.is_some() && args.input_file.is_some());
+    }
+    let e2e_start = Instant::now();
+    let input = args.input_file.as_ref().map_or_else(
+        || workload.input(bench_target),
+        |path| fs::read(path).expect("read fixed guest input"),
+    );
 
-    let mut program = Program::new(&format!("{bench_name}-guest"));
+    let mut program = workload.program();
+    if let Some(path) = &args.guest_elf {
+        program.elf = Some(GuestElf::read(path.clone()).expect("read prebuilt guest ELF"));
+    }
     #[cfg(feature = "field-inline")]
     if workload.uses_field_inline() {
         program.enable_field_inline();
@@ -740,18 +1086,67 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) {
     )
     .expect("program preprocessing");
 
+    assert!(!trace_output.device.panic, "benchmark guest panicked");
+    let memory_budget = args
+        .memory_budget
+        .map(|request| -> ProfileResult<MemoryBudget> {
+            let budget = match request {
+                MemoryBudgetArg::Bytes(budget) => budget,
+                MemoryBudgetArg::Auto => {
+                    let allocatable = Allocatable::read()?;
+                    let budget = automatic_budget(
+                        allocatable.bytes,
+                        input.capacity(),
+                        &trace_output,
+                        &jolt_program,
+                        &program_preprocessing,
+                    );
+                    println!(
+                        "modular {bench_name} (2^{scale}, {backend_label}): Memory budget auto: {} bytes, the host's {allocatable} plus the run's live owners",
+                        budget.bytes(),
+                    );
+                    budget
+                }
+            };
+            Ok(budget.reserve::<ProofField>(input.capacity())?)
+        })
+        .transpose()?;
     let run = prove_workload(
         &jolt_program,
         program_preprocessing,
         trace_output,
-        backend,
-        #[cfg(feature = "akita")]
-        args.akita_chunk_profile,
-    );
+        args,
+        e2e_start,
+        memory_budget,
+    )?;
     let (duration, proof_size) = (run.duration, run.proof_size);
 
+    if let Some(path) = &args.result_json {
+        let metrics = serde_json::json!({
+            "workload": bench_name,
+            "pcs": PROTOCOL,
+            "backend": backend_label,
+            "streaming_families": args.streaming_families(),
+            "scale_log2": scale,
+            "e2e_s": run.e2e_duration.as_secs_f64(),
+            "prove_s": duration.as_secs_f64(),
+            "setup_s": run.setup_duration.as_secs_f64(),
+            "verify_s": run.verifier_parallel.seconds(),
+            "verify_single_s": run.verifier_single_threaded.seconds(),
+            "proof_bytes": proof_size,
+            "public_output": &run.public_output,
+            "trace_rows": trace_length,
+            "padded_trace_rows": run.padded_trace_rows,
+        });
+        fs::write(
+            path,
+            serde_json::to_vec(&metrics).expect("encode measurement"),
+        )
+        .expect("write measurement");
+    }
+
     let proving_hz = trace_length as f64 / duration.as_secs_f64();
-    let padded_proving_hz = trace_length.next_power_of_two() as f64 / duration.as_secs_f64();
+    let padded_proving_hz = run.padded_trace_rows as f64 / duration.as_secs_f64();
     println!(
         "modular {} (2^{}, {backend_label}): Prover completed in {:.2}s ({:.1} kHz / padded {:.1} kHz)",
         bench_name,
@@ -791,7 +1186,7 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) {
         args.benchmark_name(),
         scale,
         duration.as_secs_f64(),
-        trace_length.next_power_of_two(),
+        run.padded_trace_rows,
         padded_proving_hz,
         proof_size,
         proof_size,
@@ -827,6 +1222,7 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) {
     {
         eprintln!("Failed to write consolidated timing: {e}");
     }
+    Ok(())
 }
 
 #[cfg(not(feature = "akita"))]
@@ -834,12 +1230,14 @@ fn prove_workload(
     jolt_program: &Arc<JoltProgram>,
     program_preprocessing: JoltProgramPreprocessing,
     trace_output: TraceOutput,
-    backend: BackendKind,
-) -> ProvenRun {
+    args: &ProfileArgs,
+    e2e_start: Instant,
+    memory_budget: Option<MemoryBudget>,
+) -> ProfileResult<ProvenRun> {
     let memory_layout = program_preprocessing.memory_layout.clone();
     let max_trace_length = program_preprocessing.max_padded_trace_length;
 
-    let config = ProverConfig::derive_from_dimensions::<Fr>(
+    let config = ProverConfig::derive_from_dimensions::<DoryField>(
         trace_output.dimensions,
         &memory_layout,
         program_preprocessing.ram.min_bytecode_address,
@@ -847,13 +1245,22 @@ fn prove_workload(
         max_trace_length,
     )
     .expect("derive config");
+    if let Some(budget) = memory_budget {
+        let budget = reserve_profile_owners::<DoryField>(
+            budget,
+            &trace_output,
+            jolt_program,
+            &program_preprocessing,
+        )?;
+        let _ = budget.check_known_eager::<DoryField>(&config, &trace_output.trace)?;
+    }
     let shared_preprocessing =
         JoltSharedPreprocessing::new(program_preprocessing).expect("shared preprocessing");
-    let setup_span = tracing::info_span!("profile_pcs_setup", protocol = "dory");
+    let setup_span = tracing::info_span!("profile_pcs_setup", protocol = PROTOCOL);
     let setup_guard = setup_span.enter();
     let setup_now = Instant::now();
     let prover_preprocessing =
-        crate::dory::from_shared(shared_preprocessing).expect("Dory preprocessing");
+        crate::dory::from_shared::<Curve>(shared_preprocessing).expect("Dory preprocessing");
     let setup_duration = setup_now.elapsed();
     drop(setup_guard);
     let program_preprocessing = prover_preprocessing
@@ -869,9 +1276,15 @@ fn prove_workload(
         JoltVmWitnessInputs::new(jolt_program, &program_preprocessing, trace_output),
     ));
 
-    let backend = match backend {
-        BackendKind::Reference => JoltBackend::<Fr, DoryScheme>::reference(),
-        BackendKind::Optimized => JoltBackend::<Fr, DoryScheme>::optimized(),
+    let backend = match args.backend {
+        BackendKind::Reference => JoltBackend::<DoryField, DoryCurveScheme>::reference(),
+        #[cfg(feature = "cuda")]
+        BackendKind::Cuda => args.cuda.backend()?.install(
+            JoltBackend::<DoryField, DoryCurveScheme>::optimized()
+                .with_streaming(args.streaming.unwrap_or_default().families),
+        ),
+        BackendKind::Optimized => JoltBackend::<DoryField, DoryCurveScheme>::optimized()
+            .with_streaming(args.streaming.unwrap_or_default().families),
     };
 
     // --- The measured window: the full modular prove (witness
@@ -879,19 +1292,19 @@ fn prove_workload(
     // `jolt_prover::prove` root span covers exactly this interval; the
     // Instant is the `--format none` no-subscriber baseline.
     let now = Instant::now();
-    let proof = crate::dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+    let proof = crate::dory::prove::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
         backend.with_witness(&witness),
         &prover_preprocessing,
         &config,
         None,
         &public_io,
-    )
-    .expect("modular prove");
+    )?;
     let duration = now.elapsed();
 
     let proof_size = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
         .expect("serialize proof")
         .len();
+    let e2e_duration = e2e_start.elapsed();
 
     let parallel_threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let parallel_pool = ThreadPoolBuilder::new()
@@ -905,7 +1318,7 @@ fn prove_workload(
         .build()
         .expect("single-threaded verifier pool must build");
     let verify = || {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
             &prover_preprocessing.verifier,
             &public_io,
             &proof,
@@ -918,13 +1331,16 @@ fn prove_workload(
     let verifier_single_threaded = single_threaded_pool
         .install(|| measure_verifier(VerificationMode::SingleThreaded, 1, verify));
 
-    ProvenRun {
+    Ok(ProvenRun {
         duration,
+        e2e_duration,
         setup_duration,
         verifier_parallel,
         verifier_single_threaded,
         proof_size,
-    }
+        padded_trace_rows: config.trace_length,
+        public_output: public_io.outputs,
+    })
 }
 
 #[cfg(feature = "akita")]
@@ -932,19 +1348,26 @@ fn prove_workload(
     jolt_program: &Arc<JoltProgram>,
     program_preprocessing: JoltProgramPreprocessing,
     trace_output: TraceOutput,
-    backend: BackendKind,
-    chunk_profile: AkitaChunkProfile,
-) -> ProvenRun {
+    args: &ProfileArgs,
+    e2e_start: Instant,
+    memory_budget: Option<MemoryBudget>,
+) -> ProfileResult<ProvenRun> {
     use crate::akita::preprocessing::AkitaVc;
     use crate::JoltProverPreprocessing;
-    use jolt_akita::{AkitaField, AkitaScheduleArtifacts, AkitaScheme};
-    use jolt_openings::CommitmentScheme;
+    use jolt_akita::{AkitaScheduleArtifacts, AkitaScheme};
+    use jolt_openings::{CommitmentScheme, OpeningsError};
     use jolt_transcript::{Keccak, ProverState, VerifierState};
     use jolt_verifier::{JoltVerifierPreprocessing, ProgramPreprocessing};
 
-    let backend = match backend {
+    let backend = match args.backend {
         BackendKind::Reference => JoltBackend::reference(),
-        BackendKind::Optimized => JoltBackend::optimized(),
+        #[cfg(feature = "cuda")]
+        BackendKind::Cuda => args.cuda.backend()?.install(
+            JoltBackend::optimized().with_streaming(args.streaming.unwrap_or_default().families),
+        ),
+        BackendKind::Optimized => {
+            JoltBackend::optimized().with_streaming(args.streaming.unwrap_or_default().families)
+        }
     };
 
     let memory_layout = program_preprocessing.memory_layout.clone();
@@ -958,7 +1381,18 @@ fn prove_workload(
         max_trace_length,
     )
     .expect("derive config");
-    config.akita_chunk_profile = chunk_profile;
+    config.akita_chunk_profile = args.akita_chunk_profile;
+    let budget = memory_budget
+        .map(|budget| {
+            reserve_profile_owners::<AkitaField>(
+                budget,
+                &trace_output,
+                jolt_program,
+                &program_preprocessing,
+            )?
+            .check_known_eager::<AkitaField>(&config, &trace_output.trace)
+        })
+        .transpose()?;
     let schedule_artifacts =
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
     let params = crate::akita::preprocessing::grouped_setup_params(
@@ -971,19 +1405,37 @@ fn prove_workload(
     )
     .expect("Akita setup parameters");
     let shared = JoltSharedPreprocessing::new(program_preprocessing).expect("shared preprocessing");
-    let setup_span = tracing::info_span!("profile_pcs_setup", protocol = "akita");
+    let setup_span = tracing::info_span!("profile_pcs_setup", protocol = PROTOCOL);
     let setup_guard = setup_span.enter();
     let setup_now = Instant::now();
+    let setup = match budget {
+        Some(budget) => {
+            match AkitaScheme::setup_with_matrix_byte_limit(params, budget.remaining()) {
+                Err(OpeningsError::SetupExceedsBudget { required, .. }) => {
+                    return Err(budget
+                        .reserve::<AkitaField>(required)
+                        .expect_err("the matrix exceeds the remaining budget")
+                        .into());
+                }
+                setup => setup?,
+            }
+        }
+        None => AkitaScheme::setup(params)?,
+    };
     let (pcs_setup, verifier_setup) = crate::akita::preprocessing::admissible_setup(
-        AkitaScheme::setup(params).expect("Akita PCS setup"),
+        setup,
         &schedule_artifacts,
         &shared.program,
         &config,
         false,
         false,
         &[],
-    )
-    .expect("admissible Akita verifier setup");
+    )?;
+    let pcs_setup = if args.streaming.unwrap_or_default().ring_switch {
+        pcs_setup.with_streamed_ring_switch()?
+    } else {
+        pcs_setup
+    };
     let setup_duration = setup_now.elapsed();
     drop(setup_guard);
     let prover_preprocessing = JoltProverPreprocessing::<AkitaScheme, AkitaVc> {
@@ -1020,21 +1472,18 @@ fn prove_workload(
         &config,
         None,
         &public_io,
-    )
-    .expect("modular Akita prove");
+    )?;
     let duration = now.elapsed();
 
-    let akita_proof_body_size = proof.joint_opening_proof.backend_proof_body_size();
-    let akita_opening_unframed_size = proof
-        .joint_opening_proof
-        .unframed_payload_size()
-        .expect("Akita opening component lengths must fit usize");
+    // Akita's opening is the argument string's suffix, after the stage 1-7
+    // prover messages.
+    let argument_string_size = proof.narg.len();
     let proof_size = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
         .expect("serialize Akita proof")
         .len();
+    let e2e_duration = e2e_start.elapsed();
     tracing::info!(
-        akita_proof_body_size,
-        akita_opening_unframed_size,
+        argument_string_size,
         jolt_proof_wire_size = proof_size,
         "Akita proof sizes"
     );
@@ -1056,13 +1505,16 @@ fn prove_workload(
         measure_verifier(VerificationMode::SingleThreaded, 1, verify)
     });
 
-    ProvenRun {
+    Ok(ProvenRun {
         duration,
+        e2e_duration,
         setup_duration,
         verifier_parallel,
         verifier_single_threaded,
         proof_size,
-    }
+        padded_trace_rows: config.trace_length,
+        public_output: public_io.outputs,
+    })
 }
 
 fn profile_witness(config: JoltVmWitnessConfig, inputs: JoltVmWitnessInputs) -> TraceBackend {
@@ -1072,6 +1524,10 @@ fn profile_witness(config: JoltVmWitnessConfig, inputs: JoltVmWitnessInputs) -> 
     witness
 }
 
-#[cfg(all(test, feature = "akita"))]
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test module")]
 #[path = "profile/tests.rs"]
 mod tests;
+
+mod prepare;
+pub use prepare::{prepare, PrepareArgs};

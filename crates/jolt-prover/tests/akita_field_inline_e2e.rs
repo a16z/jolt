@@ -25,18 +25,19 @@ mod support;
     reason = "integration tests should fail loudly"
 )]
 mod clear {
-    use jolt_akita::{AkitaCommitment, AkitaField, AkitaProverSetup, AkitaScheme};
+    use jolt_akita::{
+        AkitaChunkProfile, AkitaCommitment, AkitaField, AkitaProverSetup, AkitaScheme,
+    };
     use jolt_claims::protocols::field_inline::lattice::FieldIncLayout;
     use jolt_claims::protocols::field_inline::{
         FieldInlineCommittedPolynomial, FieldInlinePolynomialId,
     };
     use jolt_field::Ring;
-    use jolt_openings::{CommitmentScheme, GroupCommitmentMetadata};
+    use jolt_openings::GroupCommitmentMetadata;
     use jolt_prover::JoltBackend;
     use jolt_prover::ProverConfig;
     use jolt_verifier::proof::JoltProofClaims;
     use jolt_witness::field_inline::FieldInlineWitnessOracle;
-    use serde_json::Value;
 
     use crate::support::field_inline::akita::Proof;
     use crate::support::field_inline::{akita, field_ops, muldiv};
@@ -97,7 +98,7 @@ mod clear {
         case.untrusted_advice = vec![1, 2, 3, 4, 5, 6, 7, 8];
         let mut proofs = Vec::new();
         for (label, backend) in backends() {
-            let (output, inc) = akita::prove(&case, backend(), collect_inc);
+            let (output, inc) = akita::prove(&case, None, backend(), collect_inc);
             assert!(
                 output.proof.untrusted_advice_commitment.is_some(),
                 "the mixed batch must include bounded advice ({label})",
@@ -113,19 +114,37 @@ mod clear {
                 }),
                 "the guest must exercise increments outside the bounded dense envelope ({label})",
             );
-            akita::verify_full(
-                &output.verifier_preprocessing,
-                &output.public_io,
-                &output.proof,
-            )
-            .unwrap_or_else(|error| {
-                panic!("Akita field-inline proof must verify ({label}): {error}")
-            });
+            output
+                .verify(&output.public_io, &output.proof)
+                .unwrap_or_else(|error| {
+                    panic!("Akita field-inline proof must verify ({label}): {error}")
+                });
             proofs.push(output.proof);
         }
         assert!(
             proofs[0] == proofs[1],
             "reference and optimized Akita field-inline proofs must be identical wire objects",
+        );
+    }
+
+    #[test]
+    fn committed_field_ops_backends_have_identical_proofs() {
+        let case = field_ops();
+        let proofs = backends().map(|(label, backend)| {
+            let (output, ()) = akita::prove(
+                &case,
+                Some(AkitaChunkProfile::new(1, 0)),
+                backend(),
+                |_, _, _| (),
+            );
+            output
+                .verify(&output.public_io, &output.proof)
+                .unwrap_or_else(|error| panic!("committed field-ops proof ({label}): {error}"));
+            output.proof
+        });
+        assert!(
+            proofs[0] == proofs[1],
+            "committed field-ops proof differs between backends"
         );
     }
 
@@ -135,7 +154,7 @@ mod clear {
     fn akita_field_inline_muldiv_backends_have_identical_zero_inc_proofs() {
         let mut proofs = Vec::new();
         for (label, backend) in backends() {
-            let (output, inc) = akita::prove(&muldiv(), backend(), collect_inc);
+            let (output, inc) = akita::prove(&muldiv(), None, backend(), collect_inc);
             assert!(inc
                 .rd_inc
                 .iter()
@@ -152,14 +171,11 @@ mod clear {
                 AkitaField::from_u64(0),
                 "an all-zero polynomial opens to zero ({label})",
             );
-            akita::verify_full(
-                &output.verifier_preprocessing,
-                &output.public_io,
-                &output.proof,
-            )
-            .unwrap_or_else(|error| {
-                panic!("field-inactive Akita proof must verify ({label}): {error}")
-            });
+            output
+                .verify(&output.public_io, &output.proof)
+                .unwrap_or_else(|error| {
+                    panic!("field-inactive Akita proof must verify ({label}): {error}")
+                });
             proofs.push(output.proof);
         }
         assert!(
@@ -170,13 +186,10 @@ mod clear {
 
     #[test]
     fn akita_field_inline_tampered_proofs_are_rejected() {
-        let (output, inc) = akita::prove(&field_ops(), JoltBackend::optimized(), collect_inc);
-        akita::verify_full(
-            &output.verifier_preprocessing,
-            &output.public_io,
-            &output.proof,
-        )
-        .expect("base proof must verify before tampering");
+        let (output, inc) = akita::prove(&field_ops(), None, JoltBackend::optimized(), collect_inc);
+        output
+            .verify(&output.public_io, &output.proof)
+            .expect("base proof must verify before tampering");
         let one = AkitaField::from_u64(1);
 
         // Bind the layout identity independently of the committed values.
@@ -218,20 +231,13 @@ mod clear {
                 }),
             ),
             (
-                "batched opening proof mutation",
+                "argument-string byte flip",
                 Box::new(|proof| {
-                    let mut value = serde_json::to_value(&proof.joint_opening_proof)
-                        .expect("serialize batch proof");
-                    let bytes = value
-                        .get_mut("backend_proof")
-                        .and_then(Value::as_array_mut)
-                        .expect("batch proof carries the headerless backend proof body");
-                    let mid = bytes.len() / 2;
-                    let byte = bytes.get_mut(mid).expect("nonempty backend proof");
-                    let flipped = byte.as_u64().expect("byte value") ^ 0x01;
-                    *byte = Value::from(flipped);
-                    proof.joint_opening_proof =
-                        serde_json::from_value(value).expect("deserialize mutated batch proof");
+                    // The embedded Akita opening writes its messages into
+                    // Jolt's argument string.
+                    let mid = proof.narg.len() / 2;
+                    let byte = proof.narg.get_mut(mid).expect("nonempty argument string");
+                    *byte ^= 0x01;
                 }),
             ),
             (
@@ -245,8 +251,7 @@ mod clear {
             let mut tampered = output.proof.clone();
             tamper(&mut tampered);
             assert!(
-                akita::verify_full(&output.verifier_preprocessing, &output.public_io, &tampered)
-                    .is_err(),
+                output.verify(&output.public_io, &tampered).is_err(),
                 "tampered Akita field-inline proof must be rejected: {name}",
             );
         }
@@ -258,10 +263,12 @@ mod clear {
     #[test]
     fn akita_field_inline_duplicate_inc_group_is_rejected() {
         use jolt_claims::protocols::field_inline::lattice::field_inc_group_role;
-        use jolt_openings::{GroupOpeningClaim, TaggedGroupOpeningClaim};
-        use jolt_transcript::{prover_transcript, Keccak};
+        use jolt_openings::{
+            GroupOpeningClaim, TaggedGroupOpeningClaim, VerifierGroupBatchOpening,
+        };
+        use jolt_transcript::{verifier_transcript, Keccak};
 
-        let (output, ()) = akita::prove(&field_ops(), JoltBackend::optimized(), |_, _, _| ());
+        let (output, ()) = akita::prove(&field_ops(), None, JoltBackend::optimized(), |_, _, _| ());
         let commitment = output
             .proof
             .field_inc_commitment
@@ -280,16 +287,18 @@ mod clear {
             ],
             vec![AkitaField::from_u64(0)],
         );
-        let mut transcript = prover_transcript::<Keccak>(
+        let mut transcript = verifier_transcript::<Keccak>(
             &jolt_transcript::protocol_tag(b"spurious-field_inline-group"),
             b"",
+            &[],
         );
-        let error = <AkitaScheme as CommitmentScheme>::verify_batch(
+        let error = <AkitaScheme as VerifierGroupBatchOpening>::verify_batch(
             &output.verifier_preprocessing.pcs_setup,
             &[field_claim.clone(), field_claim],
             &main,
             &output.proof.joint_opening_proof,
             &mut transcript,
+            &mut Default::default(),
         )
         .expect_err("a duplicated field-inline-role group must be rejected");
         // The rejection must come from the canonical role-order check, not

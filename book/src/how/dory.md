@@ -1,6 +1,6 @@
 # Dory
 
-Dory is Jolt's default elliptic curve [polynomial commitment backend](./appendix/pcs.md), using pairings over BN254 and its scalar field. It is based on the scheme described in [Lee21](https://eprint.iacr.org/2020/1274) and implemented in the [`a16z/dory`](https://github.com/a16z/dory/) repository. Jolt also supports the lattice-based [Akita](./akita.md) backend.
+Dory is Jolt's default elliptic curve [polynomial commitment backend](./appendix/pcs.md). It uses pairings over BN254 and its scalar field, or over BLS12-381 with the `bls12-381` Cargo feature. It is based on the scheme described in [Lee21](https://eprint.iacr.org/2020/1274) and implemented in the [`a16z/dory`](https://github.com/a16z/dory/) repository. Jolt also supports the lattice-based [Akita](./akita.md) backend.
 
 Dory supports both ordinary proofs and zero-knowledge proofs via [BlindFold](./blindfold.md), selected with the `zk` Cargo feature. The matrix layout, group operations, and homomorphic batching described in this chapter apply to Dory.
 
@@ -61,7 +61,7 @@ Jolt's [Twist and Shout](./twist-shout.md) protocol requires the prover to commi
 
 These polynomials have two special properties that a PCS should exploit:
 
-1. **Boolean coefficients.** Every coefficient is either 0 or 1. A PCS that charges "per field element" wastes work: each 254-bit field multiplication is doing the job of a single bit.
+1. **Boolean coefficients.** Every coefficient is either 0 or 1. A PCS that charges "per field element" wastes work: each full-width field multiplication (254 bits over BN254, 255 over BLS12-381) is doing the job of a single bit.
 2. **Extreme sparsity.** Out of $K \cdot T$ coefficients, at most $T$ are nonzero.
 
 Dory is well-suited to Jolt because of three properties:
@@ -72,9 +72,9 @@ For a polynomial of length $N$, Dory's URS contains $O(\sqrt{N})$ group elements
 
 ### Pay-per-bit commitment costs
 
-In the tier-1 step, each row commitment is computed via a multi-scalar multiplication (MSM). Dory (as implemented in Jolt) uses a `SmallScalar` trait that dispatches to specialized MSM routines for small coefficient types (booleans, `u8`, `u16`, etc.). When the coefficients are Boolean, the MSM reduces to a **subset sum** of generators &mdash; no scalar multiplications are needed at all. For small integer coefficients (e.g. `u8`), the MSM uses windowed methods with windows as small as 1--8 bits, rather than the 254-bit windows needed for full field elements.
+In the tier-1 step, each row commitment is computed via a multi-scalar multiplication (MSM). Dory (as implemented in Jolt) uses a `SmallScalar` trait that dispatches to specialized MSM routines for small coefficient types (booleans, `u8`, `u16`, etc.). When the coefficients are Boolean, the MSM reduces to a **subset sum** of generators &mdash; no scalar multiplications are needed at all. For small integer coefficients (e.g. `u8`), the MSM uses windowed methods with windows as small as 1--8 bits, rather than the full-width windows needed for arbitrary field elements.
 
-The result is that committing to a polynomial whose coefficients are $b$-bit integers costs roughly $b/254$ times as much as committing to the same-length polynomial with arbitrary field-element coefficients. We call this **pay-per-bit** commitment cost.
+The result is that committing to a polynomial whose coefficients are $b$-bit integers costs roughly $b/254$ times as much (over BN254) as committing to the same-length polynomial with arbitrary field-element coefficients. We call this **pay-per-bit** commitment cost.
 
 ### Efficient one-hot commitment
 

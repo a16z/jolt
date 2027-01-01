@@ -3,13 +3,17 @@
 # trigger false positives ("ede", "ba").
 extend-exclude = [
   "patches/*.patch",
-  "crates/jolt-field/tests/golden_bytes.rs",
+  "crates/jolt-algebra/tests/golden_bytes.rs",
   "**/fuzz/artifacts/**",
   "**/fuzz/corpus/**",
   "**/fuzz/fixtures/**",
   "**/fuzz/regressions/**",
   "**/fuzz/seeds/**",
 ]
+
+[default]
+# Whiteout paper theorem labels (`wo:thm:zk`) and "Thm" citations of them.
+extend-ignore-re = ["wo:thm:[a-z-]+", "\\bThm\\b"]
 
 [default.extend-words]
 "groth" = "groth"
@@ -29,6 +33,8 @@ extend-exclude = [
 "useed" = "useed"
 "sseed" = "sseed"
 "mis" = "mis"
+# RISC-V mstatus field names (SXL, UXL) in the M-mode trap and CSR spec.
+"sxl" = "sxl"
 # "tru"/"unt" are the trusted/untrusted advice commitment-object shorthands
 # (A_tru, A_unt) in the packed (Akita) prove path docs.
 "tru" = "tru"

@@ -9,27 +9,35 @@ use jolt_claims::protocols::jolt::{JoltOneHotConfig, JoltReadWriteConfig};
 use jolt_crypto::HomomorphicCommitment;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
+#[cfg(feature = "akita")]
+use jolt_openings::VerifierGroupBatchOpening;
 #[cfg(not(feature = "akita"))]
-use jolt_openings::{AdditivelyHomomorphic, ZkOpeningScheme};
+use jolt_openings::{VerifierAdditivelyHomomorphic, VerifierZkOpeningScheme};
+use jolt_program::preprocess::ram::write_protected_word_intervals;
 use jolt_program::preprocess::{compute_max_ram_k, compute_min_ram_k};
 use jolt_sumcheck::SumcheckProof;
+#[cfg(feature = "akita")]
+use jolt_transcript::VerifierState;
 use jolt_transcript::{
     protocol_tag, BytesMsg, Encoding, FieldTranscript, Transcript, VerifierInit, TAG_BYTES,
 };
+#[cfg(feature = "akita")]
+use std::borrow::BorrowMut;
 
 #[cfg(not(feature = "akita"))]
 use crate::proof::JoltCommitments;
-#[cfg(feature = "akita")]
-use crate::stages::stage8::OneHotTraceCommitmentMetadata;
+#[cfg(not(feature = "akita"))]
 use crate::stages::stage8::Stage8Output;
+#[cfg(feature = "akita")]
+use crate::stages::stage8::{OneHotTraceCommitmentMetadata, OneHotTraceSetupMetadata};
 use crate::{
     config::{
         validate_proof_config, CommitmentConfig, JoltProtocolConfig, ZkConfig,
         JOLT_VERIFIER_CONFIG, JOLT_VERIFIER_INSTRUCTION_PROFILE, MIN_PADDED_TRACE_LENGTH,
     },
     num,
-    preprocessing::JoltVerifierPreprocessing,
+    preprocessing::{JoltVerifierPreprocessing, ProgramPreprocessing},
     proof::{JoltProof, TracePolynomialOrder},
     stages::{
         stage1, stage2, stage3, stage4, stage5, stage6a, stage6b, stage7, stage8,
@@ -47,9 +55,9 @@ pub fn verify<'a, F, PCS, VC, T>(
 ) -> Result<(), VerifierError>
 where
     F: JoltField + Encoding,
-    PCS: CommitmentScheme<Field = F>
-        + AdditivelyHomomorphic
-        + ZkOpeningScheme<HidingCommitment = VC::Output>,
+    PCS: VerifierCommitmentScheme<Field = F>
+        + VerifierAdditivelyHomomorphic
+        + VerifierZkOpeningScheme<HidingCommitment = VC::Output>,
     PCS::Output: Encoding + HomomorphicCommitment<F>,
     VC: VectorCommitment<Field = F>,
     VC::Output: Copy + HomomorphicCommitment<F> + Encoding,
@@ -187,12 +195,47 @@ pub fn verify<'a, F, PCS, VC, T>(
 ) -> Result<(), VerifierError>
 where
     F: JoltField + Encoding,
-    PCS: CommitmentScheme<Field = F>,
+    PCS: VerifierGroupBatchOpening<Field = F>,
     PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
-    PCS::VerifierSetup: stage8::OneHotTraceSetupMetadata,
+    PCS::VerifierSetup: OneHotTraceSetupMetadata,
     VC: VectorCommitment<Field = F>,
     VC::Output: Copy + Encoding,
-    T: FieldTranscript<F> + VerifierInit<'a>,
+    T: FieldTranscript<F>
+        + VerifierInit<'a>
+        + BorrowMut<VerifierState<'a, PCS::Sponge>>
+        + Into<VerifierState<'a, PCS::Sponge>>,
+{
+    verify_with_context::<F, PCS, VC, T>(
+        preprocessing,
+        public_io,
+        proof,
+        trusted_advice_commitment,
+        &mut PCS::VerificationContext::default(),
+    )
+}
+
+/// Verify with backend-owned runtime state, keeping the stage replay shared.
+/// Deferred callers must authenticate and discharge every exported setup claim
+/// in an enclosing proof before treating this result as acceptance.
+#[cfg(feature = "akita")]
+pub fn verify_with_context<'a, F, PCS, VC, T>(
+    preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
+    public_io: &JoltDevice,
+    proof: &'a JoltProof<PCS, VC>,
+    trusted_advice_commitment: Option<&PCS::Output>,
+    context: &mut PCS::VerificationContext<'_>,
+) -> Result<(), VerifierError>
+where
+    F: JoltField + Encoding,
+    PCS: VerifierGroupBatchOpening<Field = F>,
+    PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
+    PCS::VerifierSetup: OneHotTraceSetupMetadata,
+    VC: VectorCommitment<Field = F>,
+    VC::Output: Copy + Encoding,
+    T: FieldTranscript<F>
+        + VerifierInit<'a>
+        + BorrowMut<VerifierState<'a, PCS::Sponge>>
+        + Into<VerifierState<'a, PCS::Sponge>>,
 {
     let (checked, mut transcript) = validate_and_seed_transcript(
         preprocessing,
@@ -264,7 +307,9 @@ where
         &stage4,
         &stage6b,
     )?;
-    let stage8 = stage8::verify(
+    // Akita writes its argument into the same string; its end-of-proof check
+    // is the whole proof's.
+    let pending = stage8::verify(
         &checked,
         preprocessing,
         proof,
@@ -274,15 +319,10 @@ where
         &stage4,
         &stage6b,
         &stage7,
+        context,
     )?;
 
-    let Stage8Output::Clear = stage8 else {
-        return Err(VerifierError::ExpectedClearProof { field: "stage8" });
-    };
-
-    transcript
-        .check_eof()
-        .map_err(|_| VerifierError::NargNotConsumed)
+    PCS::check_eof(pending, transcript.into()).map_err(|_| VerifierError::NargNotConsumed)
 }
 
 /// The session every Jolt transcript is bound to: a fixed 32-byte tag.
@@ -374,7 +414,7 @@ pub fn validate_and_seed_transcript<PCS, VC, T, ZkProof>(
     new_transcript: impl FnOnce(&JoltStatement<'_>) -> T,
 ) -> Result<(CheckedInputs, T), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     PCS::Output: Encoding,
     VC: VectorCommitment<Field = PCS::Field>,
     VC::Output: Encoding,
@@ -416,10 +456,39 @@ pub struct CheckedInputs {
     pub ram_K: usize,
     pub entry_address: u64,
     pub preprocessing_digest: [u8; 32],
+    pub write_protected_word_intervals: Vec<(usize, usize)>,
     pub untrusted_advice_commitment_present: bool,
     pub trusted_advice_commitment_present: bool,
     pub vc_capacity: Option<usize>,
     pub precommitted: PrecommittedSchedule,
+}
+
+pub(crate) fn validate_program_profile<PCS: VerifierCommitmentScheme>(
+    program: &ProgramPreprocessing<PCS>,
+) -> Result<(), VerifierError> {
+    // Full artifacts expose rows for profile and operand checks. A committed Akita
+    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
+    if let Some(full) = program.as_full() {
+        if let Some(row) = full
+            .bytecode
+            .bytecode
+            .iter()
+            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
+        {
+            return Err(VerifierError::UnsupportedInstruction {
+                kind: row.instruction_kind,
+            });
+        }
+        #[cfg(feature = "field-inline")]
+        for row in &full.bytecode.bytecode {
+            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
+                |error| VerifierError::InvalidFieldInlineBytecode {
+                    reason: error.to_string(),
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_inputs<PCS, VC, ZkProof>(
@@ -429,7 +498,7 @@ pub fn validate_inputs<PCS, VC, ZkProof>(
     trusted_advice_commitment_present: bool,
 ) -> Result<CheckedInputs, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     PCS::check_verifier_setup_prepared(&preprocessing.pcs_setup).map_err(|error| {
@@ -456,6 +525,7 @@ where
         return Err(VerifierError::MemoryLayoutMismatch);
     }
     validate_ram_remap_base(memory_layout)?;
+    preprocessing.program.validate_code_region()?;
 
     if num::u64_from_usize(public_io.inputs.len()) > memory_layout.max_input_size {
         return Err(VerifierError::InputTooLarge {
@@ -495,36 +565,10 @@ where
         });
     }
 
-    // This build proves exactly one instruction profile. A full program carrying an
-    // instruction the build has no constraints for (a field-inline bridge row on a verifier
-    // without field-inline, whose rd write no RV64 row pins) rejects here rather than
-    // verifying against the base rows alone. Committed programs carry no rows to scan; with
-    // field-inline enabled, the full-program requirement below rejects them.
-    if let Some(full) = program.as_full() {
-        if let Some(row) = full
-            .bytecode
-            .bytecode
-            .iter()
-            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
-        {
-            return Err(VerifierError::UnsupportedInstruction {
-                kind: row.instruction_kind,
-            });
-        }
-    }
-    #[cfg(feature = "field-inline")]
-    {
-        let full = program
-            .as_full()
-            .ok_or_else(stage6b::field_inline::committed_program_rejection)?;
-        for row in &full.bytecode.bytecode {
-            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
-                |error| VerifierError::InvalidFieldInlineBytecode {
-                    reason: error.to_string(),
-                },
-            )?;
-        }
-    }
+    validate_program_profile(program)?;
+    program.validate_entry_row()?;
+    #[cfg(all(feature = "field-inline", not(feature = "akita")))]
+    stage6b::field_inline::require_full_program(program.committed().is_some())?;
 
     let mut normalized_public_io = public_io.clone();
     normalized_public_io.outputs.truncate(
@@ -600,6 +644,14 @@ where
         ram_K: ram_k,
         entry_address: program.entry_address(),
         preprocessing_digest: preprocessing.preprocessing_digest,
+        write_protected_word_intervals: write_protected_word_intervals(
+            preprocessing.program.code_region()?,
+            memory_layout,
+            ram_k,
+        )
+        .map_err(|error| VerifierError::InvalidMemoryLayout {
+            reason: error.to_string(),
+        })?,
         untrusted_advice_commitment_present,
         trusted_advice_commitment_present,
         vc_capacity,
@@ -618,7 +670,7 @@ fn validate_zk_vector_commitment_setup<PCS, VC>(
     preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
 ) -> Result<usize, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let setup = preprocessing
@@ -639,7 +691,7 @@ pub fn validate_proof_consistency<PCS, VC, ZkProof>(
     zk: bool,
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     // A build with field-inline enabled proves every guest under the composed protocol, so the
@@ -739,7 +791,7 @@ pub(crate) fn absorb_commitments<PCS, VC, ZkProof, T>(
     trusted_advice_commitment: Option<&PCS::Output>,
     transcript: &mut T,
 ) where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     PCS::Output: Encoding,
     VC: VectorCommitment<Field = PCS::Field>,
     T: Transcript,
@@ -954,7 +1006,7 @@ pub fn validate_inputs_from_parts<PCS, VC>(
     zk: bool,
 ) -> Result<CheckedInputs, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let memory_layout = preprocessing.program.memory_layout();
@@ -962,6 +1014,8 @@ where
         return Err(VerifierError::MemoryLayoutMismatch);
     }
     validate_ram_remap_base(memory_layout)?;
+    preprocessing.program.validate_code_region()?;
+    preprocessing.program.validate_entry_row()?;
 
     if num::u64_from_usize(public_io.inputs.len()) > memory_layout.max_input_size {
         return Err(VerifierError::InputTooLarge {
@@ -1086,6 +1140,14 @@ where
         ram_K: ram_k,
         entry_address: preprocessing.program.entry_address(),
         preprocessing_digest: preprocessing.preprocessing_digest,
+        write_protected_word_intervals: write_protected_word_intervals(
+            preprocessing.program.code_region()?,
+            memory_layout,
+            ram_k,
+        )
+        .map_err(|error| VerifierError::InvalidMemoryLayout {
+            reason: error.to_string(),
+        })?,
         untrusted_advice_commitment_present,
         trusted_advice_commitment_present,
         vc_capacity,
@@ -1102,15 +1164,24 @@ where
     )
 )]
 mod tests {
+    use bincode::error::DecodeError;
     use jolt_claims::protocols::jolt::relations::booleanity::BooleanityOutputClaims;
-    use std::sync::Arc;
+    use postcard::Error as PostcardError;
+    use serde::de::{DeserializeSeed, Deserializer, Error as DeError, SeqAccess, Visitor};
+    use std::{
+        fmt::{Formatter, Result as FmtResult},
+        marker::PhantomData,
+        sync::Arc,
+    };
 
     use common::constants::RAM_START_ADDRESS;
 
     use super::*;
     #[cfg(not(feature = "akita"))]
     use crate::proof::JoltCommitments;
-    use crate::proof::{ClearProofClaims, JoltProofClaims, JoltStageProofs};
+    use crate::proof::{
+        ClearProofClaims, JoltProofClaims, JoltStageProofs, PROOF_ARGUMENT_NEWTYPE,
+    };
     #[cfg(all(not(feature = "akita"), feature = "field-inline"))]
     use crate::proof::{FieldInlineCommitments, FieldRegistersCommitments};
     use crate::stages::pow::StagePowNonces;
@@ -1132,16 +1203,17 @@ mod tests {
     use jolt_crypto::PedersenSetup;
     use jolt_crypto::{Bn254G1, Commitment, Pedersen, VectorCommitmentOpening};
     use jolt_field::Fr;
-    use jolt_openings::{CommitmentScheme, OpeningsError};
-    use jolt_poly::MultilinearPoly;
+    use jolt_openings::{OpeningsError, VerifierCommitmentScheme};
     use jolt_program::preprocess::JoltProgramPreprocessing;
+    use jolt_riscv::{JoltInstructionKind, JoltInstructionRow, NormalizedOperands};
     use jolt_sumcheck::{
         ClearProof, ClearSumcheckProof, CommittedSumcheckProof, CompressedSumcheckProof,
     };
     use jolt_transcript::FieldTranscript;
+    use jolt_zk::BlindFoldProof;
     use num_traits::Zero;
 
-    use crate::preprocessing::ProgramPreprocessing;
+    use crate::preprocessing::{CommittedProgramPreprocessing, ProgramPreprocessing};
 
     #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     struct TestPcs;
@@ -1153,39 +1225,13 @@ mod tests {
         type Output = TestCommitment;
     }
 
-    impl CommitmentScheme for TestPcs {
+    impl VerifierCommitmentScheme for TestPcs {
         type Field = Fr;
         type Proof = ();
-        type ProverSetup = ();
         type VerifierSetup = ();
-        type OpeningHint = ();
-        type SetupParams = ();
+        type VerificationContext<'a> = ();
 
-        fn setup(
-            _params: Self::SetupParams,
-        ) -> Result<(Self::ProverSetup, Self::VerifierSetup), OpeningsError> {
-            Ok(((), ()))
-        }
-
-        fn verifier_setup(_prover_setup: &Self::ProverSetup) -> Self::VerifierSetup {}
-
-        fn commit<P: MultilinearPoly<Self::Field> + ?Sized>(
-            _poly: &P,
-            _setup: &Self::ProverSetup,
-        ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError> {
-            Ok((TestCommitment, ()))
-        }
-
-        fn open<P: MultilinearPoly<Self::Field> + ?Sized>(
-            _poly: &P,
-            _point: &[Self::Field],
-            _eval: Self::Field,
-            _setup: &Self::ProverSetup,
-            _hint: Option<Self::OpeningHint>,
-            _transcript: &mut impl FieldTranscript<Self::Field>,
-        ) -> Result<Self::Proof, OpeningsError> {
-            Ok(())
-        }
+        const INSTANCE_TAG: &'static [u8] = b"";
 
         fn verify(
             _commitment: &Self::Output,
@@ -1206,7 +1252,7 @@ mod tests {
     }
 
     type TestProof = JoltProof<TestPcs, Pedersen<Bn254G1>>;
-    type TestClaims = JoltProofClaims<Fr, jolt_blindfold::BlindFoldProof<Fr, Bn254G1>>;
+    type TestClaims = JoltProofClaims<Fr, BlindFoldProof<Fr, Bn254G1>>;
 
     #[test]
     fn proof_wrapper_uses_modular_trait_bounds() {
@@ -1241,8 +1287,6 @@ mod tests {
 
     #[test]
     fn protocol_and_payload_reject_before_preprocessing_validation() {
-        #[cfg(feature = "field-inline")]
-        use jolt_riscv::JoltInstructionKind;
         use jolt_transcript::{verifier_transcript, Keccak};
         #[cfg_attr(not(feature = "field-inline"), expect(unused_mut))]
         let mut preprocessing = test_preprocessing();
@@ -1256,6 +1300,17 @@ mod tests {
         }
         let is_zk = JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold;
         let mut proof = proof_with_zk(is_zk, if is_zk { zk_claims() } else { clear_claims() });
+        #[cfg(feature = "field-inline")]
+        {
+            let matching_io = JoltDevice {
+                memory_layout: preprocessing.program.memory_layout().clone(),
+                ..JoltDevice::default()
+            };
+            assert!(matches!(
+                validate_inputs(&preprocessing, &matching_io, &proof, false),
+                Err(VerifierError::InvalidFieldInlineBytecode { .. })
+            ));
+        }
         proof.protocol.zk = if is_zk {
             ZkConfig::Transparent
         } else {
@@ -1445,10 +1500,6 @@ mod tests {
             }),
             ("stack_end", |c, _| c.public_io.memory_layout.stack_end += 1),
             ("heap_end", |c, _| c.public_io.memory_layout.heap_end += 1),
-            ("panic address", |c, _| c.public_io.memory_layout.panic += 1),
-            ("termination", |c, _| {
-                c.public_io.memory_layout.termination += 1;
-            }),
             ("io_end", |c, _| c.public_io.memory_layout.io_end += 1),
             // The capacity of the verifier's own vector-commitment setup.
             ("vc_capacity", |c, _| {
@@ -1479,6 +1530,12 @@ mod tests {
                     }),
                 )
                 .unwrap();
+            }),
+            // Derived during validation from the code intervals and memory
+            // layout, which the preprocessing digest binds, and from ram_K,
+            // which is bound.
+            ("write_protected_word_intervals", |c, _| {
+                c.write_protected_word_intervals.push((0, 1));
             }),
         ];
         for (field, edit) in unbound {
@@ -1514,7 +1571,7 @@ mod tests {
 
         public_io.outputs = vec![0, 0];
         let checked = validate_inputs(&preprocessing, &public_io, &proof, false).unwrap();
-        assert!(checked.public_io.outputs.is_empty());
+        assert_eq!(checked.public_io.outputs, [0u8; 0]);
     }
 
     #[test]
@@ -1536,7 +1593,10 @@ mod tests {
         // would make the RAF identity blind to digit zero.
         memory_layout.trusted_advice_start = 0;
         memory_layout.untrusted_advice_start = 0;
-        let preprocessing = test_preprocessing_with_layout(memory_layout);
+        let mut preprocessing = test_preprocessing();
+        if let ProgramPreprocessing::Full(full) = &mut preprocessing.program {
+            Arc::make_mut(full).memory_layout = memory_layout;
+        }
         let public_io = JoltDevice {
             memory_layout: preprocessing.program.memory_layout().clone(),
             ..JoltDevice::default()
@@ -1555,7 +1615,10 @@ mod tests {
         let mut memory_layout = test_memory_layout();
         memory_layout.trusted_advice_start -= 4;
         memory_layout.untrusted_advice_start -= 4;
-        let preprocessing = test_preprocessing_with_layout(memory_layout);
+        let mut preprocessing = test_preprocessing();
+        if let ProgramPreprocessing::Full(full) = &mut preprocessing.program {
+            Arc::make_mut(full).memory_layout = memory_layout;
+        }
         let public_io = JoltDevice {
             memory_layout: preprocessing.program.memory_layout().clone(),
             ..JoltDevice::default()
@@ -1635,6 +1698,61 @@ mod tests {
             ),
             Err(VerifierError::InvalidTraceLength { got, .. }) if got == undersized
         ));
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixture")]
+    fn validate_inputs_rejects_an_entry_row_that_is_padding() {
+        let honest = test_preprocessing();
+        let public_io = JoltDevice {
+            memory_layout: honest.program.memory_layout().clone(),
+            ..JoltDevice::default()
+        };
+        let proof = proof_with_zk(false, clear_claims());
+        let full = honest.program.as_full().expect("full test program");
+        let mut padding_entry = full.clone();
+        padding_entry.bytecode.entry_address = 0;
+        let mut meta = full.metadata().expect("the entry names a row");
+        meta.entry_bytecode_index = 0;
+        for (program, entry_address) in [
+            (ProgramPreprocessing::Full(Arc::new(padding_entry)), 0),
+            (
+                ProgramPreprocessing::Committed(CommittedProgramPreprocessing {
+                    meta,
+                    memory_layout: full.memory_layout.clone(),
+                    max_padded_trace_length: full.max_padded_trace_length,
+                    program_image_commitment: TestCommitment,
+                    bytecode_commitment: TestCommitment,
+                    trace_order: proof.trace_polynomial_order,
+                }),
+                RAM_START_ADDRESS,
+            ),
+        ] {
+            let preprocessing = JoltVerifierPreprocessing {
+                program,
+                ..honest.clone()
+            };
+            assert!(matches!(
+                validate_inputs(&preprocessing, &public_io, &proof, false),
+                Err(VerifierError::EntryNotInstruction { entry_address: got })
+                    if got == entry_address
+            ));
+            assert!(matches!(
+                validate_inputs_from_parts(
+                    &preprocessing,
+                    &public_io,
+                    proof.trace_length,
+                    proof.ram_K,
+                    proof.trace_polynomial_order,
+                    proof.one_hot_config,
+                    false,
+                    false,
+                    false,
+                ),
+                Err(VerifierError::EntryNotInstruction { entry_address: got })
+                    if got == entry_address
+            ));
+        }
     }
 
     /// The field-inline BlindFold generator budget must fit the largest committed round of the
@@ -1770,7 +1888,7 @@ mod tests {
                     product_remainder: stage2::outputs::ProductRemainderOutputClaims {
                         left_instruction_input: zero,
                         right_instruction_input: zero,
-                        jump_flag: zero,
+                        is_noop: zero,
                         write_lookup_output_to_rd: zero,
                         lookup_output: zero,
                         branch_flag: zero,
@@ -1892,9 +2010,6 @@ mod tests {
                     bytecode_ra: Vec::new(),
                     ram_ra: Vec::new(),
                 },
-                ram_hamming_booleanity: stage6b::outputs::RamHammingBooleanityOutputClaims {
-                    ram_hamming_weight: zero,
-                },
                 ram_ra_virtualization: stage6b::outputs::RamRaVirtualizationOutputClaims {
                     ram_ra: Vec::new(),
                 },
@@ -1946,8 +2061,8 @@ mod tests {
         }
     }
 
-    fn empty_blindfold_proof() -> jolt_blindfold::BlindFoldProof<Fr, Bn254G1> {
-        jolt_blindfold::BlindFoldProof {
+    fn empty_blindfold_proof() -> BlindFoldProof<Fr, Bn254G1> {
+        BlindFoldProof {
             auxiliary_row_commitments: Vec::new(),
             random_round_commitments: Vec::new(),
             random_output_claim_row_commitments: Vec::new(),
@@ -2020,18 +2135,22 @@ mod tests {
         })
     }
 
-    fn test_preprocessing() -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
-        test_preprocessing_with_layout(test_memory_layout())
-    }
-
     #[expect(clippy::expect_used, reason = "test fixture")]
-    fn test_preprocessing_with_layout(
-        memory_layout: common::jolt_device::MemoryLayout,
-    ) -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
+    fn test_preprocessing() -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
+        let entry_row = JoltInstructionRow {
+            instruction_kind: JoltInstructionKind::ADDI,
+            address: usize::try_from(RAM_START_ADDRESS).expect("RAM start fits usize"),
+            operands: NormalizedOperands {
+                rd: Some(1),
+                rs1: Some(0),
+                ..NormalizedOperands::default()
+            },
+            ..JoltInstructionRow::default()
+        };
         let program = JoltProgramPreprocessing::new(
+            vec![entry_row],
             Vec::new(),
-            Vec::new(),
-            memory_layout,
+            test_memory_layout(),
             RAM_START_ADDRESS,
             MIN_PADDED_TRACE_LENGTH,
             JOLT_VERIFIER_INSTRUCTION_PROFILE,
@@ -2075,5 +2194,141 @@ mod tests {
             decoded.preprocessing_digest,
             preprocessing.program.digest().unwrap()
         );
+    }
+
+    /// Test wrapper standing where a guest's length-checking adapter stands.
+    /// Over the proof struct it wraps the last field, the argument; over that
+    /// field it answers only a request under the argument's name, with one
+    /// byte string from the decoder beneath.
+    struct ArgumentAsBytes<T>(T);
+
+    impl<'de, D: Deserializer<'de>> Deserializer<'de> for ArgumentAsBytes<D> {
+        type Error = D::Error;
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, D::Error> {
+            self.0
+                .deserialize_struct(name, fields, ArgumentAsBytes(visitor))
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, D::Error> {
+            if name == PROOF_ARGUMENT_NEWTYPE {
+                self.0.deserialize_bytes(visitor)
+            } else {
+                self.deserialize_any(visitor)
+            }
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, D::Error> {
+            Err(DeError::custom("not requested under the argument's name"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+            byte_buf option unit unit_struct seq tuple tuple_struct map enum identifier
+            ignored_any
+        }
+    }
+
+    impl<'de, V: Visitor<'de>> Visitor<'de> for ArgumentAsBytes<V> {
+        type Value = V::Value;
+
+        fn expecting(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+            self.0.expecting(formatter)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<V::Value, A::Error> {
+            self.0.visit_seq(ArgumentAsBytes(seq))
+        }
+    }
+
+    impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for ArgumentAsBytes<A> {
+        type Error = A::Error;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, A::Error> {
+            // The argument is the proof's last field.
+            if self.0.size_hint() == Some(1) {
+                self.0.next_element_seed(ArgumentAsBytes(seed))
+            } else {
+                self.0.next_element_seed(seed)
+            }
+        }
+    }
+
+    impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for ArgumentAsBytes<S> {
+        type Value = S::Value;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<S::Value, D::Error> {
+            self.0.deserialize(ArgumentAsBytes(deserializer))
+        }
+    }
+
+    fn decode_recognising_the_argument(bytes: &[u8]) -> Result<(TestProof, usize), DecodeError> {
+        let seed = ArgumentAsBytes(PhantomData::<TestProof>);
+        bincode::serde::seed_decode_from_slice(seed, bytes, bincode::config::standard())
+    }
+
+    /// The proof type through a decoder that recognises the argument's name:
+    /// the argument is taken as one byte string and the proof that was
+    /// encoded comes back.
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "test fixture")]
+    fn proof_argument_round_trips_as_one_byte_string_when_its_name_is_recognised() {
+        let mut proof = proof_with_zk(false, clear_claims());
+        // A length whose prefix takes more than one byte.
+        proof.narg = (0..=u8::MAX).chain(0..44).collect();
+        let encoded = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let decoded = decode_recognising_the_argument(&encoded).unwrap();
+        assert_eq!(decoded, (proof, encoded.len()));
+    }
+
+    /// A proof whose argument announces far more bytes than the input holds
+    /// is a decode error in every decoder, without a panic and without
+    /// allocating the announced length.
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "test fixture")]
+    fn oversized_proof_argument_length_is_a_decode_error() {
+        let proof = proof_with_zk(false, clear_claims());
+        let config = bincode::config::standard();
+        // The argument is the last field; empty, it is the one length byte 0.
+        let encoded = bincode::serde::encode_to_vec(&proof, config).unwrap();
+        let (_, bincode_fields) = encoded.split_last().unwrap();
+        let encoded = postcard::to_stdvec(&proof).unwrap();
+        let (_, postcard_fields) = encoded.split_last().unwrap();
+
+        for announced in [1u64 << 46, 1 << 62, u64::MAX] {
+            let mut malformed = bincode_fields.to_vec();
+            malformed.extend(bincode::serde::encode_to_vec(announced, config).unwrap());
+            assert!(matches!(
+                bincode::serde::decode_from_slice::<TestProof, _>(&malformed, config),
+                Err(DecodeError::UnexpectedEnd { .. })
+            ));
+            let mut reader = malformed.as_slice();
+            let from_reader: Result<TestProof, DecodeError> =
+                bincode::serde::decode_from_std_read(&mut reader, config);
+            assert!(matches!(from_reader, Err(DecodeError::Io { .. })));
+            assert!(matches!(
+                decode_recognising_the_argument(&malformed),
+                Err(DecodeError::UnexpectedEnd { .. })
+            ));
+
+            let mut malformed = postcard_fields.to_vec();
+            malformed.extend(postcard::to_stdvec(&announced).unwrap());
+            assert_eq!(
+                postcard::from_bytes::<TestProof>(&malformed).map(|_| ()),
+                Err(PostcardError::DeserializeUnexpectedEnd)
+            );
+        }
     }
 }

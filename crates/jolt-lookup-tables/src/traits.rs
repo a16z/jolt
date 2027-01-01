@@ -495,6 +495,22 @@ mod tests {
     }
     jolt_riscv::for_each_jolt_instruction_kind!(assert_memory_row_tables);
 
+    /// Registry invariant: a `Jump` row's target is its lookup output, so a table-free jump targets
+    /// address 0, which only padding occupies. Exactly the rows flagged `Halt` may do that.
+    #[test]
+    fn table_free_jumps_are_exactly_the_halts() {
+        for instruction in JoltInstruction::iter() {
+            let flags = instruction.circuit_flags();
+            let table_free = InstructionLookupTable::<64>::lookup_table(&instruction).is_none();
+            assert_eq!(
+                flags[CircuitFlags::Jump] && table_free,
+                flags[CircuitFlags::Halt],
+                "{:?}",
+                instruction.kind()
+            );
+        }
+    }
+
     #[test]
     fn dynamic_lookup_query_dispatches_to_instruction_impl() {
         let instruction = JoltInstructionRow {

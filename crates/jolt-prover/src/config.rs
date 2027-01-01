@@ -46,8 +46,25 @@ pub struct ProverConfig {
 }
 
 impl ProverConfig {
+    /// Select the protocol's padded trace domain: the smallest power of two
+    /// holding every executed row, and at least `MIN_PADDED_TRACE_LENGTH`.
+    /// No final no-op row is reserved, for two reasons. At `T - 1` the shift
+    /// boundary already gives the final halt a no-op successor. The verifier
+    /// accepts any power of two up to `max_padded_trace_length`. Reserving a
+    /// row would therefore refuse executions that the verifier accepts.
+    pub fn padded_trace_length<F: JoltField>(
+        executed_rows: usize,
+    ) -> Result<usize, ProverError<F>> {
+        executed_rows
+            .checked_next_power_of_two()
+            .map(|length| length.max(MIN_PADDED_TRACE_LENGTH))
+            .ok_or(ProverError::Unsupported {
+                reason: "trace length overflows the padded domain",
+            })
+    }
+
     /// Derive the proof shape from execution facts without accessing trace rows.
-    /// Pad the trace length past its final no-op, size RAM to cover accessed
+    /// Pad the trace length to its power-of-two domain, size RAM to cover accessed
     /// addresses and the program image, and select chunking policies.
     #[tracing::instrument(skip_all, name = "ProverConfig::derive_from_dimensions", fields(rows = dimensions.trace_length))]
     pub fn derive_from_dimensions<F: JoltField>(
@@ -57,17 +74,10 @@ impl ProverConfig {
         program_image_len_words: usize,
         max_padded_trace_length: usize,
     ) -> Result<Self, ProverError<F>> {
-        if dimensions.trace_length != 0 && !dimensions.ends_in_jump {
-            return Err(ProverError::TraceDoesNotEndInJump);
+        if dimensions.trace_length == 0 || !dimensions.ends_in_halt {
+            return Err(ProverError::TraceDoesNotEndInHalt);
         }
-        let trace_length = dimensions
-            .trace_length
-            .checked_add(1)
-            .and_then(usize::checked_next_power_of_two)
-            .ok_or(ProverError::Unsupported {
-                reason: "trace length overflows the padded domain",
-            })?
-            .max(MIN_PADDED_TRACE_LENGTH);
+        let trace_length = Self::padded_trace_length::<F>(dimensions.trace_length)?;
         if let Some(min) = dimensions.ram_bounds.min() {
             let _ = checked_remap_address(min, memory_layout)
                 .map_err(|reason| ProverError::Unsupported { reason })?;
@@ -89,9 +99,13 @@ impl ProverConfig {
             .ok_or(ProverError::Unsupported {
                 reason: "program image extent overflows the RAM domain",
             })?;
+        // The RAM table holds word indices `0..ram_k`, so it must reach one past
+        // the highest touched index; rounding `touched` itself to a power of two
+        // leaves that word out when `touched` is already a power of two.
         let ram_k = touched
-            .max(image_end)
-            .checked_next_power_of_two()
+            .checked_add(1)
+            .map(|words| words.max(image_end))
+            .and_then(u64::checked_next_power_of_two)
             .and_then(|domain| usize::try_from(domain).ok())
             .ok_or(ProverError::Unsupported {
                 reason: "RAM domain does not fit the host address space",
@@ -291,13 +305,13 @@ mod dimension_tests {
                             .expect("valid row")
                     })
                     .collect();
-                let jump = JoltInstructionRow {
-                    instruction_kind: JoltInstructionKind::JAL,
+                let halt = JoltInstructionRow {
+                    instruction_kind: JoltInstructionKind::JoltSuccess,
                     ..Default::default()
                 };
                 rows.push(
-                    JoltTraceRow::new(jump, Default::default(), RamAccess::NoOp, 1)
-                        .expect("jump row"),
+                    JoltTraceRow::new(halt, Default::default(), RamAccess::NoOp, 1)
+                        .expect("halt row"),
                 );
                 let dimensions = ExecutionDimensions::from_rows(&rows);
                 assert_eq!(
@@ -340,7 +354,7 @@ mod dimension_tests {
             ProverConfig::derive_from_dimensions::<Fr>(
                 ExecutionDimensions {
                     trace_length,
-                    ends_in_jump: trace_length != 0,
+                    ends_in_halt: true,
                     ram_bounds: RamAddressBounds::try_new(max_ram_address.map(|address| {
                         let address = NonZeroU64::new(address).expect("nonzero address");
                         (address, address)
@@ -354,14 +368,21 @@ mod dimension_tests {
             )
             .expect("valid execution dimensions")
         };
-        let empty = derive(0, None, 0);
-        assert_eq!(empty.trace_length, MIN_PADDED_TRACE_LENGTH);
-        assert_eq!(empty.ram_K, 1);
+        let minimal = derive(1, None, 0);
+        assert_eq!(minimal.trace_length, MIN_PADDED_TRACE_LENGTH);
+        assert_eq!(minimal.ram_K, 1);
         let touched = derive(MIN_PADDED_TRACE_LENGTH, Some(lowest + 8 * 513), 3);
-        assert_eq!(touched.trace_length, MIN_PADDED_TRACE_LENGTH * 2);
+        assert_eq!(touched.trace_length, MIN_PADDED_TRACE_LENGTH);
         assert_eq!(touched.ram_K, 1024);
+        assert_eq!(
+            derive(MIN_PADDED_TRACE_LENGTH + 1, None, 0).trace_length,
+            MIN_PADDED_TRACE_LENGTH * 2
+        );
         let image = derive(7, None, 1024);
         assert_eq!(image.ram_K, 2048);
+        // A highest touched index that is itself a power of two needs the next one.
+        let power_of_two = derive(7, Some(lowest + 8 * 1024), 3);
+        assert_eq!(power_of_two.ram_K, 2048);
         assert_eq!(
             derive((1 << 25) - 1, None, 0).one_hot_config.log_k_chunk,
             if cfg!(feature = "akita") { 4 } else { 8 }
@@ -394,12 +415,12 @@ mod dimension_tests {
         for dimensions in [
             ExecutionDimensions {
                 trace_length: usize::MAX,
-                ends_in_jump: true,
+                ends_in_halt: true,
                 ram_bounds: RamAddressBounds::default(),
             },
             ExecutionDimensions {
-                trace_length: 0,
-                ends_in_jump: false,
+                trace_length: 1,
+                ends_in_halt: true,
                 ram_bounds: RamAddressBounds::try_new(Some((
                     NonZeroU64::new(layout.get_lowest_address() - 1).expect("nonzero address"),
                     NonZeroU64::new(layout.get_lowest_address() - 1).expect("nonzero address"),
@@ -479,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_rejects_a_trace_whose_last_row_is_not_a_jump() {
+    fn derive_rejects_a_trace_whose_last_row_is_not_a_halt() {
         let self_branch = instruction(
             Kind::BEQ,
             NormalizedOperands {
@@ -488,20 +509,6 @@ mod tests {
                 ..NormalizedOperands::default()
             },
         );
-        // A taken self-branch, and the last row before a trap that emitted none.
-        for last in [self_branch, addi()] {
-            let result = derive(&[addi(), last]);
-            assert!(
-                matches!(result, Err(ProverError::TraceDoesNotEndInJump)),
-                "{:?}: {result:?}",
-                last.instruction_kind
-            );
-        }
-    }
-
-    #[test]
-    fn derive_accepts_a_trace_ending_in_a_jump() {
-        let jal = instruction(Kind::JAL, NormalizedOperands::default());
         let jalr = instruction(
             Kind::JALR,
             NormalizedOperands {
@@ -509,9 +516,52 @@ mod tests {
                 ..NormalizedOperands::default()
             },
         );
-        for last in [jal, jalr] {
+        // A taken self-branch, the last row before a trap that emitted none,
+        // and ordinary jumps, which never end a run.
+        for last in [
+            self_branch,
+            addi(),
+            instruction(Kind::JAL, NormalizedOperands::default()),
+            jalr,
+        ] {
             let result = derive(&[addi(), last]);
-            assert!(result.is_ok(), "{:?}: {result:?}", last.instruction_kind);
+            assert!(
+                matches!(result, Err(ProverError::TraceDoesNotEndInHalt)),
+                "{:?}: {result:?}",
+                last.instruction_kind
+            );
         }
+        assert!(matches!(
+            derive(&[]),
+            Err(ProverError::TraceDoesNotEndInHalt)
+        ));
+    }
+
+    #[test]
+    fn derive_accepts_a_trace_ending_in_a_halt() {
+        for kind in [Kind::JoltSuccess, Kind::JoltPanic] {
+            let result = derive(&[addi(), instruction(kind, NormalizedOperands::default())]);
+            assert!(result.is_ok(), "{kind:?}: {result:?}");
+        }
+    }
+
+    /// The verifier accepts a proof whose trace length equals
+    /// `max_padded_trace_length`, so an execution that fills the maximum
+    /// domain exactly must be provable without a padding row.
+    #[test]
+    fn derive_accepts_a_trace_that_fills_the_maximum_domain() {
+        let mut trace = vec![addi(); (1 << 12) - 1];
+        trace.push(instruction(
+            Kind::JoltSuccess,
+            NormalizedOperands::default(),
+        ));
+        assert_eq!(derive(&trace).unwrap().trace_length, 1 << 12);
+        trace.insert(0, addi());
+        assert!(matches!(
+            derive(&trace),
+            Err(ProverError::Unsupported {
+                reason: "trace exceeds the preprocessing's maximum padded trace length"
+            })
+        ));
     }
 }

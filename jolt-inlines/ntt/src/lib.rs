@@ -1,8 +1,10 @@
-//! A 64-point Montgomery NTT expanded into existing proved integer instructions.
+//! Montgomery NTT inlines (64- and 256-point) expanded into existing proved integer instructions.
 #![cfg_attr(not(feature = "host"), no_std)]
 
+mod ntt256;
 mod pointwise;
-pub use pointwise::{pointwise_dot64, DOT_PRODUCTS};
+pub use ntt256::{forward_ntt256, inverse_ntt256, Ntt256Table, NTT256_DEGREE};
+pub use pointwise::{pointwise_dot64, pointwise_dot64x8, DOT8_PRODUCTS, DOT_PRODUCTS};
 
 pub const DEGREE: usize = 64;
 pub const OPCODE: u32 = 0x0b;
@@ -10,20 +12,24 @@ pub const FUNCT3: u32 = 0;
 pub const FUNCT7: u32 = 8;
 
 #[cfg(feature = "host")]
+mod ntt256_builder;
+#[cfg(feature = "host")]
 mod pointwise_builder;
 #[cfg(feature = "host")]
 mod sequence_builder;
 #[cfg(feature = "host")]
 use jolt_inlines_sdk::host::InlineExtension;
 #[cfg(feature = "host")]
-use pointwise_builder::PointwiseDot64;
+use ntt256_builder::{ForwardNtt256, InverseNtt256};
+#[cfg(feature = "host")]
+use pointwise_builder::{PointwiseDot64, PointwiseDot64x8};
 #[cfg(feature = "host")]
 use sequence_builder::ForwardNtt64;
 #[cfg(feature = "host")]
 jolt_inlines_sdk::register_inlines! {
     trace_file: "ntt_trace.joltinline",
     extension: InlineExtension::Ntt,
-    ops: [ForwardNtt64, PointwiseDot64],
+    ops: [ForwardNtt64, PointwiseDot64, ForwardNtt256, InverseNtt256, PointwiseDot64x8],
 }
 
 /// Twist, then forward DIF NTT, with bit-reversed output in the input's

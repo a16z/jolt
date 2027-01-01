@@ -23,8 +23,8 @@ The motivation is twofold:
 
 | Invariant | Targets | Description |
 |---|---|---|
-| `split_eq_bind_low_high` | Test, Fuzz, RedTeam | `GruenSplitEqPolynomial::bind` (LowToHigh) matches `DensePolynomial::bound_poly_var_bot` |
-| `split_eq_bind_high_low` | Test, Fuzz | `GruenSplitEqPolynomial::bind` (HighToLow) matches `DensePolynomial::bound_poly_var_top` |
+| `split_eq_bind_low_high` | Test, Fuzz, RedTeam | `GruenRoundMut::bind` (LowToHigh) matches `Polynomial::bind_with_order` at every round |
+| `split_eq_bind_high_low` | Test, Fuzz | `GruenRoundMut::bind` (HighToLow) matches `Polynomial::bind_with_order` at every round |
 | `soundness` | RedTeam | For any deterministic guest program + input, only one (output, panic) pair is accepted by the verifier |
 
 ## Built-in objectives
@@ -59,15 +59,21 @@ profile --name <workload> --scale <scale> --format chrome` as a subprocess in
 the work dir and reads the metric from
 `benchmark-runs/latest_modular_{workload}_{scale}/summary.json` (through the
 symlink the profile harness flips to the newest successful run).
+The `cuda_prover_time_s` objective enables the `cuda` feature, passes
+`--backend cuda --cuda-strict` to the profiler and reads the separate
+`latest_modular_{workload}_{scale}_cuda` artifact. It requires GPU 0 and the
+[CUDA build prerequisites](../book/src/dev/cuda.md).
+
 Key grammar, pinned:
 
 ```text
 telemetry:<workload>:<metric>
 <workload> ::= fibonacci | sha2-chain | sha3-chain | btreemap
 <metric>   ::= prover_time_s         (root-span duration, seconds)
+             | cuda_prover_time_s    (Strict CUDA root-span duration, seconds)
              | peak_rss_gib          (process-lifetime getrusage high-water mark)
              | peak_memory_gib       (max over memory samples in the root span)
-             | instructions          (user-space instructions retired in the root span)
+             | instructions          (hardware instructions retired in the root span)
              | instructions:<span-label> (the same, summed over all instances)
              | total:<span-label>    (inclusive time summed over all instances, seconds)
              | self:<span-label>     (exclusive time summed over all instances, seconds)
@@ -83,15 +89,21 @@ normative table in `src/objective/telemetry.rs` (fibonacci 2^16, sha2-chain
 2^22, sha3-chain 2^22, btreemap 2^20). A key referencing a label absent from
 the summary is a **measurement error, never 0.0**. `heap:` metrics build the
 profile subprocess with the `allocative` feature automatically (the
-optimizer's shared per-workload run enables it when any sharer needs it) and
+optimizer's shared reference run enables it when any sharer needs it) and
 report exact bytes; snapshot labels are the flamegraph names
 (`Stage2Batch_prepared`, …) and root frames are the kernel type names from
 the summary's `heap` section. `instructions` metrics read the profile
-harness's Linux hardware counter; on hosts without one (macOS, most CI VMs)
-they are measurement errors, as are labels with any instance inside a rayon
-closure (only spans on the orchestrating thread are counted). Set
-`RAYON_NUM_THREADS=1` for near-deterministic counts (see the book's
-measurement semantics).
+harness's hardware counters on Linux and supported Macs. Linux counts
+user-space instructions on the opening thread and its future descendants;
+macOS counts user and kernel instructions across all process threads,
+including profiler threads. The summary's `hardware_counters` metadata records
+that scope. Compare runs on the same platform and configuration. Unavailable
+counters produce measurement errors, as do labels with any instance inside a
+rayon closure (only spans on the orchestrating thread are sampled).
+`RAYON_NUM_THREADS=1` reduces scheduling noise; see the book's
+[measurement semantics](../book/src/usage/profiling/zkvm_profiling.md#hardware-counter-scope).
+Apple cycle counts and V6 `perflevel0` counts are available in `summary.json` for
+direct queries; they do not add new telemetry objective keys.
 
 ```bash
 cargo run -p jolt-eval --bin measure-objectives -- \

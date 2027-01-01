@@ -1,18 +1,33 @@
 //! Prover-only operations on `spongefish::ProverState`.
 
-use crate::codec::NargMessage;
+use crate::codec::{FieldValues, NargMessage, WORD_BYTES};
+#[cfg(feature = "prover-coins")]
+pub use crate::coins::{OwnedCoins, ProverCoins};
 #[cfg(feature = "prover-grinding")]
 use crate::pow::{nonce_word, Leb128, SpongePow, CHECK_BYTES};
-use crate::{prover_transcript, ProverState as JoltProverState, Transcript, TAG_BYTES};
+#[cfg(feature = "prover-grinding")]
+use crate::transcript::sealed::Sealed;
+#[cfg(feature = "prover-grinding")]
+use crate::Transcript;
+#[cfg(feature = "prover-entropy")]
+use crate::{prover_transcript, ProverState as JoltProverState};
+use crate::{CheckedTranscript, TAG_BYTES};
+use jolt_field::CanonicalBytes;
 #[cfg(feature = "prover-grinding")]
 use spongefish::VerificationError;
 use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState};
 
-/// The prover's side of a [`Transcript`]: messages written to the NARG string
-/// and the proof-of-work nonce searches.
-pub trait ProverTranscript: Transcript {
+/// The prover's side of a [`Transcript`](crate::Transcript): messages written
+/// to the NARG string and the proof-of-work nonce searches.
+pub trait ProverTranscript: CheckedTranscript {
     /// Absorbs `msg`'s [`Encoding`] and appends its NARG form
     /// ([`NargMessage::write_narg`]) for verifier replay.
+    ///
+    /// The absorbed encoding must be a whole number of eight-byte words
+    /// ([`WORD_BYTES`]), matching
+    /// [`Transcript::append`](crate::Transcript::append); values whose
+    /// canonical encodings are shorter than a word go through
+    /// [`send_values`](Self::send_values), which zero-pads once at the end.
     ///
     /// This is not spongefish's inherent `ProverState::prover_message`, which
     /// writes the absorbed encoding to the NARG string: for a [`BytesMsg`]
@@ -20,12 +35,38 @@ pub trait ProverTranscript: Transcript {
     /// read. The distinct name keeps the inherent method from shadowing this
     /// one on a concrete `ProverState`.
     ///
+    /// # Panics
+    /// In debug builds, if the absorbed encoding's length is not a multiple of
+    /// eight.
+    ///
     /// [`BytesMsg`]: crate::BytesMsg
     /// [`FromNarg`]: spongefish::FromNarg
     fn send<M: NargMessage + ?Sized>(&mut self, msg: &M);
 
+    /// Sends `values` as one prover message: canonical little-endian bytes
+    /// concatenated in the NARG string, and absorbed as the same bytes
+    /// zero-padded once at the end to a word (matching
+    /// [`Transcript::append_values`](crate::Transcript::append_values)).
+    ///
+    /// The verifier's schedule must fix `values.len()` from bound data and read
+    /// it with
+    /// [`VerifierTranscript::receive_values`](crate::VerifierTranscript::receive_values).
+    /// An empty slice sends and absorbs nothing.
+    fn send_values<F: CanonicalBytes>(&mut self, values: &[F]) {
+        if !values.is_empty() {
+            self.send(&FieldValues(values));
+        }
+    }
+
     /// Bytes accumulated in the NARG so far.
     fn narg_string(&self) -> &[u8];
+
+    /// Borrow the private RNG without touching the public transcript.
+    #[cfg(feature = "prover-coins")]
+    fn coins(&mut self) -> ProverCoins<'_>;
+
+    /// Mix a 32-byte hedge into the private RNG only.
+    fn mix_entropy(&mut self, data: &[u8; 32]);
 
     /// An owned callback that writes into its second argument the bytes the
     /// transcript would squeeze right after absorbing its first, a candidate
@@ -84,8 +125,8 @@ pub trait ProverTranscript: Transcript {
     /// the transcript unchanged.
     ///
     /// The nonce is the least one below `2^(bits + 7)` that passes
-    /// [`check_public_grind`](Transcript::check_public_grind), which is then
-    /// applied to this transcript.
+    /// [`check_public_grind`](crate::Transcript::check_public_grind), which is
+    /// then applied to this transcript.
     ///
     /// # Errors
     /// As [`grind`](Self::grind).
@@ -95,12 +136,30 @@ pub trait ProverTranscript: Transcript {
 
 /// A prover transcript that a prover builds itself, bound to the same
 /// instance its verifier binds: from the session and the public statement, as
-/// [`prover_transcript`] does.
+/// `prover_transcript` does under the `prover-entropy` feature.
+///
+/// Seeded initialization exists only in this crate's unit tests. Even a
+/// downstream test cannot call it through its production dependency:
+///
+/// ```compile_fail,E0599
+/// use jolt_transcript::{ProverInit, ProverState, Shake128};
+/// let _ = ProverState::<Shake128>::init_seeded(&[0; 32], &[0u8; 32], [7; 32]);
+/// ```
 pub trait ProverInit: ProverTranscript + Sized {
     /// The transcript bound to `session` and `statement`.
     fn init(session: &[u8; TAG_BYTES], statement: &(impl Encoding + ?Sized)) -> Self;
+
+    /// Initialize deterministic private coins for unit tests only.
+    /// Reusing a seed for real proofs compromises zero knowledge.
+    #[cfg(test)]
+    fn init_seeded(
+        session: &[u8; TAG_BYTES],
+        statement: &(impl Encoding + ?Sized),
+        seed: [u8; 32],
+    ) -> Self;
 }
 
+#[cfg(feature = "prover-entropy")]
 impl<H> ProverInit for JoltProverState<H>
 where
     H: DuplexSpongeInit<U = u8>,
@@ -108,18 +167,38 @@ where
     fn init(session: &[u8; TAG_BYTES], statement: &(impl Encoding + ?Sized)) -> Self {
         prover_transcript::<H>(session, statement)
     }
+
+    #[cfg(test)]
+    fn init_seeded(
+        session: &[u8; TAG_BYTES],
+        statement: &(impl Encoding + ?Sized),
+        seed: [u8; 32],
+    ) -> Self {
+        use crate::session_id;
+        use crate::setup::Instance;
+
+        Self::new_with_seed(&session_id(), &Instance { session, statement }, seed)
+    }
 }
 
 impl<H, R> ProverTranscript for ProverState<H, R>
 where
     H: DuplexSpongeInterface<U = u8>,
-    R: DuplexSpongeInit<U = u8>,
+    R: DuplexSpongeInit<U = u8> + Send,
 {
     fn send<M: NargMessage + ?Sized>(&mut self, msg: &M) {
         ProverState::prover_message_with(
             self,
             msg,
-            |msg| msg.encode(),
+            |msg| {
+                let encoded = msg.encode();
+                debug_assert_eq!(
+                    encoded.as_ref().len() % WORD_BYTES,
+                    0,
+                    "ProverTranscript::send needs a whole number of words; pad to a multiple of WORD_BYTES"
+                );
+                encoded
+            },
             |msg, narg| {
                 msg.write_narg(narg);
             },
@@ -128,6 +207,15 @@ where
 
     fn narg_string(&self) -> &[u8] {
         ProverState::narg_string(self)
+    }
+
+    #[cfg(feature = "prover-coins")]
+    fn coins(&mut self) -> ProverCoins<'_> {
+        ProverCoins::new(self.rng())
+    }
+
+    fn mix_entropy(&mut self, data: &[u8; 32]) {
+        ProverState::mix_entropy(self, data);
     }
 
     #[cfg(feature = "prover-grinding")]
@@ -155,7 +243,7 @@ where
             |&nonce| nonce_word(nonce),
             |&nonce, narg| narg.extend_from_slice(Leb128::new(nonce).as_bytes()),
         );
-        if ProverState::verifier_message_as(self, CHECK_BYTES, |check| pow.accepts(check)) {
+        if pow.accepts(&self.squeeze_array::<CHECK_BYTES>()) {
             Ok(())
         } else {
             Err(VerificationError)

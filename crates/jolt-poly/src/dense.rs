@@ -2,20 +2,22 @@
 
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
-use jolt_field::JoltField;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::eq::EqPolynomial;
-use crate::BindingOrder;
+use crate::{BindingOrder, EqPolynomial, MultilinearBinding, MultilinearEvaluation, PolyField};
 
 #[cfg(feature = "parallel")]
 const PAR_THRESHOLD: usize = 1024;
 
+/// [`bind_prefix_in_place`] releases the backing allocation
+/// once its capacity reaches this multiple of the live length.
+const IN_PLACE_SHRINK_FACTOR: usize = 8;
+
 /// Multilinear polynomial stored as evaluations over the Boolean hypercube $\{0,1\}^n$.
 ///
 /// Generic over the scalar type `T`:
-/// - When `T` is a [`JoltField`] type: full polynomial with in-place [`bind`](Polynomial::bind),
+/// - When `T` is a [`PolyField`] type: full polynomial with in-place [`bind`](Polynomial::bind),
 ///   [`evaluate`](Polynomial::evaluate), and arithmetic operators.
 /// - When `T` is a small type (`u8`, `bool`, `i64`, etc.): compact storage with
 ///   [`bind_to_field`](Polynomial::bind_to_field) for on-demand field promotion.
@@ -40,23 +42,8 @@ pub struct Polynomial<T> {
 /// Binds adjacent evaluation pairs in place, with `boundary` supplying the
 /// missing high entry of an odd-length prefix. The implicit suffix itself
 /// is the caller's responsibility. Returns whether backing storage shrank.
-///
-/// Each dyadic wave writes below its source window, so parallel writes never
-/// overwrite an unread entry. No second field buffer is allocated.
-pub fn bind_prefix_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, boundary: F) -> bool {
-    let len = values.len();
-    if len == 0 {
-        return false;
-    }
-    let lo = values[0];
-    let hi = values.get(1).copied().unwrap_or(boundary);
-    values[0] = scalar.mul_add(hi - lo, lo);
-    let mut start = 2;
-    while start < len {
-        let count = (len - start).min(start);
-        let (head, tail) = values.split_at_mut(start);
-        let dst = &mut head[start / 2..start / 2 + count.div_ceil(2)];
-        let src = &tail[..count];
+pub fn bind_prefix_in_place<F: PolyField>(values: &mut Vec<F>, scalar: F, boundary: F) -> bool {
+    bind_prefix_waves(values, scalar, &[boundary], |dst, src| {
         let write = |(k, out): (usize, &mut F)| {
             let lo = src[2 * k];
             *out = scalar.mul_add(src[2 * k + 1] - lo, lo);
@@ -64,22 +51,97 @@ pub fn bind_prefix_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, bounda
         #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
-            dst[..count / 2]
-                .par_iter_mut()
+            dst.par_iter_mut()
                 .enumerate()
-                .with_min_len(if F::NUM_BYTES <= 16 { 1 << 14 } else { 1 << 10 })
+                .with_min_len(min_parallel_binds::<F>())
                 .for_each(write);
         }
         #[cfg(not(feature = "parallel"))]
-        dst[..count / 2].iter_mut().enumerate().for_each(write);
+        dst.iter_mut().enumerate().for_each(write);
+    })
+}
+
+/// Row-major [`bind_prefix_in_place`]: `values` holds whole rows of
+/// `boundary.len()` columns, adjacent rows bind column-wise, and `boundary`
+/// supplies the missing high row of an odd-length prefix.
+pub fn bind_prefix_rows_in_place<F: PolyField>(
+    values: &mut Vec<F>,
+    scalar: F,
+    boundary: &[F],
+) -> bool {
+    let columns = boundary.len();
+    bind_prefix_waves(values, scalar, boundary, |dst, src| {
+        let write = |(out, pair): (&mut [F], &[F])| {
+            let (lo, hi) = pair.split_at(columns);
+            bind_row(scalar, out, lo, hi);
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            dst.par_chunks_exact_mut(columns)
+                .zip(src.par_chunks_exact(2 * columns))
+                .with_min_len(min_parallel_binds::<F>().div_ceil(columns))
+                .for_each(write);
+        }
+        #[cfg(not(feature = "parallel"))]
+        dst.chunks_exact_mut(columns)
+            .zip(src.chunks_exact(2 * columns))
+            .for_each(write);
+    })
+}
+
+#[cfg(feature = "parallel")]
+fn min_parallel_binds<F: PolyField>() -> usize {
+    if std::mem::size_of::<F>() <= 16 {
+        1 << 14
+    } else {
+        1 << 10
+    }
+}
+
+#[inline]
+fn bind_row<F: PolyField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
+    for ((out, &lo), &hi) in out.iter_mut().zip(lo).zip(hi) {
+        *out = scalar.mul_add(hi - lo, lo);
+    }
+}
+
+/// The in-place dyadic wave schedule over rows of `boundary.len()` values.
+/// `bind_wave(dst, src)` binds the complete row pairs of `src` into `dst`.
+///
+/// Each wave writes below its source window, so parallel writes never
+/// overwrite an unread entry. No second field buffer is allocated.
+fn bind_prefix_waves<F: PolyField>(
+    values: &mut Vec<F>,
+    scalar: F,
+    boundary: &[F],
+    bind_wave: impl Fn(&mut [F], &[F]),
+) -> bool {
+    let columns = boundary.len();
+    let rows = values.len().checked_div(columns).unwrap_or(0);
+    if rows == 0 {
+        return false;
+    }
+    let (first, rest) = values.split_at_mut(columns);
+    let hi = rest.get(..columns).unwrap_or(boundary);
+    for (lo, &hi) in first.iter_mut().zip(hi) {
+        *lo = scalar.mul_add(hi - *lo, *lo);
+    }
+    let mut start = 2;
+    while start < rows {
+        let count = (rows - start).min(start);
+        let (head, tail) = values.split_at_mut(start * columns);
+        let dst = &mut head[start / 2 * columns..(start / 2 + count.div_ceil(2)) * columns];
+        let (complete, odd) = dst.split_at_mut(count / 2 * columns);
+        let src = &tail[..count * columns];
+        bind_wave(complete, &src[..count / 2 * 2 * columns]);
         if count % 2 != 0 {
-            let lo = src[count - 1];
-            dst[count / 2] = scalar.mul_add(boundary - lo, lo);
+            bind_row(scalar, odd, &src[(count - 1) * columns..], boundary);
         }
         start *= 2;
     }
-    values.truncate(len.div_ceil(2));
-    let shrink = values.capacity() >= 8 * values.len().max(1);
+    values.truncate(rows.div_ceil(2) * columns);
+    let shrink = values.capacity() >= IN_PLACE_SHRINK_FACTOR * values.len().max(1);
     if shrink {
         values.shrink_to_fit();
     }
@@ -173,7 +235,7 @@ impl<T: Copy> Polynomial<T> {
     ///
     /// When `T = F`, the `From` conversion is the identity and the compiler
     /// eliminates it, making this equivalent to an allocating bind.
-    pub fn bind_to_field<F: JoltField + From<T>>(&self, scalar: F) -> Polynomial<F> {
+    pub fn bind_to_field<F: PolyField + From<T>>(&self, scalar: F) -> Polynomial<F> {
         assert!(self.num_vars > 0, "cannot bind a zero-variable polynomial");
         let half = self.evals.len() / 2;
         let mut result = Vec::with_capacity(half);
@@ -189,11 +251,15 @@ impl<T: Copy> Polynomial<T> {
     }
 }
 
-impl<F: JoltField> Polynomial<F> {
+impl<F: PolyField> Polynomial<F> {
     /// Creates a polynomial with random evaluations.
+    ///
+    /// # Panics
+    /// Panics if the evaluation count or allocation size exceeds `Vec`'s limits.
     pub fn random(num_vars: usize, rng: &mut impl RngCore) -> Self {
-        let evals = (0..(1 << num_vars)).map(|_| F::random(rng)).collect();
-        Self { evals, num_vars }
+        jolt_utils::math::assert_shiftable_dim(num_vars);
+        let len = 1usize << num_vars;
+        Self::new((0..len).map(|_| F::random(rng)).collect())
     }
 
     /// Fixes the first (MSB) variable to `scalar` in place, halving the evaluations.
@@ -305,10 +371,19 @@ impl<F: JoltField> Polynomial<F> {
         self.num_vars -= 1;
     }
 
+    /// Entries of the largest buffer [`Self::bind_low_to_high_in_place`]
+    /// allocates while binding a table that starts with `len` entries at
+    /// capacity `len`: the first release, at `len / IN_PLACE_SHRINK_FACTOR`
+    /// (none for shorter tables); later releases are smaller. An allocator
+    /// that moves the entries holds the old buffer too until the copy ends.
+    pub const fn in_place_shrink_len(len: usize) -> usize {
+        len / IN_PLACE_SHRINK_FACTOR
+    }
+
     /// Binds the LSB variable in place without another buffer:
     /// `v[j] = v[2j] + r·(v[2j+1] − v[2j])`. Once the backing allocation
-    /// reaches 8x the live length it is released; the return value reports
-    /// that release so callers can purge after it.
+    /// reaches `IN_PLACE_SHRINK_FACTOR` times the live length it is released;
+    /// the return value reports that release so callers can purge after it.
     ///
     /// Each power-of-two level writes below its read window. Earlier outputs
     /// lie below later reads, and each level splits into disjoint `dst` and
@@ -357,7 +432,7 @@ impl<F: JoltField> Polynomial<F> {
             }
         }
 
-        for pair in self.evals.chunks_exact(2) {
+        for pair in self.evals.as_chunks::<2>().0 {
             scratch.push(scalar.mul_add(pair[1] - pair[0], pair[0]));
         }
         std::mem::swap(&mut self.evals, scratch);
@@ -450,13 +525,13 @@ impl<F: JoltField> Polynomial<F> {
     }
 }
 
-impl<F: JoltField> From<Vec<F>> for Polynomial<F> {
+impl<F: PolyField> From<Vec<F>> for Polynomial<F> {
     fn from(evaluations: Vec<F>) -> Self {
         Self::new(evaluations)
     }
 }
 
-impl<F: JoltField> crate::MultilinearEvaluation<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearEvaluation<F> for Polynomial<F> {
     #[inline]
     fn num_vars(&self) -> usize {
         self.num_vars
@@ -472,14 +547,14 @@ impl<F: JoltField> crate::MultilinearEvaluation<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> crate::MultilinearBinding<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearBinding<F> for Polynomial<F> {
     fn bind(&mut self, scalar: F) {
         Polynomial::bind(self, scalar);
     }
 }
 
 #[inline]
-fn assert_matching_dims<F: JoltField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (usize, usize) {
+fn assert_matching_dims<F: PolyField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (usize, usize) {
     assert_eq!(
         a.num_vars, b.num_vars,
         "num_vars mismatch: {} vs {}",
@@ -488,7 +563,7 @@ fn assert_matching_dims<F: JoltField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (
     (a.num_vars, a.evals.len())
 }
 
-impl<F: JoltField> Add for Polynomial<F> {
+impl<F: PolyField> Add for Polynomial<F> {
     type Output = Self;
 
     fn add(mut self, rhs: Self) -> Self {
@@ -497,7 +572,7 @@ impl<F: JoltField> Add for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Add<&Self> for Polynomial<F> {
+impl<F: PolyField> Add<&Self> for Polynomial<F> {
     type Output = Self;
 
     fn add(mut self, rhs: &Self) -> Self {
@@ -506,13 +581,13 @@ impl<F: JoltField> Add<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> AddAssign for Polynomial<F> {
+impl<F: PolyField> AddAssign for Polynomial<F> {
     fn add_assign(&mut self, rhs: Self) {
         *self += &rhs;
     }
 }
 
-impl<F: JoltField> AddAssign<&Self> for Polynomial<F> {
+impl<F: PolyField> AddAssign<&Self> for Polynomial<F> {
     fn add_assign(&mut self, rhs: &Self) {
         let (_nv, len) = assert_matching_dims(self, rhs);
 
@@ -534,7 +609,7 @@ impl<F: JoltField> AddAssign<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Sub for Polynomial<F> {
+impl<F: PolyField> Sub for Polynomial<F> {
     type Output = Self;
 
     fn sub(mut self, rhs: Self) -> Self {
@@ -543,7 +618,7 @@ impl<F: JoltField> Sub for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Sub<&Self> for Polynomial<F> {
+impl<F: PolyField> Sub<&Self> for Polynomial<F> {
     type Output = Self;
 
     fn sub(mut self, rhs: &Self) -> Self {
@@ -552,13 +627,13 @@ impl<F: JoltField> Sub<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> SubAssign for Polynomial<F> {
+impl<F: PolyField> SubAssign for Polynomial<F> {
     fn sub_assign(&mut self, rhs: Self) {
         *self -= &rhs;
     }
 }
 
-impl<F: JoltField> SubAssign<&Self> for Polynomial<F> {
+impl<F: PolyField> SubAssign<&Self> for Polynomial<F> {
     fn sub_assign(&mut self, rhs: &Self) {
         let (_nv, len) = assert_matching_dims(self, rhs);
 
@@ -580,7 +655,7 @@ impl<F: JoltField> SubAssign<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Mul<F> for Polynomial<F> {
+impl<F: PolyField> Mul<F> for Polynomial<F> {
     type Output = Self;
 
     fn mul(mut self, rhs: F) -> Self {
@@ -602,7 +677,7 @@ impl<F: JoltField> Mul<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Mul<F> for &Polynomial<F> {
+impl<F: PolyField> Mul<F> for &Polynomial<F> {
     type Output = Polynomial<F>;
 
     fn mul(self, rhs: F) -> Polynomial<F> {
@@ -610,7 +685,7 @@ impl<F: JoltField> Mul<F> for &Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Neg for Polynomial<F> {
+impl<F: PolyField> Neg for Polynomial<F> {
     type Output = Self;
 
     fn neg(mut self) -> Self {
@@ -904,6 +979,61 @@ mod tests {
         assert_eq!(lo_to_hi.len(), 1);
         assert_eq!(lo_to_hi.evaluations()[0], poly.evaluate(&point));
     }
+
+    /// In-place binding first releases its buffer at `in_place_shrink_len`
+    /// entries when the table reaches a release, and never otherwise.
+    #[test]
+    fn in_place_binding_first_releases_at_the_shrink_len() {
+        let mut rng = ChaCha20Rng::seed_from_u64(901);
+        for num_vars in 1..=10 {
+            let len = 1usize << num_vars;
+            let mut poly = Polynomial::<Fr>::random(num_vars, &mut rng);
+            assert_eq!(poly.evals.capacity(), len);
+            let mut first_release = None;
+            while poly.num_vars() > 0 {
+                let released = poly.bind_low_to_high_in_place(Fr::random(&mut rng));
+                if released && first_release.is_none() {
+                    first_release = Some(poly.evals.capacity());
+                }
+            }
+            assert_eq!(
+                first_release.unwrap_or(0),
+                Polynomial::<Fr>::in_place_shrink_len(len),
+                "len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_rows_binding_matches_each_column() {
+        let columns = 3;
+        for live in [0usize, 1, 2, 3, 7, 9, 4095, 4097] {
+            let tail: Vec<Fr> = (0..columns).map(|c| Fr::from_u64(97 + c as u64)).collect();
+            let mut rows: Vec<_> = (0..live * columns)
+                .map(|i| Fr::from_u64(13 * i as u64 + 5))
+                .collect();
+            let len = live.max(2).next_power_of_two();
+            let mut full: Vec<_> = (0..columns)
+                .map(|c| {
+                    let mut column: Vec<_> = (0..live).map(|r| rows[r * columns + c]).collect();
+                    column.resize(len, tail[c]);
+                    Polynomial::new(column)
+                })
+                .collect();
+            for round in 0..len.ilog2() {
+                let challenge = Fr::from_u64(u64::from(round) + 19);
+                let _ = bind_prefix_rows_in_place(&mut rows, challenge, &tail);
+                for (c, full) in full.iter_mut().enumerate() {
+                    full.bind_with_order(challenge, BindingOrder::LowToHigh);
+                    let live = rows.len() / columns;
+                    let column: Vec<_> = (0..live).map(|r| rows[r * columns + c]).collect();
+                    assert_eq!(&full.evals()[..live], column.as_slice());
+                    assert!(full.evals()[live..].iter().all(|value| *value == tail[c]));
+                }
+            }
+        }
+    }
+
     #[test]
     fn prefix_in_place_binding_preserves_constant_extension() {
         for live in [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 4095, 4096, 4097] {

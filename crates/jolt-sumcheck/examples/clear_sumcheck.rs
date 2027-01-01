@@ -6,8 +6,9 @@
 use jolt_field::{Prime128Offset275, Ring};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
-    prove_batch, BatchMember, BatchPrelude, BooleanHypercube, ClearSumcheckRecorder, ProveRounds,
-    SequentialRounds, SumcheckClaim, SumcheckError, SumcheckRecorder, SumcheckVerifier,
+    prove_batch, BatchMember, BatchPrelude, BooleanHypercube, ClearSumcheckRecorder,
+    DegreeSchedule, ProveRounds, SequentialRounds, SumcheckClaim, SumcheckError, SumcheckRecorder,
+    SumcheckVerifier,
 };
 use jolt_transcript::{
     prover_transcript, verifier_transcript, FieldTranscript, Keccak, Transcript,
@@ -54,8 +55,7 @@ fn main() -> Result<(), SumcheckError<F>> {
             rounds: 1,
             offset: 0,
         }],
-        1,
-        1,
+        DegreeSchedule::uniform(1, 1),
     )?;
     let mut member = LinearRound;
     let mut members: [&mut dyn ProveRounds<F>; 1] = [&mut member];
@@ -77,13 +77,9 @@ fn main() -> Result<(), SumcheckError<F>> {
     );
     verifier_transcript.append(&claim.claimed_sum);
     let verifier_coefficient: F = verifier_transcript.challenge()?;
-    let combined_claim = SumcheckClaim::new(
-        claim.num_vars,
-        claim.degree,
+    let reduced = SumcheckVerifier::verify_compressed_scheduled(
         verifier_coefficient * claim.claimed_sum,
-    );
-    let reduced = SumcheckVerifier::verify_compressed(
-        &combined_claim,
+        &prelude.degrees,
         &proof,
         BooleanHypercube,
         &mut verifier_transcript,

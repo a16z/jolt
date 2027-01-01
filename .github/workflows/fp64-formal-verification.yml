@@ -6,11 +6,12 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/fp64-formal-verification.yml"
-      - "crates/jolt-field/**"
+      - "crates/jolt-algebra/**"
       - "proofs/hol-light/fp64-certified-builds.json"
       - "proofs/hol-light/fp64_*"
       - "proofs/hol-light/check-fp64.sh"
       - "proofs/hol-light/dev-fp64.sh"
+      - "proofs/hol-light/build-hol-light.sh"
       - "scripts/fp64_certified_matrix.py"
       - "scripts/check_fp64_proof_artifacts.py"
       - "scripts/check_field_proof_final_binary.py"
@@ -25,11 +26,12 @@ on:
     branches: ["**", main]
     paths:
       - ".github/workflows/fp64-formal-verification.yml"
-      - "crates/jolt-field/**"
+      - "crates/jolt-algebra/**"
       - "proofs/hol-light/fp64-certified-builds.json"
       - "proofs/hol-light/fp64_*"
       - "proofs/hol-light/check-fp64.sh"
       - "proofs/hol-light/dev-fp64.sh"
+      - "proofs/hol-light/build-hol-light.sh"
       - "scripts/fp64_certified_matrix.py"
       - "scripts/check_fp64_proof_artifacts.py"
       - "scripts/check_field_proof_final_binary.py"
@@ -55,15 +57,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           toolchain: nightly
+          cache: false
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-fuzz
       - name: Compare field operations with the integer oracle
-        working-directory: crates/jolt-field
+        working-directory: crates/jolt-algebra
         run: cargo +nightly fuzz run --target aarch64-unknown-linux-gnu fp64_scalar_differential -- -max_total_time=120
 
   fp64-fuzz-x86-64-bmi2:
@@ -72,17 +75,18 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           toolchain: nightly
+          cache: false
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-fuzz
       - name: Require BMI2
         run: grep -Eq '(^|[[:space:]])bmi2([[:space:]]|$)' /proc/cpuinfo
       - name: Compare field operations with the integer oracle
-        working-directory: crates/jolt-field
+        working-directory: crates/jolt-algebra
         env:
           RUSTFLAGS: -C target-feature=+bmi2
         run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu fp64_scalar_differential -- -max_total_time=120
@@ -92,7 +96,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          # Must match proofs/hol-light/fp64-certified-builds.json.
+          toolchain: "1.99.1"
+          cache: false
 
       - name: Validate the matrix and artifact checker
         run: |
@@ -119,7 +127,7 @@ jobs:
       - name: Confirm that proof linkage rejects profile drift
         run: |
           if cargo --config 'profile.release.lto="off"' check --locked \
-            -p jolt-field --release --target x86_64-unknown-linux-gnu \
+            -p jolt-algebra --release --target x86_64-unknown-linux-gnu \
             --no-default-features --features solinas,fp64-proof-linkage \
             --example fp64_production_witness; then
             echo "release profile override was accepted" >&2
@@ -132,27 +140,48 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          # Must match proofs/hol-light/fp64-certified-builds.json.
+          toolchain: "1.99.1"
+          cache: false
 
       - name: Install proof dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --yes libgmp-dev libpcre2-dev libstring-shellquote-perl llvm ocaml opam xdot
-          opam init --disable-sandboxing --yes
+          opam init --bare --disable-sandboxing --yes
 
-      - name: Check out pinned proof libraries
+      - name: Check out pinned s2n-bignum
         run: |
-          git clone https://github.com/jrh13/hol-light.git "$RUNNER_TEMP/hol-light"
-          git -C "$RUNNER_TEMP/hol-light" checkout 433477862bb90b328a593e012e09390e99b2439b
           git clone https://github.com/awslabs/s2n-bignum.git "$RUNNER_TEMP/s2n-bignum"
           git -C "$RUNNER_TEMP/s2n-bignum" checkout ac31a43db30953037abd1b64b540e65cf31f4c67
 
-      - name: Build HOL Light as an OCaml module
-        working-directory: ${{ runner.temp }}/hol-light
+      - name: Key the HOL Light build
+        id: hol-light-key
         run: |
-          make switch-5
-          eval "$(opam env --switch . --set-switch)"
-          HOLLIGHT_USE_MODULE=1 make -j2
+          key=$(./proofs/hol-light/build-hol-light.sh --cache-key)
+          echo "key=hol-light-$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the HOL Light build
+        id: hol-light
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/hol-light
+          key: ${{ steps.hol-light-key.outputs.key }}
+
+      - name: Build HOL Light as an OCaml module
+        if: steps.hol-light.outputs.cache-hit != 'true'
+        run: ./proofs/hol-light/build-hol-light.sh "$RUNNER_TEMP/hol-light"
+
+      # An entry saved from a pull request can be restored only by that pull
+      # request, and it evicts main's entries from the repository cache quota.
+      - name: Save the HOL Light build
+        if: steps.hol-light.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/hol-light
+          key: ${{ steps.hol-light-key.outputs.key }}
 
       - name: Check bytes and run HOL Light proofs
         env:
@@ -178,7 +207,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          # Must match proofs/hol-light/fp64-certified-builds.json.
+          toolchain: "1.99.1"
+          cache: false
 
       - name: Confirm the native target
         run: |
@@ -189,21 +222,36 @@ jobs:
         run: |
           brew install gmp llvm opam pcre2
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          opam init --disable-sandboxing --yes
+          opam init --bare --disable-sandboxing --yes
 
-      - name: Check out pinned proof libraries
+      - name: Check out pinned s2n-bignum
         run: |
-          git clone https://github.com/jrh13/hol-light.git "$RUNNER_TEMP/hol-light"
-          git -C "$RUNNER_TEMP/hol-light" checkout 433477862bb90b328a593e012e09390e99b2439b
           git clone https://github.com/awslabs/s2n-bignum.git "$RUNNER_TEMP/s2n-bignum"
           git -C "$RUNNER_TEMP/s2n-bignum" checkout ac31a43db30953037abd1b64b540e65cf31f4c67
 
-      - name: Build HOL Light as an OCaml module
-        working-directory: ${{ runner.temp }}/hol-light
+      - name: Key the HOL Light build
+        id: hol-light-key
         run: |
-          make switch-5
-          eval "$(opam env --switch . --set-switch)"
-          HOLLIGHT_USE_MODULE=1 make -j2
+          key=$(./proofs/hol-light/build-hol-light.sh --cache-key)
+          echo "key=hol-light-$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the HOL Light build
+        id: hol-light
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/hol-light
+          key: ${{ steps.hol-light-key.outputs.key }}
+
+      - name: Build HOL Light as an OCaml module
+        if: steps.hol-light.outputs.cache-hit != 'true'
+        run: ./proofs/hol-light/build-hol-light.sh "$RUNNER_TEMP/hol-light"
+
+      - name: Save the HOL Light build
+        if: steps.hol-light.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/hol-light
+          key: ${{ steps.hol-light-key.outputs.key }}
 
       - name: Check bytes and run HOL Light proofs
         env:
@@ -229,27 +277,46 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          # Must match proofs/hol-light/fp64-certified-builds.json.
+          toolchain: "1.99.1"
+          cache: false
 
       - name: Install proof dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --yes libgmp-dev libpcre2-dev libstring-shellquote-perl llvm ocaml opam xdot
-          opam init --disable-sandboxing --yes
+          opam init --bare --disable-sandboxing --yes
 
-      - name: Check out pinned proof libraries
+      - name: Check out pinned s2n-bignum
         run: |
-          git clone https://github.com/jrh13/hol-light.git "$RUNNER_TEMP/hol-light"
-          git -C "$RUNNER_TEMP/hol-light" checkout 433477862bb90b328a593e012e09390e99b2439b
           git clone https://github.com/awslabs/s2n-bignum.git "$RUNNER_TEMP/s2n-bignum"
           git -C "$RUNNER_TEMP/s2n-bignum" checkout ac31a43db30953037abd1b64b540e65cf31f4c67
 
-      - name: Build HOL Light as an OCaml module
-        working-directory: ${{ runner.temp }}/hol-light
+      - name: Key the HOL Light build
+        id: hol-light-key
         run: |
-          make switch-5
-          eval "$(opam env --switch . --set-switch)"
-          HOLLIGHT_USE_MODULE=1 make -j2
+          key=$(./proofs/hol-light/build-hol-light.sh --cache-key)
+          echo "key=hol-light-$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the HOL Light build
+        id: hol-light
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/hol-light
+          key: ${{ steps.hol-light-key.outputs.key }}
+
+      - name: Build HOL Light as an OCaml module
+        if: steps.hol-light.outputs.cache-hit != 'true'
+        run: ./proofs/hol-light/build-hol-light.sh "$RUNNER_TEMP/hol-light"
+
+      - name: Save the HOL Light build
+        if: steps.hol-light.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/hol-light
+          key: ${{ steps.hol-light-key.outputs.key }}
 
       - name: Check bytes and run HOL Light proofs
         env:

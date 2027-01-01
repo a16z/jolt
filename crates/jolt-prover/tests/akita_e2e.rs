@@ -37,12 +37,10 @@ mod akita_tests {
         JoltAdviceKind, JoltCommittedPolynomial, JoltOneHotConfig, TracePolynomialOrder,
     };
     use jolt_field::Ring;
+    use jolt_program::execution::{JoltProgram, TraceOutput};
     use jolt_prover::akita;
     use jolt_prover::akita::preprocessing::{self, AkitaProverPreprocessing, AkitaVc};
     use jolt_prover::akita::witness::commit_advice;
-    use std::sync::Arc;
-
-    use jolt_program::execution::{JoltProgram, TraceOutput};
     use jolt_prover::JoltBackend;
     use jolt_prover::{PreprocessingError, ProverConfig, ProverError};
     use jolt_transcript::{Keccak, ProverState, VerifierState};
@@ -50,6 +48,7 @@ mod akita_tests {
     use jolt_verifier::stages::pow::PowSite;
     use jolt_verifier::{JoltVerifierPreprocessing, VerifierError};
     use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
+    use std::sync::Arc;
 
     use crate::support::{self, GuestCase, PreparedGuest};
 
@@ -215,7 +214,7 @@ mod akita_tests {
         )
         .expect("Akita preprocessing");
         let setup = &preprocessing.pcs_setup;
-        let request = WitnessCommitRequest::<AkitaScheme>::new(setup, shape, &[])
+        let request = WitnessCommitRequest::<AkitaScheme>::new(setup, shape, &[], None)
             .expect("matching canonical geometry");
         assert_eq!(
             request.plan(),
@@ -227,7 +226,7 @@ mod akita_tests {
             ..shape
         };
         assert!(matches!(
-            WitnessCommitRequest::<AkitaScheme>::new(setup, different_shape, &[]),
+            WitnessCommitRequest::<AkitaScheme>::new(setup, different_shape, &[], None),
             Err(OpeningsError::InvalidSetup(reason))
                 if reason.contains("layout digest")
         ));
@@ -237,16 +236,12 @@ mod akita_tests {
         let hint = <AkitaScheme as CommitmentScheme>::OpeningHint::default();
         let hints = vec![&hint; setup.max_total_batch_polys()];
         assert!(matches!(
-            WitnessCommitRequest::<AkitaScheme>::new(setup, shape, &hints),
+            WitnessCommitRequest::<AkitaScheme>::new(setup, shape, &hints, None),
             Err(OpeningsError::InvalidSetup(reason))
                 if reason.contains("dimensions")
         ));
     }
 
-    /// One verifier preprocessing accepts every shape its program admits. Built
-    /// at two trace lengths and RAM domains (with different one-hot polynomial
-    /// counts) it is byte-identical; a prover for the second shape reuses the
-    /// first one's; and each proof verifies under the transported key.
     #[test]
     fn one_verifier_key_accepts_every_admissible_shape() {
         let artifacts =

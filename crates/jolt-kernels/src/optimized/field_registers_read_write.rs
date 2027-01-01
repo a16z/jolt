@@ -35,6 +35,7 @@
 //! Like the reference kernel, only the config-pinned field-inline phase split (phase 1
 //! = all cycle rounds, phase 2 = the 4 address rounds) is supported.
 
+use crate::optimized::support::eq_round_error;
 use core::{mem::MaybeUninit, ops::Range};
 
 use crate::field_inline::{FieldIncrementColumn, IncrementRounds};
@@ -58,7 +59,9 @@ use rayon::prelude::*;
 
 use super::registers_read_write::address::{OperandEq, RegisterAddressState};
 use super::registers_read_write::sparse::layout::{merge_bind, split_pair_group, Cell};
-use super::registers_read_write::sparse::ops::{bind_sparse_entries_in_place, pair_aligned_bounds};
+use super::registers_read_write::sparse::ops::bind_sparse_entries_in_place;
+#[cfg(feature = "parallel")]
+use super::registers_read_write::sparse::ops::pair_aligned_bounds;
 use super::support::{
     map_indices, map_reduce_chunks, pin_derived_term, GruenRoundMessage, RoundChallenges,
 };
@@ -72,6 +75,7 @@ use jolt_witness::field_inline::FieldInlineWitnessOracle;
 /// Entry count above which the round accumulation and the bind run over
 /// pair-aligned parallel blocks (the v2-port `DENSE_BIND_PAR_THRESHOLD`
 /// convention — below it the sequential walk beats the fork/join overhead).
+#[cfg(feature = "parallel")]
 const PARALLEL_THRESHOLD: usize = 1 << 12;
 
 /// One non-zero cell of the conceptual `K × T` field register matrices: the bound `Val`
@@ -668,6 +672,8 @@ impl<F: JoltField> FieldReadWriteKernel<F> {
             &self.inc,
         );
         self.gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
             .checked_cubic(quadratic[0], quadratic[1], previous_claim, round, || {
                 self.entries.q_at_one(
                     self.gruen.e_in_current(),
@@ -677,9 +683,13 @@ impl<F: JoltField> FieldReadWriteKernel<F> {
             })
     }
 
-    fn bind(&mut self, r: F) {
+    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
+        let round = self.challenges.bound();
         if self.challenges.bound() < self.log_t {
-            self.gruen.bind(r);
+            self.gruen
+                .round_mut()
+                .ok_or_else(|| eq_round_error(round))?
+                .bind(r);
             self.inc.bind(r);
             self.entries.bind(r);
         } else {
@@ -704,6 +714,7 @@ impl<F: JoltField> FieldReadWriteKernel<F> {
             self.address.eq_scalar = self.gruen.current_scalar();
             self.address.inc_scalar = self.inc.value(0);
         }
+        Ok(())
     }
 
     /// The bound opening point, split as `(r_address, r_cycle)` — the same
@@ -753,7 +764,7 @@ impl<F: JoltField> FieldReadWriteKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for FieldReadWriteKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for FieldReadWriteKernel<F> {
     fn num_rounds(&self) -> usize {
         self.log_t + self.log_k
     }
@@ -763,20 +774,19 @@ impl<F: JoltField> ProveRounds<F> for FieldReadWriteKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
         if self.challenges.bound() < self.log_t {
-            self.cycle_round_message(round, previous_claim)
+            Ok(self.cycle_round_message(round, previous_claim)?)
         } else {
-            self.address.round_message(round, previous_claim)
+            Ok(self.address.round_message(round, previous_claim)?)
         }
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

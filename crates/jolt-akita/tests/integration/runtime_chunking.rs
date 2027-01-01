@@ -14,7 +14,7 @@ use jolt_akita::{
     AkitaChunkProfile, AkitaOneHotScheduleArtifact, AkitaScheduleArtifacts, AkitaScheme,
     AkitaSetupParams, AkitaVerifierSetup,
 };
-use jolt_openings::CommitmentScheme;
+use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 use jolt_transcript::{prover_transcript, Blake2b512};
 use serde_json::Value;
 use std::{fs, sync::Arc};
@@ -305,7 +305,8 @@ fn dense_geometry_survives_verifier_transport() {
     // Keep transport valid while making the embedded catalog noncanonical.
     catalog.push(serde_json::json!(b' '));
     let tampered: AkitaVerifierSetup = serde_json::from_value(tampered).unwrap();
-    let error = AkitaScheme::verify(
+    let error = tampered.prepare().unwrap_err();
+    assert!(AkitaScheme::verify(
         &commitment,
         &point,
         evaluation,
@@ -313,7 +314,7 @@ fn dense_geometry_survives_verifier_transport() {
         &tampered,
         &mut prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(DOMAIN), b""),
     )
-    .unwrap_err();
+    .is_err());
     assert!(
         error.to_string().contains("not in canonical JSON form"),
         "{error}"
@@ -321,6 +322,7 @@ fn dense_geometry_survives_verifier_transport() {
     encoded["schedule_artifacts"]["dense"]["dense_profile"]["chunks"] = serde_json::json!(8);
     encoded["schedule_artifacts"]["dense"]["dense_profile"]["levels"] = serde_json::json!(2);
     let wrong: AkitaVerifierSetup = serde_json::from_value(encoded).unwrap();
+    assert!(wrong.prepare().is_err());
     assert!(AkitaScheme::verify(
         &commitment,
         &point,

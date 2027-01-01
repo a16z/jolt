@@ -8,12 +8,18 @@
 //! contributes its summed equality weight. The bound eq scalar is checked
 //! against the verifier.
 
+use crate::optimized::support::eq_round_error;
 mod flags;
+mod native;
+pub(crate) mod streaming;
+
 use flags::PackedFlags;
+use native::NativePairSums;
+pub use streaming::StreamingInstructionInput;
 
 use jolt_claims::protocols::jolt::relations::instruction::InstructionInputOutputClaims;
 use jolt_claims::protocols::jolt::{InstructionInputPublic, JoltDerivedId};
-use jolt_field::{Accumulator as _, JoltField, WithAccumulator};
+use jolt_field::{Accumulator as _, JoltField};
 use jolt_poly::{bind_prefix_in_place, BindingOrder, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_riscv::InstructionFlags;
 use jolt_sumcheck::{ProveRounds, SumcheckError};
@@ -29,7 +35,10 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::support::{pin_derived_term, BundleStore, GruenRoundMessage, RoundProgress};
+use super::support::{
+    fold_out_in_prefix_with_threshold, pin_derived_term, BundleStore, GruenRoundMessage,
+    RoundProgress,
+};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
@@ -44,6 +53,28 @@ const LATE_PURGE_ROUNDS: usize = 8;
 
 #[cfg(feature = "parallel")]
 const MATERIALIZE_CHUNK: usize = 1 << 12;
+
+/// Below this pair count, dense sumcheck rounds run serially on the calling
+/// thread to avoid Rayon synchronization against concurrent head-start work.
+const SERIAL_DENSE_PAIR_CUTOFF: usize = 1 << 13;
+
+fn bind_prefix_serial_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, boundary: F) {
+    let n = values.len();
+    if n == 0 {
+        return;
+    }
+    let pairs = n / 2;
+    for k in 0..pairs {
+        let lo = values[2 * k];
+        let hi = values[2 * k + 1];
+        values[k] = scalar.mul_add(hi - lo, lo);
+    }
+    if !n.is_multiple_of(2) {
+        let lo = values[n - 1];
+        values[pairs] = scalar.mul_add(boundary - lo, lo);
+    }
+    values.truncate(n.div_ceil(2));
+}
 
 /// One cycle's ten operand/flag values as native scalars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WitnessBundle)]
@@ -87,7 +118,7 @@ impl InstructionInputRow {
     }
 
     #[inline]
-    fn field_values<F: JoltField>(&self) -> [F; NUM_TABLES] {
+    pub(crate) fn field_values<F: JoltField>(&self) -> [F; NUM_TABLES] {
         [
             self.is_rs1.to_field(),
             self.rs1_value.to_field(),
@@ -104,6 +135,43 @@ impl InstructionInputRow {
 }
 
 pub struct OptimizedInstructionInput;
+
+impl OptimizedInstructionInput {
+    /// Reservation over `prefix_cycles` cycles before the constant suffix,
+    /// or `None` past `usize::MAX`. All five operand tables are charged at
+    /// their first-bind capacity throughout; binding in place can retain it.
+    /// Each bind also reserves its bound half for a possible `shrink_to_fit`
+    /// copy, then the old and new packed words and lookup tables together.
+    /// Saturation replaces the packed flags with five field columns.
+    /// Not counted: the row store, a handle on the witness's rows when it has
+    /// one; the split-eq tables. These are allocation bounds, not live sizes.
+    pub fn peak_bytes<F: JoltField>(prefix_cycles: usize) -> Option<usize> {
+        let bytes = |field: usize, words: usize| {
+            field
+                .checked_mul(size_of::<F>())?
+                .checked_add(words.checked_mul(size_of::<u128>())?)
+        };
+        let mut len = prefix_cycles.div_ceil(2);
+        let capacity = len;
+        let mut bits = PackedFlags::<F>::FIRST_BITS;
+        let mut peak = 0usize;
+        loop {
+            let lut = 1usize << bits;
+            let bound = len.div_ceil(2);
+            let buffer = len.div_ceil(2);
+            let operands = capacity.checked_mul(NUM_TABLES / 2)?;
+            peak = peak.max(bytes(operands.checked_add(buffer)?.checked_add(lut)?, len)?);
+            if bits == PackedFlags::<F>::SATURATED_BITS {
+                let flags = bound.checked_mul(NUM_TABLES / 2)?;
+                return Some(peak.max(bytes(operands.checked_add(flags)?.checked_add(lut)?, len)?));
+            }
+            let words = len.checked_add(bound)?;
+            peak = peak.max(bytes(operands.checked_add(lut + lut * lut)?, words)?);
+            len = bound;
+            bits *= 2;
+        }
+    }
+}
 
 impl<F: JoltField> PrepareKernel<F, InstructionInput<F>> for OptimizedInstructionInput {
     fn prepare(
@@ -150,14 +218,10 @@ fn row_extraction_error<F: JoltField>(_: WitnessError) -> SumcheckError<F> {
     }
 }
 
-#[inline]
-fn ext_u64(even: u64, odd: u64) -> (i128, i128) {
-    (i128::from(even), i128::from(odd) - i128::from(even))
-}
-
-#[inline]
-fn ext_flag(even: bool, odd: bool) -> (i64, i64) {
-    (i64::from(even), i64::from(odd) - i64::from(even))
+fn operand_product<F: JoltField>(values: &[F; NUM_TABLES], gamma: F) -> F {
+    let right = values[4] * values[5] + values[6] * values[7] + values[8] * values[9];
+    let left = values[0] * values[1] + values[2] * values[3];
+    right + gamma * left
 }
 
 impl<F: JoltField> OptimizedInstructionInputKernel<F> {
@@ -188,14 +252,13 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         })
     }
 
-    /// First-round `q` evaluations over native rows.
-    /// The manual fold permits fallible row extraction.
-    fn native_q_evals(
+    /// Constant and leading coefficients of the native quadratic, with its
+    /// endpoint at one when the equality factor cannot recover it.
+    fn native_q_terms<const TERMS: usize>(
         &self,
         rows: &BundleStore<InstructionInputRow>,
-    ) -> Result<[F; 4], WitnessError> {
-        const POINTS: usize = 4;
-        type Accumulator<F> = <F as WithAccumulator>::SignedProductAccumulator;
+    ) -> Result<[F; TERMS], WitnessError> {
+        const { assert!(TERMS == 2 || TERMS == 3) };
         let access = rows.access();
         let e_out = self.gruen.e_out_current();
         let e_in = self.gruen.e_in_current();
@@ -204,63 +267,16 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         let pairs = self.prefix_len.div_ceil(2);
         let outer_len = pairs.div_ceil(in_len);
 
-        let block = |x_out: usize| -> Result<[F; POINTS], WitnessError> {
-            let mut right_acc = [Accumulator::<F>::default(); POINTS];
-            let mut right_high_acc = [Accumulator::<F>::default(); POINTS];
-            let mut left_acc = [Accumulator::<F>::default(); POINTS];
+        let block = |x_out: usize| -> Result<[F; TERMS], WitnessError> {
+            let mut sums = NativePairSums::new();
             let inner_len = (pairs - x_out * in_len).min(in_len);
             for (x_in, &e_in) in e_in[..inner_len].iter().enumerate() {
                 let y = x_out * in_len + x_in;
-                let even = access.row(2 * y)?;
-                let odd = access.row(2 * y + 1)?;
-                let (is_rs1, is_rs1_m) = ext_flag(even.is_rs1.0, odd.is_rs1.0);
-                let (is_pc, is_pc_m) = ext_flag(even.is_pc.0, odd.is_pc.0);
-                let (is_rs2, is_rs2_m) = ext_flag(even.is_rs2.0, odd.is_rs2.0);
-                let (is_imm, is_imm_m) = ext_flag(even.is_imm.0, odd.is_imm.0);
-                let (is_rd, is_rd_m) = ext_flag(even.is_rd.0, odd.is_rd.0);
-                let (rs1, rs1_m) = ext_u64(even.rs1_value.0, odd.rs1_value.0);
-                let (upc, upc_m) = ext_u64(even.unexpanded_pc.0, odd.unexpanded_pc.0);
-                let (rs2, rs2_m) = ext_u64(even.rs2_value.0, odd.rs2_value.0);
-                let (rd, rd_m) = ext_u64(even.rd_write_value.0, odd.rd_write_value.0);
-                let split = |imm: i128| (imm >> 64, i128::from(imm as u64));
-                let (imm_even_high, imm_even_low) = split(even.imm.0);
-                let (imm_odd_high, imm_odd_low) = split(odd.imm.0);
-                for t in 0..POINTS as i64 {
-                    // |f(t)| ≤ 3, |v(t)| < 2^67, and the Lagrange weights
-                    // |1 − t|, |t| ≤ 3 keep every low sum below 2^71 and the
-                    // high sums below 2^67: exact in `i128` for any immediate.
-                    let f_rs1 = is_rs1 + t * is_rs1_m;
-                    let f_pc = is_pc + t * is_pc_m;
-                    let f_rs2 = is_rs2 + t * is_rs2_m;
-                    let f_imm = is_imm + t * is_imm_m;
-                    let f_rd = is_rd + t * is_rd_m;
-                    let (w_even, w_odd) = (i128::from(f_imm * (1 - t)), i128::from(f_imm * t));
-                    let left = i128::from(f_rs1) * (rs1 + i128::from(t) * rs1_m)
-                        + i128::from(f_pc) * (upc + i128::from(t) * upc_m);
-                    let right = i128::from(f_rs2) * (rs2 + i128::from(t) * rs2_m)
-                        + w_even * imm_even_low
-                        + w_odd * imm_odd_low
-                        + i128::from(f_rd) * (rd + i128::from(t) * rd_m);
-                    let right_high = w_even * imm_even_high + w_odd * imm_odd_high;
-                    right_acc[t as usize].fmadd_i128(e_in, right);
-                    if right_high != 0 {
-                        right_high_acc[t as usize].fmadd_i128(e_in, right_high);
-                    }
-                    left_acc[t as usize].fmadd_i128(e_in, left);
-                }
+                sums.add(&access.row(2 * y)?, &access.row(2 * y + 1)?, e_in);
             }
-            let e_out = e_out[x_out];
-            let mut out = [F::zero(); POINTS];
-            for (slot, ((right, right_high), left)) in out
-                .iter_mut()
-                .zip(right_acc.into_iter().zip(right_high_acc).zip(left_acc))
-            {
-                let right = right.reduce() + right_high.reduce().mul_pow_2(64);
-                *slot = e_out * (right + gamma * left.reduce());
-            }
-            Ok(out)
+            Ok(sums.finish(e_out[x_out], gamma))
         };
-        let merge = |mut a: [F; POINTS], b: [F; POINTS]| {
+        let merge = |mut a: [F; TERMS], b: [F; TERMS]| {
             for (a, b) in a.iter_mut().zip(&b) {
                 *a += *b;
             }
@@ -272,22 +288,16 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
             (0..outer_len)
                 .into_par_iter()
                 .map(block)
-                .try_reduce(|| [F::zero(); POINTS], |a, b| Ok(merge(a, b)))
+                .try_reduce(|| [F::zero(); TERMS], |a, b| Ok(merge(a, b)))
         }
         #[cfg(not(feature = "parallel"))]
         {
-            let mut folded = [F::zero(); POINTS];
+            let mut folded = [F::zero(); TERMS];
             for x_out in 0..outer_len {
                 folded = merge(folded, block(x_out)?);
             }
             Ok(folded)
         }
-    }
-
-    fn operand_product(&self, values: &[F; NUM_TABLES]) -> F {
-        let right = values[4] * values[5] + values[6] * values[7] + values[8] * values[9];
-        let left = values[0] * values[1] + values[2] * values[3];
-        right + self.gamma * left
     }
 
     /// Sum the quadratic's constant and leading coefficients directly. The
@@ -300,28 +310,26 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         let pairs = self.prefix_len.div_ceil(2);
-        let coefficients = self.gruen.par_fold_out_in_prefix(
+        let threshold = SERIAL_DENSE_PAIR_CUTOFF + 1;
+        let coefficients = fold_out_in_prefix_with_threshold(
+            &self.gruen,
             pairs,
+            threshold,
             || [F::Accumulator::default(); 4],
             |lanes, row, _x_in, e_in| {
-                // Separate left/right lanes let gamma be applied once per
-                // block, rather than once per row or evaluation point.
                 let mut inner = [F::Accumulator::default(); 4];
                 for pair in 0..5 {
                     let (flag_0, flag_1) = pair_at(2 * pair, row);
                     let (value_0, value_1) = pair_at(2 * pair + 1, row);
-                    let flag_m = flag_1 - flag_0;
-                    let value_m = value_1 - value_0;
                     let offset = if pair < 2 { 0 } else { 2 };
                     inner[offset].fmadd(flag_0, value_0);
-                    inner[offset + 1].fmadd(flag_m, value_m);
+                    inner[offset + 1].fmadd(flag_1 - flag_0, value_1 - value_0);
                 }
                 for (lane, inner) in lanes.iter_mut().zip(inner) {
                     lane.fmadd(e_in, inner.reduce());
                 }
             },
-            |_x_out, e_out, lanes| {
-                let [left_0, left_2, right_0, right_2] = lanes;
+            |_x_out, e_out, [left_0, left_2, right_0, right_2]| {
                 [
                     e_out * (right_0.reduce() + self.gamma * left_0.reduce()),
                     e_out * (right_2.reduce() + self.gamma * left_2.reduce()),
@@ -329,27 +337,31 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
             },
             |a, b| [a[0] + b[0], a[1] + b[1]],
         );
-        let suffix = self.gruen.suffix_weight(pairs) * self.operand_product(&self.tail);
-        self.gruen.checked_cubic(
-            coefficients[0] + suffix,
-            coefficients[1],
-            previous_claim,
-            round,
-            || {
-                // Exceptional equality challenges require q(1) explicitly.
-                suffix
-                    + self.gruen.par_fold_out_in_prefix(
-                        pairs,
-                        F::Accumulator::default,
-                        |sum, row, _x_in, e_in| {
-                            let values = core::array::from_fn(|i| pair_at(i, row).1);
-                            sum.fmadd(e_in, self.operand_product(&values));
-                        },
-                        |_x_out, e_out, sum| e_out * sum.reduce(),
-                        |a, b| a + b,
-                    )
-            },
-        )
+        let suffix = self.gruen.suffix_weight(pairs) * operand_product(&self.tail, self.gamma);
+        self.gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
+            .checked_cubic(
+                coefficients[0] + suffix,
+                coefficients[1],
+                previous_claim,
+                round,
+                || {
+                    suffix
+                        + fold_out_in_prefix_with_threshold(
+                            &self.gruen,
+                            pairs,
+                            threshold,
+                            F::Accumulator::default,
+                            |sum, row, _x_in, e_in| {
+                                let values = core::array::from_fn(|i| pair_at(i, row).1);
+                                sum.fmadd(e_in, operand_product(&values, self.gamma));
+                            },
+                            |_x_out, e_out, sum| e_out * sum.reduce(),
+                            |a, b| a + b,
+                        )
+                },
+            )
     }
 
     fn message(
@@ -357,47 +369,64 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        let mut q_evals = match &self.state {
-            InputState::Native(rows) => self.native_q_evals(rows).map_err(row_extraction_error)?,
-            InputState::Dense(tables) => {
-                return self.bound_message(
-                    |i, row| {
+        match &self.state {
+            InputState::Native(rows) => {
+                let gruen_round = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
+                let suffix = self.gruen.suffix_weight(self.prefix_len.div_ceil(2))
+                    * operand_product(&self.tail, self.gamma);
+                if gruen_round.linear_evals().1.is_zero() {
+                    let [q_zero, q_leading, q_one] = self
+                        .native_q_terms::<3>(rows)
+                        .map_err(row_extraction_error)?;
+                    gruen_round.checked_cubic(
+                        q_zero + suffix,
+                        q_leading,
+                        previous_claim,
+                        round,
+                        || q_one + suffix,
+                    )
+                } else {
+                    let [q_zero, q_leading] = self
+                        .native_q_terms::<2>(rows)
+                        .map_err(row_extraction_error)?;
+                    // The nonzero equality factor recovers q(1) from the claim.
+                    gruen_round.checked_cubic(
+                        q_zero + suffix,
+                        q_leading,
+                        previous_claim,
+                        round,
+                        F::zero,
+                    )
+                }
+            }
+            InputState::Dense(tables) => self.bound_message(
+                |i, row| {
+                    (
+                        tables[i][2 * row],
+                        tables[i].get(2 * row + 1).copied().unwrap_or(self.tail[i]),
+                    )
+                },
+                round,
+                previous_claim,
+            ),
+            InputState::Packed { operands, flags } => self.bound_message(
+                |i, row| {
+                    if i % 2 == 0 {
+                        (flags.value(i / 2, 2 * row), flags.value(i / 2, 2 * row + 1))
+                    } else {
                         (
-                            tables[i][2 * row],
-                            tables[i].get(2 * row + 1).copied().unwrap_or(self.tail[i]),
+                            operands[i / 2][2 * row],
+                            operands[i / 2]
+                                .get(2 * row + 1)
+                                .copied()
+                                .unwrap_or(self.tail[i]),
                         )
-                    },
-                    round,
-                    previous_claim,
-                )
-            }
-            InputState::Packed { operands, flags } => {
-                return self.bound_message(
-                    |i, row| {
-                        if i % 2 == 0 {
-                            (flags.value(i / 2, 2 * row), flags.value(i / 2, 2 * row + 1))
-                        } else {
-                            (
-                                operands[i / 2][2 * row],
-                                operands[i / 2]
-                                    .get(2 * row + 1)
-                                    .copied()
-                                    .unwrap_or(self.tail[i]),
-                            )
-                        }
-                    },
-                    round,
-                    previous_claim,
-                )
-            }
-        };
-        let suffix = self.gruen.suffix_weight(self.prefix_len.div_ceil(2))
-            * self.operand_product(&self.tail);
-        for value in &mut q_evals {
-            *value += suffix;
+                    }
+                },
+                round,
+                previous_claim,
+            ),
         }
-        self.gruen
-            .checked_round_poly(&mut q_evals, previous_claim, round)
     }
 
     fn materialize_half(
@@ -464,7 +493,11 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
     }
 
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
-        self.gruen.bind(challenge);
+        let round = self.progress.bound();
+        self.gruen
+            .round_mut()
+            .ok_or_else(|| eq_round_error(round))?
+            .bind(challenge);
         match &mut self.state {
             InputState::Native(rows) => {
                 self.state = Self::materialize_half(
@@ -495,8 +528,14 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
                 }
             }
             InputState::Dense(tables) => {
-                for (table, tail) in tables.iter_mut().zip(self.tail) {
-                    let _ = bind_prefix_in_place(table, challenge, tail);
+                if self.prefix_len <= 2 * SERIAL_DENSE_PAIR_CUTOFF {
+                    for (table, tail) in tables.iter_mut().zip(self.tail) {
+                        bind_prefix_serial_in_place(table, challenge, tail);
+                    }
+                } else {
+                    for (table, tail) in tables.iter_mut().zip(self.tail) {
+                        let _ = bind_prefix_in_place(table, challenge, tail);
+                    }
                 }
                 if self.progress.bound() + 1 == LATE_PURGE_ROUNDS {
                     purge_retained_memory(self.progress.total());
@@ -525,7 +564,7 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedInstructionInputKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -535,15 +574,15 @@ impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        self.message(round, previous_claim)
+        Ok(self.message(round, previous_claim)?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
@@ -608,7 +647,7 @@ mod tests {
     };
     use jolt_claims::protocols::jolt::{InstructionInputPublic, JoltDerivedId, TraceDimensions};
     #[cfg(feature = "akita")]
-    use jolt_field::Prime128OffsetA7F7;
+    use jolt_field::Prime128Offset6A23801F;
     use jolt_field::{Fr, JoltField};
     use jolt_poly::{BindingOrder, Polynomial};
     use jolt_sumcheck::ProveRounds;
@@ -655,8 +694,17 @@ mod tests {
                     unexpanded_pc: UnexpandedPc(splitmix(&mut state)),
                     is_rs2: InstructionFlag(raw & 4 != 0),
                     rs2_value: Rs2Value(splitmix(&mut state)),
-                    is_imm: InstructionFlag(raw & 8 != 0),
-                    imm: Imm(if index % 3 == 0 { -wide } else { wide }),
+                    is_imm: InstructionFlag(if index < 4 {
+                        index == 1 || index == 2
+                    } else {
+                        raw & 8 != 0
+                    }),
+                    imm: Imm(match index {
+                        0 | 3 => i128::MIN,
+                        1 | 2 => i128::MAX,
+                        _ if index % 3 == 0 => -wide,
+                        _ => wide,
+                    }),
                     is_rd: InstructionFlag(raw & 16 != 0),
                     rd_write_value: RdWriteValue(splitmix(&mut state)),
                 }
@@ -797,7 +845,9 @@ mod tests {
 
     #[test]
     fn parity_single_round() {
-        assert_parity(1, 4242, 1, false);
+        for exceptional in [false, true] {
+            assert_parity(1, 4242, 1, exceptional);
+        }
     }
 
     #[test]
@@ -817,10 +867,19 @@ mod tests {
     #[cfg(feature = "akita")]
     #[test]
     fn parity_fp128_with_constant_tails_and_exceptional_challenges() {
-        for prefix in [0, 1, 2, 15, 16, 17, 63, 64] {
-            for exceptional in [false, true] {
-                for gamma in [0, 1, 0xDADA_CAFE] {
-                    assert_parity_field::<Prime128OffsetA7F7>(6, 717, prefix, exceptional, gamma);
+        for log_t in [5, 6] {
+            let size = 1usize << log_t;
+            for prefix in [0, 1, 2, 15, 16, 17, size - 1, size] {
+                for exceptional in [false, true] {
+                    for gamma in [0, 1, 0xDADA_CAFE] {
+                        assert_parity_field::<Prime128Offset6A23801F>(
+                            log_t,
+                            717,
+                            prefix,
+                            exceptional,
+                            gamma,
+                        );
+                    }
                 }
             }
         }

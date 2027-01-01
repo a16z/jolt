@@ -9,7 +9,7 @@ use jolt_claims::protocols::composed::r1cs::SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE;
 use jolt_crypto::HomomorphicCommitment;
 use jolt_crypto::VectorCommitment;
 use jolt_field::{Field, Ring};
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_poly::{CompressedPoly, UnivariatePoly};
 use jolt_sumcheck::{CenteredIntegerDomain, ClearProof, SumcheckProof};
 use jolt_verifier::{fs_audit::FsScope, JoltProof, JoltProofClaims};
@@ -23,7 +23,7 @@ pub fn cancel_dory_final_opening_commitments<PCS, VC, ZkProof>(
     proof: &mut JoltProof<PCS, VC, ZkProof>,
     tape: &ChallengeTape<PCS::Field>,
 ) where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     PCS::Output: HomomorphicCommitment<PCS::Field>,
     VC: VectorCommitment<Field = PCS::Field>,
 {
@@ -59,7 +59,7 @@ pub fn equivocate_stage1_clear<PCS, VC, ZkProof>(
     tape: &ChallengeTape<PCS::Field>,
     delta: PCS::Field,
 ) where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let mut stage1 = tape

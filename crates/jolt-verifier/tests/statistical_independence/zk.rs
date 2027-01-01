@@ -14,13 +14,24 @@ use std::collections::BTreeMap;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use ark_serialize::CanonicalSerialize;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-use jolt_field::{CanonicalBytes, Fr};
+use jolt_field::CanonicalBytes;
+#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
+use jolt_openings::VerifierCommitmentScheme;
+#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
+use jolt_prover::dory::{DoryCurveScheme, DoryField, DoryG1, DoryVc};
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_sumcheck::SumcheckProof;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_transcript::{prover_transcript, Encoding, FieldTranscript, Keccak, Transcript};
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
+use jolt_verifier::proof::JoltStageProofs;
+#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_verifier::JoltProofClaims;
+#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
+use jolt_zk::BlindFoldProof;
+
+#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
+type DoryOpeningProof = <DoryCurveScheme as VerifierCommitmentScheme>::Proof;
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 const DEFAULT_SAMPLES: usize = 64;
@@ -202,7 +213,7 @@ struct BlindFoldProofShape {
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 impl BlindFoldProofShape {
-    fn from_proof(proof: &jolt_blindfold::BlindFoldProof<Fr, jolt_crypto::Bn254G1>) -> Self {
+    fn from_proof(proof: &BlindFoldProof<DoryField, DoryG1>) -> Self {
         Self {
             auxiliary_rows: proof.auxiliary_row_commitments.len(),
             random_round_commitment_rows: proof.random_round_commitments.len(),
@@ -219,7 +230,7 @@ impl BlindFoldProofShape {
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 impl DoryOpeningProofShape {
-    fn from_proof(proof: &jolt_dory::DoryProof) -> Self {
+    fn from_proof(proof: &DoryOpeningProof) -> Self {
         let proof = &proof.0;
         Self {
             first_messages: proof.first_messages.len(),
@@ -236,9 +247,7 @@ impl DoryOpeningProofShape {
 }
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-fn committed_stage_shapes(
-    stages: &jolt_verifier::proof::JoltStageProofs<Fr, jolt_crypto::Pedersen<jolt_crypto::Bn254G1>>,
-) -> Vec<CommittedStageShape> {
+fn committed_stage_shapes(stages: &JoltStageProofs<DoryField, DoryVc>) -> Vec<CommittedStageShape> {
     [
         &stages.stage1_uni_skip_first_round_proof,
         &stages.stage1_sumcheck_proof,
@@ -257,7 +266,7 @@ fn committed_stage_shapes(
 }
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-fn committed_stage_shape<C>(proof: &SumcheckProof<Fr, C>) -> CommittedStageShape {
+fn committed_stage_shape<C>(proof: &SumcheckProof<DoryField, C>) -> CommittedStageShape {
     let proof = proof
         .as_committed()
         .expect("ZK statistical fixture must use committed sumcheck proofs");
@@ -348,7 +357,7 @@ fn collect_jolt_proof_statistics(
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 fn collect_sumcheck_statistics<C>(
     prefix: &'static str,
-    proof: &SumcheckProof<Fr, C>,
+    proof: &SumcheckProof<DoryField, C>,
     tracker: &mut BucketTracker,
 ) where
     C: Encoding,
@@ -369,7 +378,7 @@ fn collect_sumcheck_statistics<C>(
 }
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-fn collect_dory_opening_statistics(proof: &jolt_dory::DoryProof, tracker: &mut BucketTracker) {
+fn collect_dory_opening_statistics(proof: &DoryOpeningProof, tracker: &mut BucketTracker) {
     let proof = &proof.0;
     tracker.record_canonical("dory.vmv.c", &proof.vmv_message.c);
     tracker.record_canonical("dory.vmv.d2", &proof.vmv_message.d2);
@@ -432,7 +441,7 @@ fn collect_dory_opening_statistics(proof: &jolt_dory::DoryProof, tracker: &mut B
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 fn collect_blindfold_statistics(
-    proof: &jolt_blindfold::BlindFoldProof<Fr, jolt_crypto::Bn254G1>,
+    proof: &BlindFoldProof<DoryField, DoryG1>,
     tracker: &mut BucketTracker,
 ) {
     tracker.record_canonical("blindfold.random.u", &proof.random_u);
@@ -614,7 +623,7 @@ fn selected_positions(len: usize) -> Vec<usize> {
 }
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-fn field_low_u64(value: Fr) -> u64 {
+fn field_low_u64(value: DoryField) -> u64 {
     let bytes = value.to_bytes_le_vec();
     u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],

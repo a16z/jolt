@@ -8,7 +8,9 @@ use std::io::{BufWriter, Write};
 
 use akita_params::{PolynomialGroupLayout, ScheduleLookupKey};
 use akita_planner::emit::{bounded_parallel_filter_map, offline_planning_worker_count};
-use jolt_akita::schedule_registry::{dense_group_profile, GroupedScheduleError};
+use jolt_akita::schedule_registry::{
+    dense_group_profile, GroupedScheduleError, GroupedSchedulePlanner,
+};
 use jolt_akita::{
     AkitaChunkProfile, AkitaError, AkitaScheduleArtifacts, GroupedScheduleParams,
     AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256,
@@ -128,6 +130,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 let result = params.extend_catalog(&dense, &full_dense, &catalog, k, profile)
                                     .and_then(|extended| {
                                         let key = ScheduleLookupKey {
+                                            root_accumulated_setup_prefix_len: 0,
                                             final_group: PolynomialGroupLayout::new(final_arity, 1),
                                             precommitteds,
                                         };

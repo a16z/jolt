@@ -1,6 +1,5 @@
-use super::outputs::Stage8Output;
 #[cfg(not(feature = "akita"))]
-use super::outputs::{Stage8ClearOutput, Stage8ZkOutput};
+use super::outputs::{Stage8ClearOutput, Stage8Output, Stage8ZkOutput};
 #[cfg(not(feature = "akita"))]
 use super::precommitted::{precommitted_final_openings, PrecommittedFinalOpening};
 #[cfg(feature = "akita")]
@@ -40,17 +39,21 @@ use jolt_claims::protocols::jolt::{
 use jolt_crypto::HomomorphicCommitment;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+#[cfg(feature = "akita")]
+use jolt_openings::VerifierGroupBatchOpening;
 #[cfg(not(feature = "akita"))]
 use jolt_openings::{
-    AdditivelyHomomorphic, EvaluationClaim, VerifierOpeningClaim, ZkEvaluationClaim,
-    ZkOpeningScheme,
+    EvaluationClaim, VerifierAdditivelyHomomorphic, VerifierCommitmentScheme, VerifierOpeningClaim,
+    VerifierZkOpeningScheme, ZkEvaluationClaim,
 };
 #[cfg(not(feature = "akita"))]
 use jolt_poly::Point;
-#[cfg(feature = "akita")]
-use jolt_transcript::Encoding;
 use jolt_transcript::FieldTranscript;
+#[cfg(feature = "akita")]
+use jolt_transcript::{Encoding, VerifierState};
+#[cfg(feature = "akita")]
+use std::borrow::BorrowMut;
+
 #[cfg(not(feature = "akita"))]
 /// One assembled final-opening batch entry. Public because the prover's
 /// stage-8 recipe assembles its PCS batch statement through the same
@@ -85,9 +88,9 @@ pub fn verify<F, PCS, VC, T, ZkProof>(
 ) -> Result<Stage8Output<F, PCS::Output, VC::Output>, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>
-        + AdditivelyHomomorphic
-        + ZkOpeningScheme<HidingCommitment = VC::Output>,
+    PCS: VerifierCommitmentScheme<Field = F>
+        + VerifierAdditivelyHomomorphic
+        + VerifierZkOpeningScheme<HidingCommitment = VC::Output>,
     PCS::Output: Clone + HomomorphicCommitment<F>,
     VC: VectorCommitment<Field = F>,
     T: FieldTranscript<F>,
@@ -182,7 +185,7 @@ where
             .iter()
             .map(|entry| entry.commitment.clone())
             .collect();
-        let joint_commitment = PCS::combine(&commitments, &gamma_powers);
+        let joint_commitment = PCS::Output::combine(&commitments, &gamma_powers);
         let constraint_coefficients = gamma_powers
             .iter()
             .zip(&entries)
@@ -248,7 +251,7 @@ where
         .iter()
         .map(|claim| claim.commitment.clone())
         .collect::<Vec<_>>();
-    let joint_commitment = PCS::combine(&commitments, &gamma_powers);
+    let joint_commitment = PCS::Output::combine(&commitments, &gamma_powers);
     let constraint_coefficients = gamma_powers
         .iter()
         .zip(&entries)
@@ -306,7 +309,7 @@ pub fn batch_entries<'a, F, PCS, VC>(
 ) -> Result<Vec<Stage8BatchEntry<'a, F, PCS::Output>>, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>,
+    PCS: VerifierCommitmentScheme<Field = F>,
     VC: VectorCommitment<Field = F>,
 {
     let precommitted_final = |polynomial: JoltCommittedPolynomial| {
@@ -656,13 +659,16 @@ mod tests {
     }
 }
 
+/// Runs the Akita opening on the caller's transcript. `Ok` does not mean the
+/// opening was accepted: the caller must pass the returned token and its
+/// transcript to [`VerifierGroupBatchOpening::check_eof`] after its own last message.
 #[cfg(feature = "akita")]
 #[expect(
     clippy::too_many_arguments,
     reason = "same signature as the homomorphic build's verify"
 )]
 #[jolt_verifier_derive::fs_scope(Stage8)]
-pub fn verify<F, PCS, VC, T, ZkProof>(
+pub fn verify<'a, F, PCS, VC, T, ZkProof>(
     checked: &CheckedInputs,
     preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
     proof: &JoltProof<PCS, VC, ZkProof>,
@@ -672,14 +678,15 @@ pub fn verify<F, PCS, VC, T, ZkProof>(
     stage4: &Stage4Output<F, VC::Output>,
     stage6: &Stage6bOutput<F, VC::Output>,
     stage7: &Stage7Output<F, VC::Output>,
-) -> Result<Stage8Output<F, PCS::Output, VC::Output>, VerifierError>
+    context: &mut PCS::VerificationContext<'_>,
+) -> Result<PCS::PendingEof, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>,
+    PCS: VerifierGroupBatchOpening<Field = F>,
     PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
     PCS::VerifierSetup: super::OneHotTraceSetupMetadata,
     VC: VectorCommitment<Field = F>,
-    T: FieldTranscript<F>,
+    T: FieldTranscript<F> + BorrowMut<VerifierState<'a, PCS::Sponge>>,
 {
     super::akita::verify(
         formula_dimensions,
@@ -698,7 +705,6 @@ where
         stage4.clear()?,
         stage6.clear()?,
         stage7.clear()?,
-    )?;
-
-    Ok(Stage8Output::Clear)
+        context,
+    )
 }

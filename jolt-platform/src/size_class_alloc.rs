@@ -26,6 +26,7 @@
 //! Single-hart guests only: state is plain statics, no locking.
 
 use core::alloc::Layout;
+use core::mem::MaybeUninit;
 use core::ptr;
 
 const MIN_SHIFT: u32 = 3;
@@ -49,8 +50,22 @@ static mut ARENA: Arena = Arena {
 #[inline]
 fn class_of(layout: Layout) -> u32 {
     let needed = layout.size().max(layout.align()).max(8);
-    let shift = usize::BITS - (needed - 1).leading_zeros();
-    shift - MIN_SHIFT
+    // Avoid software leading-zero counting for the small allocations.
+    static SMALL_CLASSES: [u8; 256] = {
+        let mut classes = [0; 256];
+        let mut i = 1usize;
+        while i < classes.len() {
+            classes[i] = (usize::BITS - i.leading_zeros()) as u8;
+            i += 1;
+        }
+        classes
+    };
+    let words = (needed - 1) >> MIN_SHIFT;
+    if words < SMALL_CLASSES.len() {
+        SMALL_CLASSES[words] as u32
+    } else {
+        usize::BITS - (needed - 1).leading_zeros() - MIN_SHIFT
+    }
 }
 
 /// Initialize the arena over `[heap_start, heap_start + heap_size)`.
@@ -180,13 +195,33 @@ pub fn realloc(ptr_in: *mut u8, old_layout: Layout, new_size: usize) -> *mut u8 
 
     let new_ptr = alloc(new_layout);
     if !new_ptr.is_null() {
-        let copy = old_layout.size().min(new_size);
-        unsafe {
-            ptr::copy_nonoverlapping(ptr_in, new_ptr, copy);
-        }
+        let words = old_layout.size().min(new_size).div_ceil(WORD_BYTES);
+        // SAFETY: the blocks are distinct live blocks of this arena, each
+        // aligned to its class size and spanning at least `words` words (a
+        // class size is a power of two of at least 8 covering its layout).
+        unsafe { copy_words(ptr_in, new_ptr, words) };
         dealloc(ptr_in, old_layout);
     }
     new_ptr
+}
+
+const WORD_BYTES: usize = 8;
+
+/// Copies `words` 8-byte words between word-aligned blocks.
+///
+/// A guest lowers a variable-length `copy_nonoverlapping` to a libc `memcpy`
+/// call that moves 4-byte words with multi-row `lw`/`sw` sequences. Copying
+/// `MaybeUninit` words keeps the rounded-up tail well defined, and the
+/// volatile reads keep LLVM from turning the loop back into that call.
+///
+/// # Safety
+/// `src` and `dst` are 8-byte aligned, valid for `words` words, and disjoint.
+unsafe fn copy_words(src: *const u8, dst: *mut u8, words: usize) {
+    let src = src.cast::<MaybeUninit<u64>>();
+    let dst = dst.cast::<MaybeUninit<u64>>();
+    for i in 0..words {
+        dst.add(i).write(src.add(i).read_volatile());
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +232,37 @@ mod tests {
 
     fn layout(size: usize, align: usize) -> Layout {
         Layout::from_size_align(size, align).unwrap()
+    }
+
+    #[test]
+    fn classes_are_minimal_covering_powers_of_two() {
+        let check = |size, align| {
+            let Ok(layout) = Layout::from_size_align(size, align) else {
+                return;
+            };
+            let class = class_of(layout);
+            let capacity = 1u128 << (class + MIN_SHIFT);
+            let needed = size.max(align).max(8) as u128;
+            assert!(capacity >= needed, "size={size}, align={align}");
+            assert!(
+                class == 0 || capacity / 2 < needed,
+                "size={size}, align={align}"
+            );
+        };
+        for size in 0..=65536 {
+            for shift in 0..=12 {
+                check(size, 1 << shift);
+            }
+        }
+        for bit in 0..usize::BITS - 1 {
+            let boundary = 1usize << bit;
+            for size in [boundary - 1, boundary, boundary + 1] {
+                for shift in 0..usize::BITS - 1 {
+                    check(size, 1 << shift);
+                }
+            }
+        }
+        check(isize::MAX as usize, 1);
     }
 
     /// Single test — the arena is a shared static and cargo runs tests in

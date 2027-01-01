@@ -49,12 +49,26 @@ struct PreparedSparseClass {
 
 pub(super) struct PreparedSparseChallenge {
     classes: Vec<PreparedSparseClass>,
-    binary: Option<Box<PreparedBinaryChallenge>>,
+    byte: Option<Box<PreparedByteChallenge>>,
 }
 
-struct PreparedBinaryChallenge {
+struct PreparedByteChallenge {
     doubled: [i8; 1024],
-    weight: usize,
+    num_positions: usize,
+}
+
+#[inline(always)]
+fn add_scaled_byte_windows<const SCALE: i8>(
+    partial: &mut [i8; 512],
+    input: &[i8; 1024],
+    positions: &[u16],
+) {
+    for &position in positions {
+        let window = &input[512 - usize::from(position)..][..512];
+        for (dst, &value) in partial.iter_mut().zip(window) {
+            *dst += value * SCALE;
+        }
+    }
 }
 
 impl PreparedSparseChallenge {
@@ -99,30 +113,36 @@ impl PreparedSparseChallenge {
                 }
             })
             .collect();
-        let binary = if D == 512
-            && (16..=127).contains(&challenge.positions.len())
+        let byte = if D == 512
+            && challenge.positions.len() >= 16
             && challenge
                 .coeffs
                 .iter()
-                .all(|&coefficient| coefficient == 1 || coefficient == -1)
+                .all(|&coefficient| matches!(coefficient, -2 | -1 | 1 | 2))
+            && challenge
+                .coeffs
+                .iter()
+                .map(|coefficient| usize::from(coefficient.unsigned_abs()))
+                .sum::<usize>()
+                <= 127
         {
-            let mut binary = Box::new(PreparedBinaryChallenge {
+            let mut byte = Box::new(PreparedByteChallenge {
                 doubled: [0; 1024],
-                weight: challenge.positions.len(),
+                num_positions: challenge.positions.len(),
             });
             for (&position, &coefficient) in challenge.positions.iter().zip(&challenge.coeffs) {
-                binary.doubled[position as usize] = -coefficient;
-                binary.doubled[D + position as usize] = coefficient;
+                byte.doubled[position as usize] = -coefficient;
+                byte.doubled[D + position as usize] = coefficient;
             }
-            Some(binary)
+            Some(byte)
         } else {
             None
         };
-        Ok(Self { classes, binary })
+        Ok(Self { classes, byte })
     }
 
     #[inline(always)]
-    fn try_add_binary_rows<const D: usize>(
+    fn try_add_byte_rows<const D: usize>(
         &self,
         dst: &mut [i32; D],
         coefficients: &[usize],
@@ -130,16 +150,20 @@ impl PreparedSparseChallenge {
         if D != 512 || coefficients.len() < 4 {
             return false;
         }
-        let Some(binary) = &self.binary else {
+        let Some(byte) = &self.byte else {
             return false;
         };
-        // The row visitor validates digits into disjoint one-hot blocks. Choose
-        // the convolution direction with fewer rotations; unit challenges and
-        // at most 127 rotations bound every byte partial to [-127, 127].
+        // Choose the convolution direction with fewer rotations. The row
+        // visitor enforces `hot < K`, so input shifts are distinct, and
+        // `SparseChallenge::validate` makes challenge positions distinct. Each
+        // output is then a signed subset sum of challenge coefficients, so the
+        // challenge's L1 bound keeps every byte partial in [-127, 127]. The
+        // forward direction needs distinct shifts for this; the reverse
+        // direction is bounded by L1 alone.
         let mut partial = [0i8; 512];
-        if coefficients.len() <= binary.weight {
+        if coefficients.len() <= byte.num_positions {
             for &coefficient in coefficients {
-                let window = &binary.doubled[D - coefficient..][..D];
+                let window = &byte.doubled[D - coefficient..][..D];
                 for (dst, &value) in partial.iter_mut().zip(window) {
                     *dst += value;
                 }
@@ -151,19 +175,14 @@ impl PreparedSparseChallenge {
                 input[D + coefficient] = 1;
             }
             for class in &self.classes {
-                if class.coefficient > 0 {
-                    for &position in &class.positions {
-                        let window = &input[D - usize::from(position)..][..D];
-                        for (dst, &value) in partial.iter_mut().zip(window) {
-                            *dst += value;
-                        }
-                    }
-                } else {
-                    for &position in &class.positions {
-                        let window = &input[D - usize::from(position)..][..D];
-                        for (dst, &value) in partial.iter_mut().zip(window) {
-                            *dst -= value;
-                        }
+                let positions = class.positions.as_slice();
+                match class.coefficient {
+                    2 => add_scaled_byte_windows::<2>(&mut partial, &input, positions),
+                    1 => add_scaled_byte_windows::<1>(&mut partial, &input, positions),
+                    -1 => add_scaled_byte_windows::<-1>(&mut partial, &input, positions),
+                    -2 => add_scaled_byte_windows::<-2>(&mut partial, &input, positions),
+                    _ => {
+                        unreachable!("byte challenges admit only coefficients in {{-2, -1, 1, 2}}")
                     }
                 }
             }
@@ -175,10 +194,183 @@ impl PreparedSparseChallenge {
     }
 }
 
+pub(super) struct PreparedSubringChallenge<const S: usize> {
+    sparse: PreparedSparseChallenge,
+    doubled: Vec<i8>,
+    l1_bound: usize,
+}
+
+impl<const S: usize> PreparedSubringChallenge<S> {
+    fn new(challenge: &SparseChallenge) -> Result<Self, AkitaError> {
+        let stride = 512 / S;
+        let reduced = SparseChallenge {
+            positions: challenge
+                .positions
+                .iter()
+                .map(|p| p / stride as u32)
+                .collect(),
+            coeffs: challenge.coeffs.clone(),
+        };
+        let mut doubled = vec![0; 2 * S];
+        for (&position, &coefficient) in reduced.positions.iter().zip(&reduced.coeffs) {
+            doubled[position as usize] = -coefficient;
+            doubled[S + position as usize] = coefficient;
+        }
+        Ok(Self {
+            sparse: PreparedSparseChallenge::new::<S>(&reduced)?,
+            doubled,
+            l1_bound: challenge
+                .coeffs
+                .iter()
+                .map(|c| usize::from(c.unsigned_abs()))
+                .sum(),
+        })
+    }
+
+    #[inline(always)]
+    fn add_shift(&self, dst: &mut [i32], shift: usize) {
+        let stride = 512 / S;
+        let base = (shift % stride) * S;
+        let shift = shift / stride;
+        for class in &self.sparse.classes {
+            let cut = usize::from(class.wrap_cuts[shift]);
+            let coefficient = class.coefficient;
+            for &position in &class.positions[..cut] {
+                dst[base + usize::from(position) + shift] += coefficient;
+            }
+            for &position in &class.positions[cut..] {
+                dst[base + usize::from(position) + shift - S] -= coefficient;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_rows(&self, dst: &mut [i32], coefficients: &[usize]) {
+        if coefficients.len() < 4 {
+            for &shift in coefficients {
+                self.add_shift(dst, shift);
+            }
+            return;
+        }
+        let mut partial = [0i8; 512];
+        self.add_byte_rows(&mut partial, coefficients);
+        add_byte_partial(dst, &partial);
+    }
+
+    #[inline(always)]
+    fn add_byte_rows(&self, partial: &mut [i8; 512], coefficients: &[usize]) {
+        // Challenge coefficients lie in Z[Y]/(Y^S+1), Y=X^stride.
+        // Each residue of the input is a separate convolution in that ring.
+        // Keep the accumulator in residue-major order until all contributions
+        // have been added; interleaving it per contribution costs more than
+        // the zero coefficients this path avoids.
+        let stride = 512 / S;
+        for &shift in coefficients {
+            let residue = shift % stride;
+            let quotient = shift / stride;
+            let row = &mut partial[residue * S..][..S];
+            let window = &self.doubled[S - quotient..][..S];
+            for (dst, &value) in row.iter_mut().zip(window) {
+                *dst += value;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn add_byte_partial(dst: &mut [i32], partial: &[i8; 512]) {
+    for (dst, &value) in dst.iter_mut().zip(partial) {
+        *dst += i32::from(value);
+    }
+}
+
+fn collect_ring_column_shifts(
+    coefficients: &mut [usize],
+    selected_rows: &[u8],
+    committed_zero_masks: &[u64],
+    num_columns: usize,
+    one_hot_k: usize,
+    column: usize,
+) -> usize {
+    let mut count = 0;
+    for (row_offset, (row_indices, &mask)) in selected_rows
+        .chunks_exact(num_columns)
+        .zip(committed_zero_masks)
+        .enumerate()
+    {
+        let hot = row_indices[column];
+        // The caller reserves one slot per ring row; at most row_offset
+        // entries precede this row, so the speculative store stays in bounds.
+        coefficients[count] = row_offset * one_hot_k + usize::from(hot);
+        count += usize::from(row_is_committed(hot, mask, column));
+    }
+    count
+}
+
+#[inline(always)]
+fn add_subring_columns<const S: usize>(
+    dst: &mut [i32],
+    challenges: &[PreparedSubringChallenge<S>],
+    selected_rows: &[u8],
+    committed_zero_masks: &[u64],
+    one_hot_k: usize,
+    coefficients: &mut [usize],
+) {
+    let mut partial = [0i8; 512];
+    let mut accumulated_bound = 0;
+    for (column, challenge) in challenges.iter().enumerate() {
+        let count = collect_ring_column_shifts(
+            coefficients,
+            selected_rows,
+            committed_zero_masks,
+            challenges.len(),
+            one_hot_k,
+            column,
+        );
+        let shifts = &coefficients[..count];
+        if shifts.len() < 4 {
+            for &shift in shifts {
+                challenge.add_shift(dst, shift);
+            }
+            continue;
+        }
+        // The row visitor guarantees distinct input shifts. One product is
+        // bounded coefficient-wise by the challenge's L1 norm. Flushing when
+        // the SUM of these bounds would exceed 127 also bounds every byte
+        // intermediate; cancellation is not needed for safety.
+        if accumulated_bound + challenge.l1_bound > 127 {
+            add_byte_partial(dst, &partial);
+            partial.fill(0);
+            accumulated_bound = 0;
+        }
+        challenge.add_byte_rows(&mut partial, shifts);
+        accumulated_bound += challenge.l1_bound;
+    }
+    if accumulated_bound != 0 {
+        add_byte_partial(dst, &partial);
+    }
+}
+
+fn restore_coefficient_order<const D: usize, const S: usize>(rows: &mut [[i32; D]]) {
+    let stride = D / S;
+    rows.par_iter_mut().for_each(|row| {
+        let original = *row;
+        for i in 0..S {
+            for residue in 0..stride {
+                row[i * stride + residue] = original[residue * S + i];
+            }
+        }
+    });
+}
+
+// Subring variants write residue-major until decompose_fold_columns_with_mode
+// restores coefficient order once, after every contribution has been added.
 pub(super) enum PreparedRotations<const D: usize> {
     Compact(Vec<[i8; D]>),
     Dense(Vec<[i16; D]>),
     Sparse(Vec<PreparedSparseChallenge>),
+    Subring128(Vec<PreparedSubringChallenge<128>>),
+    Subring64(Vec<PreparedSubringChallenge<64>>),
 }
 
 impl<const D: usize> PreparedRotations<D> {
@@ -203,11 +395,50 @@ pub(super) fn prepare_rotations<const D: usize>(
     challenges: &[SparseChallenge],
     blocks_per_column: Option<usize>,
     num_columns: usize,
+    one_hot_k: usize,
     mode: DecomposeRotationMode,
 ) -> Result<PreparedRotations<D>, AkitaError> {
     let prepared_blocks = blocks_per_column.map_or(challenges.len(), |blocks_per_column| {
         blocks_per_column * num_columns
     });
+    if mode == DecomposeRotationMode::Auto && D == 512 && (16..D).contains(&one_hot_k) {
+        let eligible = challenges.iter().all(|challenge| {
+            challenge.positions.len() >= 16
+                && challenge
+                    .coeffs
+                    .iter()
+                    .map(|c| usize::from(c.unsigned_abs()))
+                    .sum::<usize>()
+                    <= 127
+        });
+        let divisible = |stride: u32| {
+            challenges
+                .iter()
+                .all(|c| c.positions.iter().all(|p| p % stride == 0))
+        };
+        if eligible && divisible(8) {
+            return (0..prepared_blocks)
+                .into_par_iter()
+                .map(|block| {
+                    PreparedSubringChallenge::new(
+                        &challenges[active_challenge_index(block, blocks_per_column, num_columns)],
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(PreparedRotations::Subring64);
+        }
+        if eligible && divisible(4) {
+            return (0..prepared_blocks)
+                .into_par_iter()
+                .map(|block| {
+                    PreparedSubringChallenge::new(
+                        &challenges[active_challenge_index(block, blocks_per_column, num_columns)],
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(PreparedRotations::Subring128);
+        }
+    }
     let dense_bytes = prepared_blocks
         .checked_mul(D)
         .and_then(|rows| rows.checked_mul(std::mem::size_of::<[i16; D]>()))
@@ -334,6 +565,12 @@ fn add_rotated<const D: usize>(
         }
         PreparedRotations::Sparse(challenges) => {
             add_rotated_sparse(dst, &challenges[prepared_block], coefficient);
+        }
+        PreparedRotations::Subring128(challenges) => {
+            challenges[prepared_block].add_shift(dst, coefficient);
+        }
+        PreparedRotations::Subring64(challenges) => {
+            challenges[prepared_block].add_shift(dst, coefficient);
         }
     }
 }
@@ -501,6 +738,12 @@ fn add_rotated_rows<const D: usize>(
     coefficients: &[usize],
 ) {
     match rotations {
+        PreparedRotations::Subring128(challenges) => {
+            challenges[prepared_block].add_rows(dst, coefficients);
+        }
+        PreparedRotations::Subring64(challenges) => {
+            challenges[prepared_block].add_rows(dst, coefficients);
+        }
         PreparedRotations::Compact(challenges) => {
             let challenge = &challenges[prepared_block];
             for &coefficient in coefficients {
@@ -512,7 +755,7 @@ fn add_rotated_rows<const D: usize>(
         }
         PreparedRotations::Sparse(challenges) => {
             let challenge = &challenges[prepared_block];
-            if !challenge.try_add_binary_rows(dst, coefficients) {
+            if !challenge.try_add_byte_rows(dst, coefficients) {
                 for &coefficient in coefficients {
                     add_rotated_sparse(dst, challenge, coefficient);
                 }
@@ -603,12 +846,13 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
         challenges,
         blocks_per_column,
         source.rows.num_columns(),
+        source.one_hot_k,
         rotation_mode,
     );
     let rotations = rotations?;
     let _ = rotation_span.record("dense", rotations.is_dense());
     drop(rotation_guard);
-    let compressed = if segment_rings >= num_positions {
+    let mut compressed = if segment_rings >= num_positions {
         let blocks_per_column = segment_rings / num_positions;
         debug_assert_eq!(blocks_per_column * num_positions, segment_rings);
         let row_alignment = (source.one_hot_k / D).max(1);
@@ -682,7 +926,7 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
                     if source.one_hot_k < D {
                         let num_columns = source.rows.num_columns();
                         let rows_per_ring = D / source.one_hot_k;
-                        let mut coefficients = Vec::with_capacity(rows_per_ring);
+                        let mut coefficients = vec![0usize; rows_per_ring];
                         visit_segment_ring_row_range::<D>(
                             source,
                             ring_start,
@@ -717,31 +961,46 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
                                             &fixed_coefficients[..count],
                                         );
                                     }
+                                } else if let PreparedRotations::Subring128(challenges) = &rotations
+                                {
+                                    add_subring_columns(
+                                        &mut compressed
+                                            [(position - position_start) * num_chunks + chunk],
+                                        &challenges[trace_block * num_columns..][..num_columns],
+                                        selected_rows,
+                                        committed_zero_masks,
+                                        source.one_hot_k,
+                                        &mut coefficients,
+                                    );
+                                } else if let PreparedRotations::Subring64(challenges) = &rotations
+                                {
+                                    add_subring_columns(
+                                        &mut compressed
+                                            [(position - position_start) * num_chunks + chunk],
+                                        &challenges[trace_block * num_columns..][..num_columns],
+                                        selected_rows,
+                                        committed_zero_masks,
+                                        source.one_hot_k,
+                                        &mut coefficients,
+                                    );
                                 } else {
                                     for column in 0..num_columns {
                                         let dst = &mut compressed
                                             [(position - position_start) * num_chunks + chunk];
-                                        coefficients.clear();
-                                        for (row_offset, (row_indices, &committed_zero_mask)) in
-                                            selected_rows
-                                                .chunks_exact(num_columns)
-                                                .zip(committed_zero_masks)
-                                                .enumerate()
-                                        {
-                                            let hot = row_indices[column];
-                                            if row_is_committed(hot, committed_zero_mask, column) {
-                                                coefficients.push(
-                                                    row_offset * source.one_hot_k
-                                                        + usize::from(hot),
-                                                );
-                                            }
-                                        }
+                                        let count = collect_ring_column_shifts(
+                                            &mut coefficients,
+                                            selected_rows,
+                                            committed_zero_masks,
+                                            num_columns,
+                                            source.one_hot_k,
+                                            column,
+                                        );
                                         let prepared_block = trace_block * num_columns + column;
                                         add_rotated_rows(
                                             dst,
                                             &rotations,
                                             prepared_block,
-                                            &coefficients,
+                                            &coefficients[..count],
                                         );
                                     }
                                 }
@@ -827,6 +1086,13 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
         })?;
         compressed
     };
+    match &rotations {
+        PreparedRotations::Subring128(_) => restore_coefficient_order::<D, 128>(&mut compressed),
+        PreparedRotations::Subring64(_) => restore_coefficient_order::<D, 64>(&mut compressed),
+        PreparedRotations::Compact(_)
+        | PreparedRotations::Dense(_)
+        | PreparedRotations::Sparse(_) => {}
+    }
     let _expand_span = tracing::info_span!(
         "trace_onehot_decompose_expand_digits",
         num_positions,
@@ -862,14 +1128,14 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
-mod binary_convolution_tests {
+mod byte_convolution_tests {
     use super::*;
 
     #[test]
-    fn binary_rows_match_integer_negacyclic_convolution() {
+    fn byte_rows_match_integer_negacyclic_convolution() {
         const D: usize = 512;
-        for weight in [0, 1, 15, 16, 19, 127, 128] {
-            for pattern in [0, 1, 2, 3] {
+        for weight in [0, 1, 15, 16, 19, 41, 63, 64, 117, 118, 127, 128] {
+            for pattern in [0, 1, 2, 3, 4, 5] {
                 let challenge = SparseChallenge {
                     positions: (0..weight).map(|i| ((i * 73 + 11) % D) as u32).collect(),
                     coeffs: (0..weight)
@@ -883,13 +1149,21 @@ mod binary_convolution_tests {
                                     -1
                                 }
                             }
-                            _ => {
+                            3 => {
                                 if i % 2 == 0 {
                                     2
                                 } else {
                                     -2
                                 }
                             }
+                            4 => {
+                                if i < 10 {
+                                    2
+                                } else {
+                                    1
+                                }
+                            }
+                            _ => 3,
                         })
                         .collect(),
                 };
@@ -898,7 +1172,9 @@ mod binary_convolution_tests {
                     PreparedRotations::Sparse(vec![
                         PreparedSparseChallenge::new::<D>(&challenge).unwrap()
                     ]);
-                for count in [0, 1, 3, 4, 7, 8, 16, 19, 20, 32, 127, D] {
+                for count in [
+                    0, 1, 3, 4, 7, 8, 16, 19, 20, 32, weight, 63, 64, 117, 118, 127, D,
+                ] {
                     let coefficients: Vec<_> = if count == weight {
                         challenge
                             .positions
@@ -928,5 +1204,121 @@ mod binary_convolution_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test module")]
+mod subring_convolution_tests {
+    use super::*;
+
+    fn check<const S: usize>() {
+        const D: usize = 512;
+        for weight in [16, 31, 41, 63] {
+            for pattern in 0..4 {
+                let challenge = SparseChallenge {
+                    positions: (0..weight)
+                        .map(|i| (((i * 73 + 11) % S) * (D / S)) as u32)
+                        .collect(),
+                    coeffs: (0..weight)
+                        .map(|i| match pattern {
+                            0 => 1,
+                            1 => -1,
+                            2 => {
+                                if i % 2 == 0 {
+                                    2
+                                } else {
+                                    -1
+                                }
+                            }
+                            _ => 2,
+                        })
+                        .collect(),
+                };
+                challenge.validate::<D>().unwrap();
+                let prepared = PreparedSubringChallenge::<S>::new(&challenge).unwrap();
+                for count in [0, 1, 3, 4, 8, 16, 31, 32, 63, 128, 512] {
+                    let shifts = (0..count).map(|i| (i * 31 + 7) % D).collect::<Vec<_>>();
+                    let mut expected = [17; D];
+                    for &x in &shifts {
+                        for (&y, &c) in challenge.positions.iter().zip(&challenge.coeffs) {
+                            let degree = x + y as usize;
+                            expected[degree % D] += if degree < D {
+                                i32::from(c)
+                            } else {
+                                -i32::from(c)
+                            };
+                        }
+                    }
+                    let mut actual = [[17; D]];
+                    prepared.add_rows(&mut actual[0], &shifts);
+                    restore_coefficient_order::<D, S>(&mut actual);
+                    assert_eq!(
+                        actual[0], expected,
+                        "S={S}, weight={weight}, pattern={pattern}, count={count}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_batch_bound<const S: usize>() {
+        const D: usize = 512;
+        for weights in [&[63, 64, 64][..], &[64, 64][..]] {
+            for sign in [-1i8, 1] {
+                let challenges = weights
+                    .iter()
+                    .map(|&weight| SparseChallenge {
+                        positions: (0..32).map(|i| (16 * i) as u32).collect(),
+                        coeffs: (0..32)
+                            .map(|i| sign * if weight == 63 && i == 0 { 1 } else { 2 })
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>();
+                let prepared = challenges
+                    .iter()
+                    .map(|c| PreparedSubringChallenge::<S>::new(c).unwrap())
+                    .collect::<Vec<_>>();
+                let mut expected = [0i32; D];
+                for challenge in &challenges {
+                    for shift in (0..32).map(|i| 16 * i + 15) {
+                        for (&position, &coefficient) in
+                            challenge.positions.iter().zip(&challenge.coeffs)
+                        {
+                            let degree = shift + position as usize;
+                            expected[degree % D] += if degree < D {
+                                i32::from(coefficient)
+                            } else {
+                                -i32::from(coefficient)
+                            };
+                        }
+                    }
+                }
+                assert_eq!(expected[511], i32::from(sign) * weights.iter().sum::<i32>());
+                let mut actual = [[0i32; D]];
+                add_subring_columns(
+                    &mut actual[0],
+                    &prepared,
+                    &vec![15; 32 * weights.len()],
+                    &[0; 32],
+                    16,
+                    &mut [0; 32],
+                );
+                restore_coefficient_order::<D, S>(&mut actual);
+                assert_eq!(actual[0], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_batches_flush_at_the_signed_byte_bound() {
+        check_batch_bound::<64>();
+        check_batch_bound::<128>();
+    }
+
+    #[test]
+    fn embedded_challenges_match_integer_negacyclic_convolution() {
+        check::<64>();
+        check::<128>();
     }
 }

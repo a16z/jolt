@@ -34,11 +34,13 @@
 //!   the `getrusage` high-water mark, which sampling cannot miss, and
 //!   *headline peak footprint* the kernel's physical-footprint high-water
 //!   mark, which also counts pages macOS compressed out of RSS.
-//! - *Per-stage / root instructions* come from the same boundary rows: user-space
-//!   instructions retired by every counted thread between the span's enter and
-//!   exit, so like wallclock they are not additive across parallel spans.
+//! - *Per-stage / root hardware counters* come from the same boundary rows:
+//!   instructions and, where available, CPU cycles across all counted threads
+//!   between the span's enter and exit. Their scope is recorded in
+//!   [`ProfileSummary::hardware_counters`]; they are not additive across
+//!   parallel spans.
 //!   The root pairs with its row by exit order among root instances.
-//! - *Per-label instructions* sum the same per-instance deltas over a label's
+//! - *Per-label hardware counters* sum the same per-instance deltas over a label's
 //!   instances, and are reported only when the layer sampled exactly as many
 //!   instances as the trace holds — i.e. every instance ran on the
 //!   orchestrating thread. A label with any instance on a pool thread, where
@@ -51,6 +53,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::counters::{CoreCounters, CounterSource, HardwareCounterMetadata};
 use crate::memory::PeakMemory;
 use crate::span_boundary::BoundarySamples;
 use crate::taxonomy::{self, ROOT_SPAN};
@@ -95,6 +98,10 @@ pub struct ProfileSummary {
     pub schema_version: u32,
     pub taxonomy_version: u32,
     pub run: RunMetadata,
+    /// Hardware counter backend and accounting scope; `null` when unavailable
+    /// or absent from an older summary.
+    #[serde(default)]
+    pub hardware_counters: Option<HardwareCounterMetadata>,
     /// `null` if the trace contains no root span (see
     /// [`taxonomy::ROOT_SPAN`]).
     pub root: Option<RootSummary>,
@@ -122,6 +129,72 @@ pub struct ProfileSummary {
     /// detail stays in those files and renders in the run's `memory.html`.
     #[serde(default)]
     pub heap: BTreeMap<String, HeapSnapshot>,
+    /// The kernels and evaluators that served the run: the distinct records,
+    /// in trace order, over spans whose tracing target starts with `jolt_` and
+    /// that carry a `kernel` field. Batch members' `<Relation>::prepare` spans,
+    /// the uni-skip fronts' prepare spans and stage 4's
+    /// `RamInitialOpeningEvaluation::evaluate` carry it.
+    #[serde(default)]
+    pub kernels: Vec<KernelRecord>,
+    /// One descriptor per worker, in gang order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfers: Option<TransferSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSummary {
+    pub ordinal: u32,
+    pub name: String,
+    pub compute_capability: String,
+    pub sm_count: u32,
+    pub total_memory: u64,
+    pub pci: String,
+    pub memory_pools_supported: bool,
+    pub driver_version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TransferSummary {
+    pub host_to_device: TransferStats,
+    pub device_to_host: TransferStats,
+    pub trace_bytes: u64,
+    /// Aggregate decimal GB/s, including staging and synchronization.
+    pub trace_upload_gbps: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TransferStats {
+    pub count: u64,
+    pub bytes: u64,
+    /// Summed over workers, including overlapped transfers.
+    pub wall_time_ns: u64,
+}
+
+/// A span label with the `kernel` field, and a device slot's fields, that
+/// one of its instances recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelRecord {
+    pub span: String,
+    /// The type that served the span: the kernel a `<Relation>::prepare`
+    /// built, a uni-skip front's implementation, or the
+    /// `RamInitialOpeningEvaluation` that evaluated stage 4's initial RAM
+    /// openings.
+    pub kernel: String,
+    /// Why a device slot declined the request and left it to its fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined: Option<String>,
+    /// Device bytes a device slot's plan asked for, summed over its workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_bytes: Option<u64>,
+    /// The number of workers in a device slot's gang.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gang_size: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -131,6 +204,12 @@ pub struct RunMetadata {
     /// log2 of the padded trace length the workload was scaled to.
     pub scale_log2: u32,
     pub backend: String,
+    /// Name of the proof protocol the harness was compiled for; `null` when
+    /// absent from an older summary.
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streaming_families: Vec<String>,
     pub timestamp_unix_secs: u64,
     pub git_rev: Option<String>,
 }
@@ -146,11 +225,18 @@ pub struct RootSummary {
     pub dark_time_fraction: f64,
     /// Max `memory_gib` sample inside the root span's interval.
     pub peak_memory_gib: Option<f64>,
-    /// User-space instructions retired by the process while the root span
-    /// was open (all counted threads); `null` without a hardware counter or
-    /// when the kernel multiplexed it.
+    /// Instructions retired while the root span was open, with the scope in
+    /// `hardware_counters`; `null` when the interval could not be measured.
     #[serde(default)]
     pub instructions: Option<u64>,
+    /// CPU cycles over the same interval; `null` when unavailable. These
+    /// are summed over counted threads, not elapsed time or RISC-V cycles.
+    #[serde(default)]
+    pub cycles: Option<u64>,
+    /// The subset of instructions and cycles on `hw.perflevel0` cores;
+    /// available with macOS rusage V6.
+    #[serde(default)]
+    pub perflevel0: Option<CoreCounters>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -164,12 +250,20 @@ pub struct SpanAggregate {
     /// Exclusive time: inclusive minus same-thread children, summed over all
     /// instances.
     pub self_ns: u64,
-    /// User-space instructions the process retired inside this label's
-    /// instances, summed (inclusive, like `total_ns`). `null` unless every
+    /// Instructions retired inside this label's instances, summed with the
+    /// scope in `hardware_counters` (inclusive, like `total_ns`). `null` unless every
     /// instance ran on the orchestrating thread with a usable hardware
     /// counter.
     #[serde(default)]
     pub instructions: Option<u64>,
+    /// CPU cycles summed over the same instances; `null` when unavailable
+    /// or any instance could not be measured.
+    #[serde(default)]
+    pub cycles: Option<u64>,
+    /// The subset of instructions and cycles on `hw.perflevel0` cores;
+    /// available with macOS rusage V6 when every instance was measured.
+    #[serde(default)]
+    pub perflevel0: Option<CoreCounters>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -185,11 +279,18 @@ pub struct StageSummary {
     /// Max `memory_gib` sample inside the stage span's interval; `null` when
     /// the stage closed between monitor samples.
     pub peak_memory_gib: Option<f64>,
-    /// User-space instructions retired by the process while the stage span
-    /// was open, from `StageBoundaryRow`; `null` without a hardware counter
-    /// or when the kernel multiplexed it.
+    /// Instructions retired while the stage span was open, with the scope in
+    /// `hardware_counters`; `null` when the interval could not be measured.
     #[serde(default)]
     pub instructions: Option<u64>,
+    /// CPU cycles over the same interval; `null` when unavailable. These
+    /// are summed over counted threads, not elapsed time or RISC-V cycles.
+    #[serde(default)]
+    pub cycles: Option<u64>,
+    /// The subset of instructions and cycles on `hw.perflevel0` cores;
+    /// available with macOS rusage V6.
+    #[serde(default)]
+    pub perflevel0: Option<CoreCounters>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -282,6 +383,8 @@ pub struct SummaryContext {
     pub workload: String,
     pub scale_log2: u32,
     pub backend: String,
+    pub protocol: String,
+    pub streaming_families: Vec<String>,
 }
 
 /// The `memory_gib` counter name both peak-memory metrics sample.
@@ -395,6 +498,9 @@ pub(crate) struct TraceAggregate {
     pub(crate) counter_points: BTreeMap<String, Vec<(f64, f64)>>,
     /// `heap_snapshot` instant events: snapshot label → absolute trace µs.
     pub(crate) snapshot_instants: Vec<(String, f64)>,
+    pub(crate) kernels: Vec<KernelRecord>,
+    devices: Vec<DeviceSummary>,
+    transfers: Option<TransferSummary>,
 }
 
 /// Replays the chrome events through per-thread span stacks, producing
@@ -411,6 +517,9 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
     let mut stage_intervals: Vec<(String, Interval)> = Vec::new();
     let mut counter_points: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
     let mut snapshot_instants: Vec<(String, f64)> = Vec::new();
+    let mut kernels: Vec<KernelRecord> = Vec::new();
+    let mut devices = Vec::new();
+    let mut transfers = None;
 
     for event in events {
         let Some(obj) = event.as_object() else {
@@ -421,6 +530,8 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
         let ts = obj.get("ts").and_then(Value::as_f64).unwrap_or_default();
         let tid = obj.get("tid").and_then(Value::as_u64).unwrap_or_default();
 
+        let arg = |key| obj.get("args")?.get(key)?.as_str();
+        let number = |key| arg(key)?.parse().ok();
         match ph {
             "B" => stacks.entry(tid).or_default().push(OpenSpan {
                 name: name.to_string(),
@@ -451,12 +562,39 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
                 if let Some(parent) = stack.last_mut() {
                     parent.child_us += dur_us;
                 }
+                // tracing-chrome writes a span's target as `cat`. Other
+                // crates' spans carry `kernel` fields of their own (Akita's
+                // `stage3_setup_*` passes), so only targets that start with
+                // `jolt_` are kernel records.
+                let from_jolt = obj
+                    .get("cat")
+                    .and_then(Value::as_str)
+                    .is_some_and(|target| target.starts_with("jolt_"));
+                if let Some(kernel) = obj
+                    .get("args")
+                    .and_then(|args| args.get("kernel"))
+                    .and_then(Value::as_str)
+                    .filter(|_| from_jolt)
+                {
+                    let record = KernelRecord {
+                        span: open.name.clone(),
+                        kernel: kernel.to_string(),
+                        declined: arg("declined").map(str::to_owned),
+                        plan_bytes: number("plan_bytes"),
+                        gang_size: number("gang_size"),
+                    };
+                    if !kernels.contains(&record) {
+                        kernels.push(record);
+                    }
+                }
 
                 let entry = spans.entry(open.name.clone()).or_insert(SpanAggregate {
                     count: 0,
                     total_ns: 0,
                     self_ns: 0,
                     instructions: None,
+                    cycles: None,
+                    perflevel0: None,
                 });
                 entry.count += 1;
                 entry.total_ns += us_to_ns(dur_us);
@@ -490,6 +628,34 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
                 }
             }
             _ => {
+                if let Some(descriptor) =
+                    arg("cuda_device").and_then(|s| serde_json::from_str(s).ok())
+                {
+                    devices.push(descriptor);
+                }
+                if let Some(trace_bytes) = number("cuda_trace_bytes") {
+                    let stats = |count, bytes, time| {
+                        Some(TransferStats {
+                            count: number(count)?,
+                            bytes: number(bytes)?,
+                            wall_time_ns: number(time)?,
+                        })
+                    };
+                    if let (Some(host_to_device), Some(device_to_host)) = (
+                        stats("h2d_count", "h2d_bytes", "h2d_ns"),
+                        stats("d2h_count", "d2h_bytes", "d2h_ns"),
+                    ) {
+                        transfers = Some(TransferSummary {
+                            host_to_device,
+                            device_to_host,
+                            trace_bytes,
+                            trace_upload_gbps: spans
+                                .get("ResidentTrace::upload")
+                                .filter(|span| span.total_ns > 0)
+                                .map(|span| trace_bytes as f64 / span.total_ns as f64),
+                        });
+                    }
+                }
                 // The driver's `heap_snapshot` instant events carry the
                 // snapshot label in their `snapshot` field. tracing-chrome
                 // records the `&str` through `Debug`, so the value arrives
@@ -517,6 +683,9 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
         stage_intervals,
         counter_points,
         snapshot_instants,
+        kernels,
+        devices,
+        transfers,
     }
 }
 
@@ -542,11 +711,14 @@ pub fn build_summary(
 ) -> ProfileSummary {
     let mut aggregate = aggregate_events(events, ROOT_SPAN);
     for (label, span) in &mut aggregate.spans {
-        span.instructions = samples
-            .span_instructions
+        let counters = samples
+            .span_counters
             .get(label.as_str())
             .filter(|sampled| sampled.instances == span.count)
-            .and_then(|sampled| sampled.instructions);
+            .and_then(|sampled| sampled.counters);
+        span.instructions = counters.map(|values| values.instructions);
+        span.cycles = counters.and_then(|values| values.cycles);
+        span.perflevel0 = counters.and_then(|values| values.perflevel0);
     }
     let memory_points = aggregate.counter_points.get(MEMORY_COUNTER);
 
@@ -581,6 +753,7 @@ pub fn build_summary(
             occurrence,
         } = root;
         let wall_ns = interval.duration_ns();
+        let counters = boundary_row(ROOT_SPAN, occurrence).and_then(|row| row.counters);
         RootSummary {
             label: ROOT_SPAN.to_string(),
             wall_time_ns: wall_ns,
@@ -591,7 +764,9 @@ pub fn build_summary(
                 dark_ns as f64 / wall_ns as f64
             },
             peak_memory_gib: peak_within(memory_points, interval),
-            instructions: boundary_row(ROOT_SPAN, occurrence).and_then(|row| row.instructions),
+            instructions: counters.map(|values| values.instructions),
+            cycles: counters.and_then(|values| values.cycles),
+            perflevel0: counters.and_then(|values| values.perflevel0),
         }
     });
 
@@ -626,13 +801,16 @@ pub fn build_summary(
             *occurrence += 1;
             let open = row.map(|r| r.rss_open_bytes as f64 / BYTES_PER_GIB);
             let close = row.map(|r| r.rss_close_bytes as f64 / BYTES_PER_GIB);
+            let counters = row.and_then(|row| row.counters);
             StageSummary {
                 wall_time_ns: interval.duration_ns(),
                 rss_open_gib: open,
                 rss_close_gib: close,
                 rss_delta_gib: close.zip(open).map(|(c, o)| c - o),
                 peak_memory_gib: peak_within(memory_points, interval),
-                instructions: row.and_then(|r| r.instructions),
+                instructions: counters.map(|values| values.instructions),
+                cycles: counters.and_then(|values| values.cycles),
+                perflevel0: counters.and_then(|values| values.perflevel0),
                 label,
             }
         })
@@ -663,9 +841,12 @@ pub fn build_summary(
             workload: ctx.workload.clone(),
             scale_log2: ctx.scale_log2,
             backend: ctx.backend.clone(),
+            protocol: Some(ctx.protocol.clone()),
+            streaming_families: ctx.streaming_families.clone(),
             timestamp_unix_secs,
             git_rev,
         },
+        hardware_counters: samples.counter_source.map(CounterSource::metadata),
         root,
         peak_rss_gib: peak.rss_bytes.map(|bytes| bytes as f64 / BYTES_PER_GIB),
         peak_footprint_gib: peak
@@ -675,6 +856,9 @@ pub fn build_summary(
         stages,
         counters,
         heap,
+        kernels: aggregate.kernels,
+        devices: aggregate.devices,
+        transfers: aggregate.transfers,
     }
 }
 

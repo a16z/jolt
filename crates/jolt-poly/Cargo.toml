@@ -42,7 +42,6 @@ default = ["parallel"]
 binary = ["jolt-field/binary"]
 parallel = ["rayon"]
 # Heap visitation of this crate's tables for the profile harness.
-# Forwards to jolt-field so `F: JoltField` implies `F: Allocative`; without
-# it this crate's field-generic derives cannot discharge their scalar bound.
+# Forwards to jolt-field so `F: PolyField` implies `F: Allocative`.
 allocative = ["dep:allocative", "jolt-field/allocative"]
 transcript = ["dep:jolt-transcript"]

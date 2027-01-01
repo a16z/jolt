@@ -11,10 +11,16 @@
 //! - `Jalr` targets are `(x[rs1] + imm) & !1`;
 //! - the virtual right shifts take their shift amount from
 //!   `imm.trailing_zeros()` (the immediate is a bitmask, not a shift);
-//! - guest termination is the PC-stall convention: a jump/taken branch whose
-//!   target equals its own source address executes once, then execution
-//!   stops, unless re-running it would leave
+//! - a halt row (`Success` from `jolt.success`, `Panic` from `EBREAK`) writes
+//!   its link and exits at its own address (`ExitReason::HaltedSuccess`,
+//!   `ExitReason::HaltedPanic`); a jump or taken branch whose target is its
+//!   own address executes once and exits as a PC stall
+//!   (`ExitReason::Stalled`), unless re-running it would leave
 //!   (`JoltInstructionRow::self_jump_repeats`).
+//!
+//! Seed execution logs one word for each load, store (the overwritten
+//! word), and advice row. Replay reconstructs the same rows from the
+//! starting registers and this log, without guest memory or host calls.
 
 use common::constants::STACK_CANARY_SIZE;
 use dynasmrt::{dynasm, x64::Rq, AssemblyOffset, DynasmApi, DynasmLabelApi};
@@ -25,8 +31,8 @@ use super::super::helpers;
 use super::super::state::{
     advice_slot_offset, reg_offset, ExitReason, OBSERVATION_SIZE, OBS_RAM_ADDRESS, OBS_RAM_POST,
     OBS_RAM_PRE, OBS_RD_POST, OBS_RD_PRE, OBS_ROW_INDEX, OBS_RS1, OBS_RS2, OFF_CANARY_OFFSET,
-    OFF_EXIT, OFF_FAULT_ADDR, OFF_MEM_BASE, OFF_MEM_SIZE, OFF_OBS_CURSOR, OFF_OBS_END, OFF_PC,
-    OFF_ROW_LIMIT, OFF_TRACE_LEN,
+    OFF_EXIT, OFF_FAULT_ADDR, OFF_HIGH_WATER, OFF_MEM_BASE, OFF_OBS_CURSOR, OFF_OBS_END, OFF_PC,
+    OFF_ROW_LIMIT, OFF_SEED_CURSOR, OFF_SEED_END, OFF_TRACE_LEN,
 };
 use super::emitter::{EmitOutcome, RowEmitter};
 use super::{EmitMode, Emitter};
@@ -50,6 +56,7 @@ impl RowEmitter for DynasmEmitter {
 const RAX: Rq = Rq::RAX;
 const RCX: Rq = Rq::RCX;
 const RDX: Rq = Rq::RDX;
+const R8: Rq = Rq::R8;
 
 const RAM_START: u64 = common::constants::RAM_START_ADDRESS;
 
@@ -112,7 +119,14 @@ impl Emitter {
 
     /// Call a sysv64 helper: rdi = state, rsi/rdx = args (already set by caller
     /// emission). Syncs trace_len before the call and checks the exit flag after.
+    ///
+    /// Replay has no host context. A reachable helper would mean it took
+    /// a failure branch that seed execution never took.
     fn call_helper(&mut self, f: usize) {
+        if self.mode == EmitMode::Replay {
+            dynasm!(self.ops ; .arch x64 ; jmp ->seed_overflow);
+            return;
+        }
         dynasm!(self.ops
             ; .arch x64
             ; mov QWORD [r12 + OFF_TRACE_LEN], r14
@@ -124,14 +138,15 @@ impl Emitter {
         );
     }
 
-    /// Terminal (PC-stall) sequence: record this row already happened (r14 was
-    /// incremented at row start), publish pc/exit, leave.
-    fn terminal(&mut self, address: u64) {
+    /// Publish `address` as the PC and `reason` as the exit, then leave. A row
+    /// that exits this way is already counted (r14 was incremented at row
+    /// start).
+    fn exit_at(&mut self, address: u64, reason: ExitReason) {
         dynasm!(self.ops
             ; .arch x64
             ; mov rcx, QWORD address as i64
             ; mov QWORD [r12 + OFF_PC], rcx
-            ; mov QWORD [r12 + OFF_EXIT], ExitReason::Terminated as u64 as i32
+            ; mov QWORD [r12 + OFF_EXIT], reason as u64 as i32
             ; jmp ->exit
         );
     }
@@ -150,6 +165,27 @@ impl Emitter {
             ; jmp rdx
         );
     }
+
+    /// The log cursor lives in callee-saved rbx. Only flags are clobbered.
+    fn seed_append(&mut self, gpr: Rq) {
+        dynasm!(self.ops
+            ; .arch x64
+            ; cmp rbx, QWORD [r12 + OFF_SEED_END]
+            ; jae ->seed_overflow
+            ; mov QWORD [rbx], Rq(gpr)
+            ; add rbx, 8
+        );
+    }
+
+    fn seed_take(&mut self, gpr: Rq) {
+        dynasm!(self.ops
+            ; .arch x64
+            ; cmp rbx, QWORD [r12 + OFF_SEED_END]
+            ; jae ->seed_overflow
+            ; mov Rq(gpr), QWORD [rbx]
+            ; add rbx, 8
+        );
+    }
 }
 
 pub(super) struct Stubs {
@@ -165,34 +201,78 @@ impl Emitter {
             ; push r13
             ; push r14
             ; push r15
-            ; sub rsp, 8
+        );
+        if self.mode.uses_seed_log() {
+            dynasm!(self.ops ; .arch x64 ; push rbx);
+        }
+        if self.pausable {
+            dynasm!(self.ops ; .arch x64 ; push rbp);
+        }
+        if self.frame_is_padded() {
+            dynasm!(self.ops ; .arch x64 ; sub rsp, 8);
+        }
+        dynasm!(self.ops
+            ; .arch x64
             ; mov r12, rdi
             ; mov r13, QWORD [r12 + OFF_MEM_BASE]
             ; mov r14, QWORD [r12 + OFF_TRACE_LEN]
             ; mov r15, rsi
-            ; mov rax, QWORD [r12 + OFF_PC]
         );
+        if self.mode.uses_seed_log() {
+            dynasm!(self.ops ; .arch x64 ; mov rbx, QWORD [r12 + OFF_SEED_CURSOR]);
+        }
+        if self.pausable {
+            // The limit is fixed for the length of one call: neither generated
+            // code nor any helper writes `GuestState::row_limit`.
+            dynasm!(self.ops ; .arch x64 ; mov rbp, QWORD [r12 + OFF_ROW_LIMIT]);
+        }
+        dynasm!(self.ops ; .arch x64 ; mov rax, QWORD [r12 + OFF_PC]);
         self.dispatch();
         entry
     }
 
-    /// If the row budget is spent, publish the resumable group address and leave.
-    pub(super) fn emit_group_pause_check(&mut self, address: u64) {
-        dynasm!(self.ops
-            ; .arch x64
-            ; cmp r14, QWORD [r12 + OFF_ROW_LIMIT]
-            ; jb >go
-            ; mov rax, QWORD address as i64
-            ; mov QWORD [r12 + OFF_PC], rax
-            ; mov QWORD [r12 + OFF_EXIT], ExitReason::Paused as u64 as i32
-            ; jmp ->exit
-            ; go:
-        );
+    /// SysV requires 16-byte alignment at calls. The return address needs
+    /// padding when the four fixed pushes plus optional rbx and rbp are even.
+    fn frame_is_padded(&self) -> bool {
+        self.mode.uses_seed_log() == self.pausable
     }
 
-    /// Falling off the end of the compiled program is a bad jump.
-    pub(super) fn emit_jump_to_bad_jump(&mut self) {
-        dynasm!(self.ops ; .arch x64 ; jmp ->bad_jump);
+    /// Leave only the compare and untaken branch between groups.
+    pub(super) fn emit_group_pause_check(&mut self, address: u64) {
+        let stub = self.ops.new_dynamic_label();
+        dynasm!(self.ops
+            ; .arch x64
+            ; cmp r14, rbp
+            ; jae =>stub
+        );
+        self.pause_stubs.push((stub, address));
+    }
+
+    pub(super) fn emit_pause_stubs(&mut self) {
+        for (stub, address) in core::mem::take(&mut self.pause_stubs) {
+            dynasm!(self.ops
+                ; .arch x64
+                ; =>stub
+                ; mov rax, QWORD address as i64
+                ; jmp ->pause
+            );
+        }
+    }
+
+    /// Closes the group whose final row is `last`. Generated code runs straight
+    /// on into whatever is emitted next, which is the instruction after `last`
+    /// only when `next_group` starts at that instruction's address. Otherwise
+    /// that address has no bytecode row, and execution reaching it stops
+    /// there, where the interpreter's row lookup fails.
+    ///
+    /// "No bytecode row" relies on rows arriving in address order, which holds
+    /// by construction in `jolt_program::image::decode_elf` and is not checked
+    /// here.
+    pub(super) fn emit_fallthrough(&mut self, last: &JoltInstructionRow, next_group: Option<u64>) {
+        let successor = link_value(last) as u64;
+        if next_group != Some(successor) {
+            self.exit_at(successor, ExitReason::FaultMissingRow);
+        }
     }
 
     /// Static branch and jump targets without a compiled group fault when
@@ -213,8 +293,16 @@ impl Emitter {
     pub(super) fn emit_stubs(&mut self) -> Stubs {
         dynasm!(self.ops
             ; .arch x64
+            // A pause stub arrives with its group's address in rax.
+            ; ->pause:
+            ; mov QWORD [r12 + OFF_PC], rax
+            ; mov QWORD [r12 + OFF_EXIT], ExitReason::Paused as u64 as i32
+            ; jmp ->exit
             ; ->obs_overflow:
             ; mov QWORD [r12 + OFF_EXIT], ExitReason::FaultObservationOverflow as u64 as i32
+            ; jmp ->exit
+            ; ->seed_overflow:
+            ; mov QWORD [r12 + OFF_EXIT], ExitReason::FaultSeedLog as u64 as i32
             ; jmp ->exit
         );
         let bad_jump = self.ops.offset();
@@ -225,7 +313,22 @@ impl Emitter {
             ; mov QWORD [r12 + OFF_EXIT], ExitReason::FaultBadJumpTarget as u64 as i32
             ; ->exit:
             ; mov QWORD [r12 + OFF_TRACE_LEN], r14
-            ; add rsp, 8
+        );
+        if self.frame_is_padded() {
+            dynasm!(self.ops ; .arch x64 ; add rsp, 8);
+        }
+        if self.pausable {
+            dynasm!(self.ops ; .arch x64 ; pop rbp);
+        }
+        if self.mode.uses_seed_log() {
+            dynasm!(self.ops
+                ; .arch x64
+                ; mov QWORD [r12 + OFF_SEED_CURSOR], rbx
+                ; pop rbx
+            );
+        }
+        dynasm!(self.ops
+            ; .arch x64
             ; pop r15
             ; pop r14
             ; pop r13
@@ -300,14 +403,21 @@ enum Cc {
 }
 
 impl DynasmEmitter {
+    /// A halt row writes its link and ends the run at its own address.
+    fn emit_halt(e: &mut Emitter, row: &JoltInstructionRow, reason: ExitReason) {
+        e.load_imm(RAX, link_value(row));
+        e.store_rd(RAX, row.operands.rd);
+        e.exit_at(row.address as u64, reason);
+    }
+
     fn emit_branch(e: &mut Emitter, row: &JoltInstructionRow, cc: Cc) {
         let address = row.address as u64;
         let target = (row.address as i64).wrapping_add(row.operands.imm as i64) as u64;
         e.load_reg(RAX, row.operands.rs1);
         e.cmp_reg_operand(RAX, row.operands.rs2);
         if target == address {
-            // Taken branch to itself terminates (PC-stall). Invert: skip the
-            // terminal sequence when not taken.
+            // A taken branch to itself is a PC stall. Invert: skip the stall
+            // exit when not taken.
             match cc {
                 Cc::Eq => dynasm!(e.ops ; .arch x64 ; jne >fall),
                 Cc::Ne => dynasm!(e.ops ; .arch x64 ; je >fall),
@@ -316,7 +426,7 @@ impl DynasmEmitter {
                 Cc::LtUnsigned => dynasm!(e.ops ; .arch x64 ; jae >fall),
                 Cc::GeUnsigned => dynasm!(e.ops ; .arch x64 ; jb >fall),
             }
-            e.terminal(address);
+            e.exit_at(address, ExitReason::Stalled);
             dynasm!(e.ops ; .arch x64 ; fall:);
         } else {
             let label = e.label_for(target);
@@ -369,8 +479,9 @@ impl FloorAlignment {
 }
 
 impl DynasmEmitter {
-    /// `Ld`: fast path hits the RAM plane; device/unaligned/OOB funnel to the
-    /// slow helper. Clobbers rax/rcx/rdx (+ helper scratch on the cold path).
+    /// `Ld`: fast path hits the RAM plane below its high-water mark; device,
+    /// I/O-gap, unaligned and higher RAM addresses funnel to the slow helper.
+    /// Clobbers rax/rcx/rdx (+ helper scratch on the cold path).
     fn emit_load_doubleword(e: &mut Emitter, row: &JoltInstructionRow) {
         // EA = (x[rs1] as u64).wrapping_add(imm as i32 as u64) — exact cast chain.
         let offset = row.operands.imm as i32;
@@ -388,19 +499,25 @@ impl DynasmEmitter {
 
     /// Loads the doubleword at the address in rax into `rd`.
     fn emit_load_at(e: &mut Emitter, row: &JoltInstructionRow) {
-        if e.mode == EmitMode::Record {
+        if e.mode.observes() {
             // The address is 8-aligned on the success path, so it is the
             // doubleword address the reference records.
             e.obs_reload();
             dynasm!(e.ops ; .arch x64 ; mov QWORD [r10 + OBS_RAM_ADDRESS], rax);
+        }
+        if e.mode == EmitMode::Replay {
+            e.seed_take(RAX);
+            e.obs_reload();
+            dynasm!(e.ops ; .arch x64 ; mov QWORD [r10 + OBS_RAM_PRE], rax);
+            e.store_rd(RAX, row.operands.rd);
+            return;
         }
         dynasm!(e.ops
             ; .arch x64
             ; mov rcx, rax
             ; mov rdx, QWORD RAM_START as i64
             ; sub rcx, rdx
-            ; mov rdx, QWORD [r12 + OFF_MEM_SIZE]
-            ; sub rdx, 7
+            ; mov rdx, QWORD [r12 + OFF_HIGH_WATER]
             ; cmp rcx, rdx
             ; jae >slow
             ; test al, 7
@@ -412,6 +529,9 @@ impl DynasmEmitter {
         );
         e.call_helper(helpers::slow_load_doubleword as *const () as usize);
         dynasm!(e.ops ; .arch x64 ; done:);
+        if e.mode == EmitMode::Seed {
+            e.seed_append(RAX);
+        }
         if e.mode == EmitMode::Record {
             // The reference records the whole doubleword read, whichever path
             // produced it.
@@ -439,10 +559,11 @@ impl DynasmEmitter {
     /// Stores `rs2` to the doubleword at the address in rax.
     fn emit_store_at(e: &mut Emitter, row: &JoltInstructionRow) {
         e.load_reg(RDX, row.operands.rs2);
-        if e.mode == EmitMode::Record {
+        if e.mode.observes() {
             // The reference records the doubleword address and the stored
             // value; the pre-value is captured on whichever path performs the
-            // write (fast path below, helper for the device region).
+            // write (the fast path below, or the slow or protected-word
+            // helper).
             e.obs_reload();
             dynasm!(e.ops
                 ; .arch x64
@@ -450,25 +571,44 @@ impl DynasmEmitter {
                 ; mov QWORD [r10 + OBS_RAM_POST], rdx
             );
         }
+        if e.mode == EmitMode::Replay {
+            e.seed_take(R8);
+            dynasm!(e.ops ; .arch x64 ; mov QWORD [r10 + OBS_RAM_PRE], r8);
+            return;
+        }
         dynasm!(e.ops
             ; .arch x64
             ; mov rcx, rax
             ; mov rsi, QWORD RAM_START as i64
             ; sub rcx, rsi
-            ; mov rsi, QWORD [r12 + OFF_MEM_SIZE]
-            ; sub rsi, 7
+            ; mov rsi, QWORD [r12 + OFF_HIGH_WATER]
             ; cmp rcx, rsi
             ; jae >slow
             ; test al, 7
             ; jnz >slow
-            // Stack canary: plane offsets in [canary_offset, canary_offset +
-            // STACK_CANARY_SIZE) are a stack overflow. One unsigned compare
-            // covers both ends of the range; the helper reports the fault.
+            // Protect every overlapping doubleword even when the program size
+            // leaves the canary byte range unaligned.
             ; mov rsi, rcx
+            ; add rsi, 7
             ; sub rsi, QWORD [r12 + OFF_CANARY_OFFSET]
-            ; cmp rsi, STACK_CANARY_SIZE as i32
-            ; jb >slow
+            ; cmp rsi, (STACK_CANARY_SIZE + 7) as i32
+            ; jb >protected_word
         );
+        // The code region compiles to one two-bound comparison in the existing
+        // store path; only a protected-word hit calls Rust.
+        if !e.code_region.is_empty() {
+            let length = (e.code_region.len() as u64 * 8) as i64;
+            let start = (e.code_region.start as u64 * 8) as i64;
+            dynasm!(e.ops
+                ; .arch x64
+                ; mov rsi, rcx
+                ; mov r8, QWORD start
+                ; sub rsi, r8
+                ; mov r8, QWORD length
+                ; cmp rsi, r8
+                ; jb >protected_word
+            );
+        }
         if e.mode == EmitMode::Record {
             e.obs_reload();
             dynasm!(e.ops
@@ -476,6 +616,10 @@ impl DynasmEmitter {
                 ; mov r8, QWORD [r13 + rcx]
                 ; mov QWORD [r10 + OBS_RAM_PRE], r8
             );
+        }
+        if e.mode == EmitMode::Seed {
+            dynasm!(e.ops ; .arch x64 ; mov r8, QWORD [r13 + rcx]);
+            e.seed_append(R8);
         }
         dynasm!(e.ops
             ; .arch x64
@@ -486,6 +630,19 @@ impl DynasmEmitter {
             // value already in rdx (helper arg 3)
         );
         e.call_helper(helpers::slow_store_doubleword as *const () as usize);
+        if e.mode == EmitMode::Seed {
+            e.seed_append(RAX);
+        }
+        dynasm!(e.ops
+            ; .arch x64
+            ; jmp >done
+            ; protected_word:
+            ; mov rsi, rax
+        );
+        e.call_helper(helpers::protected_store_doubleword as *const () as usize);
+        if e.mode == EmitMode::Seed {
+            e.seed_append(RAX);
+        }
         dynasm!(e.ops ; .arch x64 ; done:);
     }
 
@@ -548,11 +705,14 @@ impl DynasmEmitter {
 
 impl Emitter {
     pub(super) fn emit_advice_compute(&mut self, job_index: usize) {
+        if self.mode == EmitMode::Replay {
+            return;
+        }
         dynasm!(self.ops ; .arch x64 ; mov rsi, job_index as i32);
         self.call_helper(helpers::advice_compute as *const () as usize);
     }
 
-    /// Record mode: load the observation cursor into r10 and bounds-check it.
+    /// Observing bodies: load the observation cursor into r10 and bounds-check it.
     /// Kept live only within one row's emission (helper calls clobber r10).
     fn obs_open(&mut self, row_index: usize) {
         dynasm!(self.ops
@@ -605,7 +765,7 @@ impl Emitter {
         }
     }
 
-    /// Record mode: store a statically known rd post-value (control-flow rows
+    /// Observing bodies: store a statically known rd post-value (control-flow rows
     /// write their observation before transferring, so their post-value must be
     /// known without executing the template; for Jal/Jalr it is the link).
     fn obs_rd_post_static(&mut self, row: &JoltInstructionRow, value: i64) {
@@ -652,13 +812,33 @@ impl DynasmEmitter {
             return Ok(EmitOutcome::Unsupported);
         }
 
+        // Field-inline rows need the interpreter's field unit; this backend
+        // deliberately does not implement them. Decline before the row prelude
+        // or observations so another emitter can safely handle them.
+        #[cfg(feature = "field-inline")]
+        if matches!(
+            row.instruction_kind,
+            K::FieldAdd(_)
+                | K::FieldSub(_)
+                | K::FieldMul(_)
+                | K::FieldInv(_)
+                | K::FieldAssertEq(_)
+                | K::FieldLoadAccumulateFromRegister(_)
+                | K::FieldAssertZero(_)
+                | K::FieldLoadImm(_)
+                | K::FieldLoadAccumulateFromMemory(_)
+                | K::FieldAdviceLimb(_)
+        ) {
+            return Ok(EmitOutcome::Unsupported);
+        }
+
         dynasm!(e.ops ; .arch x64 ; inc r14);
 
-        // Record mode brackets each row's template with value capture. Rows that
-        // transfer control never reach code emitted after their template, so
-        // theirs is written up front: branches have no destination, and Jal/Jalr
-        // post-values are the statically known link.
-        let record = e.mode == EmitMode::Record;
+        // Observing bodies bracket each row's template with value capture. Rows
+        // that transfer control never reach code emitted after their template,
+        // so theirs is written up front: branches have no destination, and
+        // Jal/Jalr post-values are the statically known link.
+        let observes = e.mode.observes();
         let transfers_control = matches!(
             row.instruction_kind,
             K::Beq(_)
@@ -669,13 +849,15 @@ impl DynasmEmitter {
                 | K::BgeU(_)
                 | K::Jal(_)
                 | K::Jalr(_)
+                | K::Success(_)
+                | K::Panic(_)
         );
-        if record {
+        if observes {
             e.obs_open(e.row_index);
             e.obs_registers_pre(row);
             if transfers_control {
                 let link = match row.instruction_kind {
-                    K::Jal(_) | K::Jalr(_) => link_value(row),
+                    K::Jal(_) | K::Jalr(_) | K::Success(_) | K::Panic(_) => link_value(row),
                     _ => 0,
                 };
                 e.obs_rd_post_static(row, link);
@@ -945,7 +1127,7 @@ impl DynasmEmitter {
                 e.store_rd(RAX, row.operands.rd);
                 let target = (row.address as i64).wrapping_add(row.operands.imm as i64) as u64;
                 if target == row.address as u64 {
-                    e.terminal(target);
+                    e.exit_at(target, ExitReason::Stalled);
                 } else {
                     let label = e.label_for(target);
                     dynasm!(e.ops ; .arch x64 ; jmp =>label);
@@ -961,11 +1143,13 @@ impl DynasmEmitter {
                 e.store_rd(RCX, row.operands.rd);
                 if row.self_jump_repeats() {
                     dynasm!(e.ops ; .arch x64 ; mov rcx, QWORD row.address as i64 ; cmp rax, rcx ; jne >go);
-                    e.terminal(row.address as u64);
+                    e.exit_at(row.address as u64, ExitReason::Stalled);
                     dynasm!(e.ops ; .arch x64 ; go:);
                 }
                 e.dispatch();
             }
+            K::Success(_) => Self::emit_halt(e, row, ExitReason::HaltedSuccess),
+            K::Panic(_) => Self::emit_halt(e, row, ExitReason::HaltedPanic),
 
             K::Ld(_) => Self::emit_load_doubleword(e, row),
             K::Sd(_) => Self::emit_store_doubleword(e, row),
@@ -1064,6 +1248,8 @@ impl DynasmEmitter {
             K::VirtualXorRot24(_) => Self::emit_xor_rot(e, row, 24),
             K::VirtualXorRot16(_) => Self::emit_xor_rot(e, row, 16),
             K::VirtualXorRot63(_) => Self::emit_xor_rot(e, row, 63),
+            K::VirtualXorRot2(_) => Self::emit_xor_rot(e, row, 2),
+            K::VirtualXorRot61(_) => Self::emit_xor_rot(e, row, 61),
             K::VirtualXorRotW16(_) => Self::emit_xor_rotw(e, row, 16),
             K::VirtualXorRotW12(_) => Self::emit_xor_rotw(e, row, 12),
             K::VirtualXorRotW8(_) => Self::emit_xor_rotw(e, row, 8),
@@ -1157,9 +1343,16 @@ impl DynasmEmitter {
             K::VirtualAdviceLoad(_) => {
                 // num_bytes is a static row immediate (1, 2, 4 or 8); the helper
                 // errors on tape exhaustion (interpreter panics there).
-                let num_bytes = (row.operands.imm as u64) as i32;
-                dynasm!(e.ops ; .arch x64 ; mov rsi, num_bytes);
-                e.call_helper(helpers::advice_read as *const () as usize);
+                if e.mode == EmitMode::Replay {
+                    e.seed_take(RAX);
+                } else {
+                    let num_bytes = (row.operands.imm as u64) as i32;
+                    dynasm!(e.ops ; .arch x64 ; mov rsi, num_bytes);
+                    e.call_helper(helpers::advice_read as *const () as usize);
+                    if e.mode == EmitMode::Seed {
+                        e.seed_append(RAX);
+                    }
+                }
                 e.store_rd(RAX, row.operands.rd);
             }
             K::VirtualAdvice(_) => {
@@ -1180,22 +1373,47 @@ impl DynasmEmitter {
                     ));
                 }
                 e.advice_slot += 1;
-                dynasm!(e.ops ; .arch x64 ; mov rax, QWORD [r12 + advice_slot_offset(slot)]);
+                if e.mode == EmitMode::Replay {
+                    e.seed_take(RAX);
+                } else {
+                    dynasm!(e.ops ; .arch x64 ; mov rax, QWORD [r12 + advice_slot_offset(slot)]);
+                    if e.mode == EmitMode::Seed {
+                        e.seed_append(RAX);
+                    }
+                }
                 e.store_rd(RAX, row.operands.rd);
             }
 
             K::Fence(_) => {}
 
             K::VirtualHostIO(_) => {
-                e.call_helper(helpers::host_io as *const () as usize);
+                // A host call writes no register and has no RAM-access row;
+                // what it appends to the tape reaches later rows only through
+                // `VirtualAdviceLoad`, which replay answers from the log.
+                if e.mode != EmitMode::Replay {
+                    e.call_helper(helpers::host_io as *const () as usize);
+                }
             }
 
             // Every other final kind is implemented above; `Noop` never appears
             // in executable bytecode and was declined before any emission (the
             // early return above), so this arm only completes the match.
             K::Noop(_) => return Ok(EmitOutcome::Unsupported),
+            // Declined before any emission above. Keep these variants explicit
+            // so new instruction kinds still require an emitter decision.
+            #[cfg(feature = "field-inline")]
+            K::FieldAdd(_)
+            | K::FieldSub(_)
+            | K::FieldMul(_)
+            | K::FieldInv(_)
+            | K::FieldAssertEq(_)
+            | K::FieldLoadAccumulateFromRegister(_)
+            | K::FieldAssertZero(_)
+            | K::FieldLoadImm(_)
+            | K::FieldLoadAccumulateFromMemory(_)
+            | K::FieldAdviceLimb(_) => return Ok(EmitOutcome::Unsupported),
         }
-        if record && !transfers_control {
+        if observes && !transfers_control {
             e.obs_rd_post(row);
             e.obs_close();
         }

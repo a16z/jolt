@@ -1,5 +1,6 @@
 use akita_params::PolynomialGroupLayout;
 use jolt_claims::protocols::jolt::lattice::increments::FusedIncLayout;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use jolt_akita::{
@@ -11,7 +12,7 @@ use jolt_claims::protocols::field_inline::lattice::FieldIncLayout;
 use jolt_claims::protocols::jolt::lattice::{advice_packing_plan, committed_program_packing_plan};
 use jolt_claims::protocols::jolt::{JoltAdviceKind, TracePolynomialOrder};
 use jolt_crypto::NoVectorCommitment;
-use jolt_openings::{CommitmentScheme, TransparentObjectSetup};
+use jolt_openings::{CommitmentScheme, OpeningsError, TransparentObjectSetup};
 use jolt_program::preprocess::{compute_max_ram_k, compute_min_ram_k, JoltProgramPreprocessing};
 use jolt_verifier::config::MIN_PADDED_TRACE_LENGTH;
 use jolt_verifier::{
@@ -65,11 +66,9 @@ pub fn preprocess_full_with_advice(
     })
 }
 
-/// Prover preprocessing for `config` under an existing full-program verifier
-/// preprocessing, built by [`preprocess_full_with_advice`] with the same
-/// schedule artifacts and advice flags. Only the prover setup for `config`'s
-/// shape is built; the verifier preprocessing, which already admits every
-/// shape, is reused as is.
+/// Build the prover setup for `config` under an existing full-program verifier
+/// key. Use the same schedule artifacts and advice flags that
+/// [`preprocess_full_with_advice`] used to build the key.
 pub fn preprocess_full_for_verifier(
     schedule_artifacts: &Arc<AkitaScheduleArtifacts>,
     verifier: &AkitaVerifierPreprocessing,
@@ -131,20 +130,12 @@ fn grouped_setup(
     )
 }
 
-/// One verifier setup for every trace shape the verifier admits for this
-/// program ([`AkitaProverSetup::merge_and_adopt_verifier_setups`]), paired with `setup`'s
-/// prover setup bound to it. `setup` is the configured shape's own setup. The verifier accepts every power-of-two trace length in
-/// `[MIN_PADDED_TRACE_LENGTH, max_padded_trace_length]` and every power-of-two
-/// RAM domain in `[compute_min_ram_k, compute_max_ram_k]`; the result does not
-/// depend on `config`'s dimensions, so one verifier key accepts every proof
-/// this preprocessing can produce, and a verifier never commits to a setup
-/// prefix. Each shape's setup holds only its own catalog rows, so the merged
-/// key holds one row set per admissible shape and its setup-prefix
-/// commitments cover only the dimensions those rows select.
+/// Bind the configured prover to one key for all trace and RAM domains the
+/// program and catalog admit. Reuse the configured shape's prefix commitments
+/// and defer the others until the merge can use the prover's expanded matrix.
 ///
-/// Each shape takes the default one-hot policy for its trace length, unless
-/// `config` overrides that policy, which then applies to every shape. Shapes
-/// the schedule catalog does not admit cannot be proven and are skipped.
+/// Apply a one-hot override to every trace length. Otherwise, each trace
+/// length uses its default one-hot policy.
 pub(crate) fn admissible_setup(
     (mut prover_setup, verifier_setup): (AkitaProverSetup, AkitaVerifierSetup),
     schedule_artifacts: &Arc<AkitaScheduleArtifacts>,
@@ -179,7 +170,7 @@ pub(crate) fn admissible_setup(
             })
             .map_err(|error| invalid(error.to_string()))
     };
-    let mut seen = std::collections::HashSet::from([shape_key(config)?]);
+    let mut seen = HashSet::from([shape_key(config)?]);
     let mut setups = vec![verifier_setup];
     let powers_of_two = |min: usize, max: usize| {
         std::iter::successors(Some(min), |n: &usize| n.checked_mul(2))
@@ -200,20 +191,20 @@ pub(crate) fn admissible_setup(
             if !seen.insert(shape_key(&shape)?) {
                 continue;
             }
-            match grouped_setup_params(
+            let params = grouped_setup_params(
                 schedule_artifacts,
                 program,
                 &shape,
                 untrusted_advice,
                 trusted_advice,
                 direct_program_physical_vars,
-            )
-            .and_then(|params| Ok(AkitaScheme::verifier_setup_from_params(&params)?))
-            {
+            )?;
+            match AkitaScheme::verifier_setup_shape(&params) {
                 Ok(setup) => setups.push(setup),
-                Err(error) => {
+                Err(OpeningsError::InvalidSetup(error)) => {
                     tracing::debug!(trace_length, ram_k, %error, "skipping inadmissible shape");
                 }
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -301,7 +292,7 @@ pub fn preprocess_committed_with_advice(
         program
             .metadata()
             .ok_or_else(|| PreprocessingError::InvalidCommittedProgram {
-                reason: "entry address is absent from bytecode preprocessing".to_owned(),
+                reason: "bytecode preprocessing has no valid code region".to_owned(),
             })?;
     let trace_order = config.trace_polynomial_order;
     let plan = committed_program_packing_plan(
@@ -404,4 +395,55 @@ fn validate_trace_order(config: &ProverConfig) -> Result<(), PreprocessingError>
         });
     }
     Ok(())
+}
+
+#[cfg(all(test, not(feature = "field-inline")))]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use common::jolt_device::MemoryLayout;
+    use jolt_akita::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme};
+    use jolt_openings::OpeningsError;
+    use jolt_program::execution::ExecutionDimensions;
+    use jolt_program::preprocess::JoltProgramPreprocessing;
+    use jolt_riscv::RV64IMAC_JOLT;
+
+    use super::grouped_setup_params;
+    use crate::ProverConfig;
+
+    /// The profile's budgeted setup: production grouped parameters always
+    /// carry the bounded-dense increment group, which the limit prices
+    /// instead of rejecting the shape.
+    #[test]
+    fn matrix_byte_limit_prices_the_production_grouped_setup() {
+        let program = JoltProgramPreprocessing::new(
+            Vec::new(),
+            Vec::new(),
+            MemoryLayout::default(),
+            0,
+            1 << 12,
+            RV64IMAC_JOLT,
+        )
+        .unwrap();
+        let config = ProverConfig::derive_from_dimensions::<AkitaField>(
+            ExecutionDimensions {
+                trace_length: 1,
+                ends_in_halt: true,
+                ..Default::default()
+            },
+            &program.memory_layout,
+            program.ram.min_bytecode_address,
+            program.ram.bytecode_words.len(),
+            program.max_padded_trace_length,
+        )
+        .unwrap();
+        let artifacts =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        let params =
+            grouped_setup_params(&artifacts, &program, &config, false, false, &[]).unwrap();
+        assert!(matches!(
+            AkitaScheme::setup_with_matrix_byte_limit(params.clone(), 0),
+            Err(OpeningsError::SetupExceedsBudget { limit: 0, .. })
+        ));
+        let _ = AkitaScheme::setup_with_matrix_byte_limit(params, usize::MAX).unwrap();
+    }
 }

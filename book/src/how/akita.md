@@ -1,20 +1,20 @@
 # Akita
 
-Akita is Jolt's lattice-based [polynomial commitment](./appendix/pcs.md) backend. Jolt integrates the [Akita PCS](https://github.com/LayerZero-Labs/akita) through the `jolt-akita` crate. It is an alternative to the elliptic-curve [Dory](./dory.md) backend and uses native trace column batching and grouped openings.
+Akita is Jolt's lattice-based [polynomial commitment](./appendix/pcs.md) backend. Jolt integrates the [Akita PCS](https://github.com/LayerZero-Labs/akita) through `jolt-akita` for proving and `jolt-akita-verifier` for verification. It is an alternative to the elliptic-curve [Dory](./dory.md) backend and uses native trace column batching and grouped openings.
 
 The `akita` Cargo feature selects this protocol at compile time. The current implementation supports clear proofs, including trusted and untrusted advice and committed programs. It does **not** support zero knowledge: `akita` and `zk` are mutually exclusive, and enabling both produces a compile error. [BlindFold](./blindfold.md) currently applies to the Dory backend.
 
 ## Field and witness representation
 
-Jolt's Akita path uses `AkitaField`, the upstream `fp128` configuration's alias for `jolt_field::Prime128OffsetA7F7`. Its modulus is
+Jolt's Akita path uses `AkitaField`, the upstream `fp128` configuration's alias for `jolt_field::Prime128Offset6A23801F`. Its modulus is
 
 $$
-p = 2^{128} - 2^{32} + 22537.
+p = 2^{128} - 1780711455.
 $$
 
 The RISC-V execution model and sumcheck-based approach remain shared with Dory, but the commitment layout changes. Akita does not provide the additive commitment homomorphism used by Dory's [random-linear-combination opening](./optimizations/batched-openings.md). Jolt instead commits the trace's one-hot columns as distinct polynomials in one native commitment group, called `OneHotTrace`.
 
-This object contains the instruction, bytecode, and RAM address columns, together with balanced-digit increment columns and a signed carry. The increment columns encode a fused increment value derived by the sumcheck relations; Akita does not separately commit the `RdInc` and `RamInc` polynomials used by Dory. Production Akita traces use four-bit address chunks (K=16). Eight-bit chunks (K=256) are supported by the shipped catalogs only for explicit fixture and benchmark shapes listed in the [schedule policy](../../../crates/jolt-akita/schedules/README.md). Other K=256 shapes require a deployment-owned catalog containing the exact shape. The prover supplies selected row indices to Akita's native one-hot commitment path.
+This object contains the instruction, bytecode, and RAM address columns. Akita commits the fused register and RAM increments in a separate dense group. Production Akita traces use four-bit address chunks (K=16). Eight-bit chunks (K=256) are supported by the shipped catalogs only for explicit fixture and benchmark shapes listed in the [schedule policy](../../../crates/jolt-akita/schedules/README.md). Other K=256 shapes require a deployment-owned catalog containing the exact shape. The prover supplies selected row indices to Akita's native one-hot commitment path.
 
 Advice and committed-program data have their own commitments. Trusted and untrusted advice use dense word polynomials. In committed-program mode, the whole bytecode and the initial program image are committed as bounded dense objects and opened directly. These objects are separate from `OneHotTrace` because they have their own sizes, layouts, and commitment lifetimes.
 
@@ -38,11 +38,14 @@ in the last owner. When the schedule reduces the chunk count, it merges owners.
 This behavior is provided by
 [Akita #175](https://github.com/LayerZero-Labs/akita/pull/175).
 
-The canonical layout checks column order and dimensions. Commitments, their
-polynomial counts, group points, and ordered evaluations are bound to the
-transcript before Akita derives batching challenges. The streaming witness
-uses a `u64` mask to distinguish selected address zero from an empty row, so
-the layout rejects more than 64 trace columns.
+The canonical layout checks column order and dimensions. Akita runs inside
+Jolt's Fiat-Shamir transcript: its messages go into Jolt's proof bytes and its
+challenges come from Jolt's sponge. At stage 0, Jolt absorbs each commitment's
+metadata and its committed rows. Before deriving batching challenges, Akita
+absorbs an instance descriptor, each group's opening point, and the ordered
+evaluations. The streaming witness uses a `u64` mask to distinguish selected
+address zero from an empty row, so the layout rejects more than 64 trace
+columns.
 
 At stage 8, the trace group joins the advice and committed-program groups in
 one native Akita opening proof. Each group can have its own evaluation point
@@ -50,8 +53,10 @@ and shape. The canonical order is:
 
 1. Untrusted advice, when present.
 2. Trusted advice, when present.
-3. One whole-bytecode object (`ProgramBytecode`), followed by the initial program image, in committed-program mode.
-4. `OneHotTrace`.
+3. Field-register increments (`FieldInc`) with `field-inline`.
+4. One whole-bytecode object (`ProgramBytecode`), followed by the initial program image, in committed-program mode.
+5. Fused register and RAM increments (`FusedInc`).
+6. `OneHotTrace`.
 
 The bytecode group has `9 + log2(padded_bytecode_rows)` logical variables and a physical arity of at least 14, independent of the trace size. Each native group keeps its own opening point, so a short execution does not require splitting bytecode. Dory also commits one whole-bytecode table and embeds its balanced matrix into the joint opening grid. This is separate from Akita response chunk profiles and the address-bit chunks of `BytecodeRa`. Dory has no bytecode-table partitioning parameter: when the bytecode matrix exceeds the trace grid, it enlarges the joint opening grid and can increase proving time and memory.
 
@@ -59,25 +64,43 @@ The verifier derives the expected layouts and roles from preprocessing and proto
 
 ## Setup and protocol selection
 
-Akita uses transparent setup. Jolt supplies versioned schedule catalogs as `.aks` artifacts under `crates/jolt-akita/schedules/`. Preprocessing provisions the grouped schedules needed by the program and advice configuration; the resulting verifier setup carries the catalog used during verification. The proof selects a schedule by digest from that catalog rather than supplying new schedule parameters.
+Akita uses transparent setup. Jolt ships versioned schedule catalogs as
+`.aks` artifacts under `crates/jolt-akita/schedules/`. For a fixed program,
+catalog bundle, chunk profile, one-hot policy and advice configuration, one
+verifier key covers every trace and RAM shape that both the program and
+catalogs admit. Several RAM sizes can give the same trace shape.
 
-One verifier preprocessing serves every execution of a program. The verifier accepts every power-of-two trace length up to the program's `max_trace_length` and every power-of-two RAM domain its memory layout allows, and each such pair fixes a different one-hot trace shape. Preprocessing therefore provisions every admissible shape into one catalog, which holds only the rows those shapes can select, and records each shape's dimensions and layout digest; the verifier selects the shape the proof's trace commitment declares. The prover binds the same catalog, so the verifier preprocessing does not depend on the execution it was built from.
+Preprocessing combines the schedule rows for those shapes into one catalog.
+It reuses existing prefix commitments and computes missing ones from the
+prover's expanded matrix or the public seed. The verifier key stores the
+result in `AkitaVerifierSetup::setup_prefixes`. A prover can reuse a full
+program's key with `preprocess_full_for_verifier`.
 
-The workspace pins Akita to `f594bfc0d812a9a1fba62f15b51885bd19e83a3d`.
+Constructing or deserializing `JoltVerifierPreprocessing` prepares the backend
+through `VerifierCommitmentScheme::prepare_verifier_setup`. Applications that
+deserialize a bare `AkitaVerifierSetup` call `prepare()` themselves. Recursion
+guests that receive detached payloads finish loading the key by attaching
+the authenticated bodies. Verification rejects an unprepared key.
+
+Stage 8 derives the trace dimensions and layout digest from the proof's
+validated configuration and selects the corresponding view of the key.
+The proof selects a schedule row by digest from the key's catalog.
+The verifier checks the commitment against the view and the selected row
+against every group's opening layout. All views share the
+prepared backend. Verification requires no matrix expansion or prefix
+commitment.
+
+The workspace pins Akita to one Git revision, the `rev` of the `akita-*`
+entries under `[workspace.dependencies]` in the root `Cargo.toml`.
 Jolt delegates to Akita's adaptive ring-dimension schedule configuration
-and uses the CPU backend for every fold. Preprocessing computes the
-setup-prefix commitments every admitted shape needs and stores them in the
-verifier preprocessing. Loading it (constructing or deserializing
-`JoltVerifierPreprocessing`) derives only the public matrix prefix needed for
-verification; verification itself derives nothing and rejects a setup that was
-not prepared at load.
+and uses the CPU backend for every fold.
 The default K=16 catalog covers traces through `2^31` cycles.
 
 Akita's planner admits a Module-SIS instance only when its ADPS16 quantum
 Core-SVP estimate is at least 169 bits, the cost of the ML-DSA-65 forgery
 attack (NIST security category 3). Fiat-Shamir grinding and the challenge
 spaces separately target 128 bits. Akita's
-[policy spec](https://github.com/LayerZero-Labs/akita/blob/f594bfc0d812a9a1fba62f15b51885bd19e83a3d/specs/sis-nist-level3-policy.md)
+[policy spec](https://github.com/LayerZero-Labs/akita/blob/d50f700fb1a292395a717cef0e6f437c7ce2cdb1/specs/sis-nist-level3-policy.md)
 states both targets and their evidence.
 
 `ProverConfig::derive_from_dimensions` selects the single-chunk geometry
@@ -94,9 +117,9 @@ named `jolt-fp128-onehot-k<K>-w<chunks>r<levels>.aks`; an unsuffixed filename de
 and distribute their own production coverage.
 
 The same upstream verifier consumes the selected catalog and geometry embedded
-in public verifier preprocessing. Every one-hot setup binds both
-`akita_chunk_profile` (chunks) and `akita_chunked_levels` (levels) into the
-transcript. Verification does not read source catalog files.
+in public verifier preprocessing. Akita's instance descriptor binds the selected
+schedule, so a one-hot opening binds both its chunk count and its chunked
+level count. Verification does not read source catalog files.
 
 Both prover and verifier must be built for the same protocol. The `akita` feature selects native grouped commitments and little-endian scalar challenges. A compiled verifier accepts only its selected protocol configuration and rejects a mismatching proof. Dory and Akita proofs therefore require matching preprocessing and verifier builds.
 
@@ -104,7 +127,8 @@ Both prover and verifier must be built for the same protocol. The `akita` featur
 
 The main implementation paths are:
 
-- `crates/jolt-akita/`: PCS adapter, native one-hot commitments, grouped openings, and schedule catalogs.
+- `crates/jolt-akita/` implements native one-hot commitments, grouped proving and catalog merging.
+- `crates/jolt-akita-verifier/` implements key preparation, shape selection and opening verification.
 - `crates/jolt-claims/src/protocols/jolt/lattice/`: canonical layouts and Akita-specific sumcheck relations.
 - `crates/jolt-openings/src/schemes.rs`: native group claims and metadata checks.
 - `crates/jolt-openings/src/prefix.rs`: zero-prefix embeddings for auxiliary objects.

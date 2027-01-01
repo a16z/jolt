@@ -45,7 +45,19 @@ pr-seconds = 60
 daily-seconds = 1500
 weekly-seconds = 2700
 
+[package.metadata.jolt-fuzz.targets.bls12_381_glv_differential]
+focus = "correctness"
+cargo-features = ["bls12-381"]
+pr-seconds = 30
+daily-seconds = 600
+weekly-seconds = 1500
+
 [dependencies]
+ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", optional = true, default-features = false, features = [
+  "curve",
+] }
+ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", optional = true, default-features = false }
+ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", optional = true, default-features = false }
 libfuzzer-sys = "0.4"
 jolt-crypto = { path = ".." }
 jolt-field = { path = "../../jolt-field" }
@@ -78,6 +90,22 @@ bench = false
 [[bin]]
 name = "pedersen_commit"
 path = "fuzz_targets/pedersen_commit.rs"
+test = false
+doc = false
+bench = false
+
+[features]
+bls12-381 = [
+  "jolt-crypto/bls12-381",
+  "dep:ark-bls12-381",
+  "dep:ark-ec",
+  "dep:ark-ff",
+]
+
+[[bin]]
+name = "bls12_381_glv_differential"
+path = "fuzz_targets/bls12_381_glv_differential.rs"
+required-features = ["bls12-381"]
 test = false
 doc = false
 bench = false

@@ -19,13 +19,28 @@ workspace = true
 # Keccak is the stock sponge; Blake2b and Poseidon are opt-in.
 default = ["transcript-keccak"]
 # The prover's proof-of-work nonce search. It copies the sponge state, which
-# spongefish 0.8.0 exposes only under `yolocrypto`, so verifier builds leave it
-# off. `yolocrypto` changes visibility only, not the bytes absorbed or squeezed.
+# spongefish 0.8.0 exposes only under `yolocrypto`. Dory verifier builds leave
+# it off. Akita builds always have it: akita-pcs depends on akita-prover, which
+# enables it on this crate through the workspace `[patch]`. `yolocrypto`
+# changes visibility only, not the bytes absorbed or squeezed.
 prover-grinding = ["spongefish/yolocrypto"]
+# OS-seeded prover initialization, and wipe-on-drop of the private SHAKE128
+# sponge it seeds. Verifier consumers leave this disabled.
+prover-entropy = ["spongefish/getrandom", "dep:getrandom_v04", "shake/zeroize"]
+# Private prover coins: `ProverCoins`, `OwnedCoins`, `ProverTranscript::coins`,
+# and `ProverCoins::split` for samplers that cannot borrow the transcript.
+prover-coins = ["prover-entropy", "dep:rand_core", "dep:zeroize"]
 solinas = ["jolt-field/solinas"]
 binary = ["jolt-field/binary"]
 bn254 = ["dep:ark-bn254", "dep:ark-ff", "jolt-field/bn254"]
+bls12-381 = ["jolt-field/bls12-381"]
 transcript-blake2b = ["dep:blake2"]
+# Identical BLAKE2b-512 bytes through the existing RISC-V inline.
+blake2-inline = [
+  "transcript-blake2b",
+  "dep:jolt-inlines-blake2",
+  "jolt-inlines-blake2/digest",
+]
 transcript-keccak = ["spongefish/keccak"]
 transcript-poseidon = ["bn254", "dep:light-poseidon"]
 # Keccak-256 (`0x01` pad) instead of SHA3-256 for every digest a statement or
@@ -35,11 +50,14 @@ keccak256-digests = []
 test-utils = []
 
 [dependencies]
+jolt-inlines-blake2 = { workspace = true, optional = true }
 ark-bn254 = { workspace = true, optional = true }
 ark-ff = { workspace = true, optional = true }
 light-poseidon = { workspace = true, optional = true }
-spongefish = { workspace = true, features = ["getrandom"] }
+spongefish.workspace = true
 shake.workspace = true
+rand_core = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 jolt-field = { path = "../jolt-field", default-features = false, features = [
   "spongefish",
@@ -49,9 +67,15 @@ sha3.workspace = true
 # spongefish seeds the prover's private RNG from getrandom 0.4, which needs
 # an explicit backend on wasm32-unknown-unknown.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom_v04 = { workspace = true, features = ["wasm_js"] }
+getrandom_v04 = { workspace = true, features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
+jolt-transcript = { path = ".", features = ["prover-coins"] }
+# A production field for the unit tests (`claim_domain`), without turning on
+# this crate's own `solinas` feature.
+jolt-field = { path = "../jolt-field", default-features = false, features = [
+  "solinas",
+] }
 criterion = { workspace = true }
 num-bigint = { workspace = true }
 

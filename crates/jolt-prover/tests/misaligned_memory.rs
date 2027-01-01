@@ -28,10 +28,9 @@ mod clear {
     };
     use jolt_claims::protocols::jolt::geometry::spartan::SPARTAN_OUTER_R1CS_INPUTS;
     use jolt_claims::protocols::jolt::JoltPolynomialId;
-    use jolt_crypto::{Bn254G1, Pedersen};
-    use jolt_dory::DoryScheme;
-    use jolt_field::{Fr, Ring};
-    use jolt_prover::{dory, JoltBackend, JoltSharedPreprocessing, ProverConfig, ProverError};
+    use jolt_field::Ring;
+    use jolt_prover::dory::{self, DoryCurveScheme, DoryField, DoryVc};
+    use jolt_prover::{JoltBackend, JoltSharedPreprocessing, ProverConfig, ProverError};
     use jolt_sumcheck::SumcheckError;
     use jolt_transcript::{Keccak, ProverState, VerifierState};
     use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, JoltWitnessOracle, TraceBackend};
@@ -42,12 +41,12 @@ mod clear {
     /// Every eq-conditional R1CS row holds on every cycle.
     fn assert_r1cs_satisfied(witness: &TraceBackend) {
         let tables = SPARTAN_OUTER_R1CS_INPUTS.map(|input| {
-            JoltWitnessOracle::<Fr>::oracle_table(witness, JoltPolynomialId::Virtual(input))
+            JoltWitnessOracle::<DoryField>::oracle_table(witness, JoltPolynomialId::Virtual(input))
                 .expect("R1CS input table")
         });
-        let constraints = rv64_spartan_outer_constraints::<Fr>();
-        let mut z = vec![Fr::from_u64(0); NUM_VARS_PER_CYCLE];
-        z[const_column()] = Fr::from_u64(1);
+        let constraints = rv64_spartan_outer_constraints::<DoryField>();
+        let mut z = vec![DoryField::from_u64(0); NUM_VARS_PER_CYCLE];
+        z[const_column()] = DoryField::from_u64(1);
         for cycle in 0..tables[0].len() {
             for (input, table) in tables.iter().enumerate() {
                 z[input_column(input).expect("R1CS input column")] = table[cycle];
@@ -76,7 +75,7 @@ mod clear {
             "kind {kind}: the trace records no misaligned RAM address",
         );
 
-        let config = ProverConfig::derive_from_dimensions::<Fr>(
+        let config = ProverConfig::derive_from_dimensions::<DoryField>(
             prepared.trace.dimensions,
             &prepared.preprocessing.memory_layout,
             prepared.preprocessing.ram.min_bytecode_address,
@@ -102,7 +101,7 @@ mod clear {
         );
         assert_r1cs_satisfied(&witness);
 
-        match dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+        match dory::prove::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
             JoltBackend::optimized().with_witness(&witness),
             &preprocessing,
             &config,
@@ -122,9 +121,9 @@ mod clear {
             Ok(proof) => {
                 assert!(
                     jolt_verifier::verify::<
-                        Fr,
-                        DoryScheme,
-                        Pedersen<Bn254G1>,
+                        DoryField,
+                        DoryCurveScheme,
+                        DoryVc,
                         VerifierState<'_, Keccak>,
                     >(&preprocessing.verifier, &public_io, &proof, None,)
                     .is_err(),
