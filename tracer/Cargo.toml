@@ -55,7 +55,6 @@ object.workspace = true
 tracing = { workspace = true, features = [
   "attributes",
 ], default-features = false }
-ark-serialize.workspace = true
 derive_more.workspace = true
 serde.workspace = true
 serde_json.workspace = true

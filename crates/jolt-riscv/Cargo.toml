@@ -13,12 +13,11 @@ workspace = true
 
 [features]
 default = ["serialization"]
-serialization = ["dep:ark-serialize", "dep:serde"]
+serialization = ["dep:serde"]
 field-inline = []
 
 [dependencies]
 bytemuck = { workspace = true, optional = true, features = ["derive"] }
-ark-serialize = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }

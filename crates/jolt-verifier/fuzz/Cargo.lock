@@ -281,7 +281,6 @@ name = "common"
 version = "0.2.0"
 dependencies = [
  "allocative 0.4.0",
- "ark-serialize",
  "serde",
  "syn 3.0.10",
 ]
@@ -718,7 +717,6 @@ dependencies = [
 name = "jolt-program"
 version = "0.1.0"
 dependencies = [
- "ark-serialize",
  "common",
  "jolt-riscv",
  "serde",
@@ -738,7 +736,6 @@ dependencies = [
 name = "jolt-riscv"
 version = "0.1.0"
 dependencies = [
- "ark-serialize",
  "serde",
  "strum",
  "thiserror",

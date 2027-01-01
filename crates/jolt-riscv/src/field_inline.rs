@@ -3,12 +3,6 @@
 //! This module names field-inline instructions and their operand roles. It does
 //! not execute field arithmetic or define protocol formulas.
 
-#[cfg(feature = "serialization")]
-use ark_serialize::{
-    CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
-    Write,
-};
-
 use crate::{JoltInstruction, NormalizedOperands, SourceInstruction};
 
 pub use crate::FIELD_REGISTER_LOG_K;
@@ -203,44 +197,10 @@ impl FieldInlineOp {
     }
 }
 
-#[cfg(feature = "serialization")]
-impl CanonicalSerialize for FieldInlineOp {
-    fn serialize_with_mode<W: Write>(
-        &self,
-        mut writer: W,
-        compress: Compress,
-    ) -> Result<(), SerializationError> {
-        self.tag().serialize_with_mode(&mut writer, compress)
-    }
-
-    fn serialized_size(&self, compress: Compress) -> usize {
-        self.tag().serialized_size(compress)
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl CanonicalDeserialize for FieldInlineOp {
-    fn deserialize_with_mode<R: Read>(
-        mut reader: R,
-        compress: Compress,
-        validate: Validate,
-    ) -> Result<Self, SerializationError> {
-        let tag = u8::deserialize_with_mode(&mut reader, compress, validate)?;
-        Self::from_tag(tag).ok_or(SerializationError::InvalidData)
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl Valid for FieldInlineOp {
-    fn check(&self) -> Result<(), SerializationError> {
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "serialization",
-    derive(CanonicalSerialize, serde::Serialize, serde::Deserialize),
+    derive(serde::Serialize, serde::Deserialize),
     serde(try_from = "u8", into = "u8")
 )]
 pub struct FieldRegister(u8);
@@ -270,35 +230,6 @@ impl FieldRegister {
 
     pub const fn index(self) -> u8 {
         self.0
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl Valid for FieldRegister {
-    fn check(&self) -> Result<(), SerializationError> {
-        // Enforce the `FieldRegister::new` bound on the deserialize path. The derived
-        // `Valid` is a no-op for the inner `u8`, which would otherwise admit out-of-range
-        // indices from untrusted bytes.
-        if self.0 < FIELD_REGISTER_COUNT {
-            Ok(())
-        } else {
-            Err(SerializationError::InvalidData)
-        }
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl CanonicalDeserialize for FieldRegister {
-    fn deserialize_with_mode<R: Read>(
-        reader: R,
-        compress: Compress,
-        validate: Validate,
-    ) -> Result<Self, SerializationError> {
-        let value = Self(u8::deserialize_with_mode(reader, compress, validate)?);
-        if let Validate::Yes = validate {
-            value.check()?;
-        }
-        Ok(value)
     }
 }
 
@@ -542,7 +473,6 @@ pub const fn field_inline_operand_shape_for_op(op: FieldInlineOp) -> FieldInline
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress, Validate};
 
     #[test]
     fn serde_register_indices_obey_the_constructor_bound() {
@@ -554,32 +484,6 @@ mod tests {
                 assert_eq!(serde_json::to_string(&register).unwrap(), index.to_string());
             }
         }
-    }
-
-    fn roundtrip(
-        register: FieldRegister,
-        validate: Validate,
-    ) -> Result<FieldRegister, SerializationError> {
-        let mut bytes = Vec::new();
-        register
-            .serialize_with_mode(&mut bytes, Compress::No)
-            .unwrap();
-        FieldRegister::deserialize_with_mode(&bytes[..], Compress::No, validate)
-    }
-
-    #[test]
-    fn field_register_roundtrips_in_range() {
-        let register = FieldRegister(FIELD_REGISTER_COUNT - 1);
-        assert_eq!(roundtrip(register, Validate::Yes).unwrap(), register);
-    }
-
-    #[test]
-    fn field_register_deserialize_rejects_out_of_range() {
-        // The inner field is `pub`, so an out-of-range value can be serialized directly,
-        // bypassing `FieldRegister::new`; the `Valid` check must reject it on the way back.
-        let register = FieldRegister(FIELD_REGISTER_COUNT);
-        assert!(roundtrip(register, Validate::Yes).is_err());
-        assert!(roundtrip(register, Validate::No).is_ok());
     }
 }
 
@@ -640,13 +544,8 @@ mod encoding_tests {
             assert_eq!(FieldInlineOp::from_tag(tag), Some(op));
             #[cfg(feature = "serialization")]
             {
-                let mut bytes = Vec::new();
-                op.serialize_compressed(&mut bytes).unwrap();
-                assert_eq!(bytes, [tag]);
-                assert_eq!(
-                    FieldInlineOp::deserialize_compressed(bytes.as_slice()).unwrap(),
-                    op
-                );
+                let json = serde_json::to_string(&op).unwrap();
+                assert_eq!(serde_json::from_str::<FieldInlineOp>(&json).unwrap(), op);
             }
             let word = match op.funct7() {
                 Some(funct7) => r_type_word(op, funct7),

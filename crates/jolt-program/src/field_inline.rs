@@ -4,8 +4,6 @@
 //! They intentionally avoid importing proving-field types; conversion into a
 //! concrete field belongs to witness generation.
 
-#[cfg(feature = "serialization")]
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use jolt_riscv::{field_inline_operand_shape, FieldInlineOp, FieldRegister, JoltInstructionRow};
 
 /// A field element in canonical little-endian bytes.
@@ -16,12 +14,7 @@ use jolt_riscv::{field_inline_operand_shape, FieldInlineOp, FieldRegister, JoltI
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serialization",
-    derive(
-        CanonicalSerialize,
-        CanonicalDeserialize,
-        serde::Serialize,
-        serde::Deserialize
-    )
+    derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct FieldEncodedValue {
     pub bytes_le: [u8; 32],
