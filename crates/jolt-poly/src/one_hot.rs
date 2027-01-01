@@ -312,7 +312,7 @@ mod tests {
 
         let mut entries = Vec::new();
         <OneHotPolynomial as MultilinearPoly<Fp128>>::for_each_one(&oh, &mut |idx| {
-            entries.push(idx)
+            entries.push(idx);
         });
 
         assert_eq!(entries.len(), 3);
@@ -329,7 +329,7 @@ mod tests {
 
         let mut entries = Vec::new();
         <OneHotPolynomial as MultilinearPoly<Fp128>>::for_each_one(&oh, &mut |idx| {
-            entries.push(idx)
+            entries.push(idx);
         });
 
         assert_eq!(entries, vec![2 * 4, 2, 3 * 4 + 3]);
