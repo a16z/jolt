@@ -396,17 +396,17 @@ pub fn interpolate_to_coeffs<F: Field>(domain_start: i64, values: &[F]) -> Vec<F
 #[expect(clippy::unwrap_used, reason = "tests should fail loudly")]
 mod tests {
     use super::*;
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
     use num_traits::{One, Zero};
 
     #[test]
     fn lagrange_evals_at_node_is_indicator() {
         for i in 0..5u64 {
-            let r = Fr::from_u64(i);
+            let r = Fp128::from_u64(i);
             let evals = lagrange_evals(0, 5, r);
             for (j, &val) in evals.iter().enumerate() {
                 if j == i as usize {
-                    assert_eq!(val, Fr::one(), "L_{j}({i}) should be 1");
+                    assert_eq!(val, Fp128::one(), "L_{j}({i}) should be 1");
                 } else {
                     assert!(val.is_zero(), "L_{j}({i}) should be 0");
                 }
@@ -416,17 +416,17 @@ mod tests {
 
     #[test]
     fn lagrange_evals_symmetric_domain() {
-        let r = Fr::from_u64(7);
+        let r = Fp128::from_u64(7);
         let evals = lagrange_evals(-2, 5, r);
-        let sum: Fr = evals.iter().copied().sum();
-        assert_eq!(sum, Fr::one());
+        let sum: Fp128 = evals.iter().copied().sum();
+        assert_eq!(sum, Fp128::one());
     }
 
     #[test]
     fn lagrange_evals_symmetric_at_node() {
-        let r = Fr::from_i64(-1);
+        let r = Fp128::from_i64(-1);
         let evals = lagrange_evals(-2, 5, r);
-        assert_eq!(evals[1], Fr::one());
+        assert_eq!(evals[1], Fp128::one());
         for (i, &val) in evals.iter().enumerate() {
             if i != 1 {
                 assert!(val.is_zero());
@@ -444,17 +444,17 @@ mod tests {
 
     #[test]
     fn centered_lagrange_helpers_match_centered_domain() {
-        let r = Fr::from_u64(7);
+        let r = Fp128::from_u64(7);
         let evals = centered_lagrange_evals(5, r).unwrap();
 
         assert_eq!(evals, lagrange_evals(-2, 5, r));
         assert_eq!(
-            centered_lagrange_kernel(5, Fr::from_i64(-1), Fr::from_i64(-1)),
-            Ok(Fr::one())
+            centered_lagrange_kernel(5, Fp128::from_i64(-1), Fp128::from_i64(-1)),
+            Ok(Fp128::one())
         );
         assert_eq!(
-            centered_lagrange_kernel(5, Fr::from_i64(-1), Fr::from_i64(2)),
-            Ok(Fr::zero())
+            centered_lagrange_kernel(5, Fp128::from_i64(-1), Fp128::from_i64(2)),
+            Ok(Fp128::zero())
         );
     }
 
@@ -478,39 +478,39 @@ mod tests {
 
     #[test]
     fn poly_mul_basic() {
-        let a = [Fr::from_u64(1), Fr::from_u64(2)];
-        let b = [Fr::from_u64(3), Fr::from_u64(1)];
+        let a = [Fp128::from_u64(1), Fp128::from_u64(2)];
+        let b = [Fp128::from_u64(3), Fp128::from_u64(1)];
         let c = poly_mul(&a, &b);
         assert_eq!(c.len(), 3);
-        assert_eq!(c[0], Fr::from_u64(3));
-        assert_eq!(c[1], Fr::from_u64(7));
-        assert_eq!(c[2], Fr::from_u64(2));
+        assert_eq!(c[0], Fp128::from_u64(3));
+        assert_eq!(c[1], Fp128::from_u64(7));
+        assert_eq!(c[2], Fp128::from_u64(2));
     }
 
     #[test]
     fn poly_mul_empty() {
-        let a: [Fr; 0] = [];
-        let b = [Fr::from_u64(1)];
-        assert_eq!(poly_mul(&a, &b), [] as [Fr; 0]);
+        let a: [Fp128; 0] = [];
+        let b = [Fp128::from_u64(1)];
+        assert_eq!(poly_mul(&a, &b), [] as [Fp128; 0]);
     }
 
     #[test]
     fn interpolate_to_coeffs_linear() {
-        let vals = [Fr::from_u64(1), Fr::from_u64(3)];
+        let vals = [Fp128::from_u64(1), Fp128::from_u64(3)];
         let coeffs = interpolate_to_coeffs(0, &vals);
-        assert_eq!(coeffs[0], Fr::from_u64(1));
-        assert_eq!(coeffs[1], Fr::from_u64(2));
+        assert_eq!(coeffs[0], Fp128::from_u64(1));
+        assert_eq!(coeffs[1], Fp128::from_u64(2));
     }
 
     #[test]
     fn interpolate_to_coeffs_symmetric_domain() {
-        let vals = [Fr::from_u64(2), Fr::from_u64(1), Fr::from_u64(2)];
+        let vals = [Fp128::from_u64(2), Fp128::from_u64(1), Fp128::from_u64(2)];
         let coeffs = interpolate_to_coeffs(-1, &vals);
 
         for (k, &expected) in vals.iter().enumerate() {
-            let x = Fr::from_i64(-1 + k as i64);
-            let mut val = Fr::zero();
-            let mut x_pow = Fr::one();
+            let x = Fp128::from_i64(-1 + k as i64);
+            let mut val = Fp128::zero();
+            let mut x_pow = Fp128::one();
             for &c in &coeffs {
                 val += c * x_pow;
                 x_pow *= x;
@@ -521,17 +521,17 @@ mod tests {
 
     #[test]
     fn lagrange_evals_agrees_with_interpolation() {
-        let r = Fr::from_u64(17);
+        let r = Fp128::from_u64(17);
         let domain_start = -3i64;
         let domain_size = 7;
         let evals = lagrange_evals(domain_start, domain_size, r);
 
         for i in 0..domain_size {
-            let mut indicator = vec![Fr::zero(); domain_size];
-            indicator[i] = Fr::one();
+            let mut indicator = vec![Fp128::zero(); domain_size];
+            indicator[i] = Fp128::one();
             let coeffs = interpolate_to_coeffs(domain_start, &indicator);
-            let mut val = Fr::zero();
-            let mut x_pow = Fr::one();
+            let mut val = Fp128::zero();
+            let mut x_pow = Fp128::one();
             for &c in &coeffs {
                 val += c * x_pow;
                 x_pow *= r;

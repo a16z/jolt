@@ -151,18 +151,18 @@ fn recover_compressed_terms<F: Field>(wire: &[F], claim: F) -> (F, F, &[F]) {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
     use num_traits::{One, Zero};
 
-    fn poly_and_hint(coeffs: Vec<Fr>) -> (UnivariatePoly<Fr>, Fr) {
+    fn poly_and_hint(coeffs: Vec<Fp128>) -> (UnivariatePoly<Fp128>, Fp128) {
         let p = UnivariatePoly::new(coeffs);
-        let hint = p.evaluate(Fr::zero()) + p.evaluate(Fr::one());
+        let hint = p.evaluate(Fp128::zero()) + p.evaluate(Fp128::one());
         (p, hint)
     }
 
     #[test]
     fn compress_linear_polynomial() {
-        let (p, hint) = poly_and_hint(vec![Fr::from_u64(5), Fr::from_u64(7)]);
+        let (p, hint) = poly_and_hint(vec![Fp128::from_u64(5), Fp128::from_u64(7)]);
         let compressed = p.compress();
 
         assert_eq!(compressed.degree(), 1);
@@ -171,17 +171,17 @@ mod tests {
         let recovered = compressed.decompress(hint);
         assert_eq!(recovered, p);
 
-        let x = Fr::from_u64(3);
+        let x = Fp128::from_u64(3);
         assert_eq!(compressed.evaluate_with_hint(hint, x), p.evaluate(x));
     }
 
     #[test]
     fn compress_cubic_polynomial() {
         let (p, hint) = poly_and_hint(vec![
-            Fr::from_u64(1),
-            Fr::from_u64(3),
-            Fr::from_u64(2),
-            Fr::from_u64(1),
+            Fp128::from_u64(1),
+            Fp128::from_u64(3),
+            Fp128::from_u64(2),
+            Fp128::from_u64(1),
         ]);
         let compressed = p.compress();
 
@@ -192,7 +192,7 @@ mod tests {
         assert_eq!(recovered, p);
 
         for i in 0..10 {
-            let x = Fr::from_u64(i);
+            let x = Fp128::from_u64(i);
             assert_eq!(
                 compressed.evaluate_with_hint(hint, x),
                 p.evaluate(x),
@@ -204,15 +204,15 @@ mod tests {
     #[test]
     fn serde_round_trip() {
         let (p, _) = poly_and_hint(vec![
-            Fr::from_u64(1),
-            Fr::from_u64(3),
-            Fr::from_u64(2),
-            Fr::from_u64(1),
+            Fp128::from_u64(1),
+            Fp128::from_u64(3),
+            Fp128::from_u64(2),
+            Fp128::from_u64(1),
         ]);
         let compressed = p.compress();
         let bytes =
             bincode::serde::encode_to_vec(&compressed, bincode::config::standard()).unwrap();
-        let recovered: CompressedPoly<Fr> =
+        let recovered: CompressedPoly<Fp128> =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
                 .unwrap()
                 .0;
@@ -222,21 +222,21 @@ mod tests {
     #[test]
     #[should_panic(expected = "cannot evaluate an empty compressed polynomial")]
     fn empty_compressed_poly_evaluation_rejected() {
-        let empty = CompressedPoly::<Fr>::new(vec![]);
-        let _ = empty.evaluate_with_hint(Fr::one(), Fr::one());
+        let empty = CompressedPoly::<Fp128>::new(vec![]);
+        let _ = empty.evaluate_with_hint(Fp128::one(), Fp128::one());
     }
 
     #[test]
     #[should_panic(expected = "cannot evaluate an empty compressed polynomial")]
     fn empty_compressed_poly_decompress_rejected() {
-        let empty = CompressedPoly::<Fr>::new(vec![]);
-        let _ = empty.decompress(Fr::one());
+        let empty = CompressedPoly::<Fp128>::new(vec![]);
+        let _ = empty.decompress(Fp128::one());
     }
 
     #[test]
     fn degree_matches_standard() {
         for deg in 1..=5 {
-            let coeffs: Vec<Fr> = (0..=deg).map(|i| Fr::from_u64(i as u64 + 1)).collect();
+            let coeffs: Vec<Fp128> = (0..=deg).map(|i| Fp128::from_u64(i as u64 + 1)).collect();
             let p = UnivariatePoly::new(coeffs);
             let compressed = p.compress();
             assert_eq!(

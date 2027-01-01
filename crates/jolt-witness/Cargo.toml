@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 default = []
-test-utils = ["jolt-field/bn254"]
+test-utils = ["jolt-field/solinas"]
 parallel = ["dep:rayon", "jolt-utils/parallel"]
 field-inline = [
   "dep:rayon",
@@ -37,4 +37,4 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-jolt-field = { workspace = true, features = ["bn254"] }
+jolt-field = { workspace = true, features = ["solinas"] }

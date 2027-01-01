@@ -132,18 +132,18 @@ impl<F: PolyField> EqPlusOnePrefixSuffix<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jolt_field::{Field, Fr, Ring};
+    use jolt_field::{Field, Prime128Offset6A23801F as Fp128, Ring};
     use num_traits::{One, Zero};
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
-    fn index_to_bits(idx: usize, n: usize) -> Vec<Fr> {
+    fn index_to_bits(idx: usize, n: usize) -> Vec<Fp128> {
         (0..n)
             .map(|i| {
                 if (idx >> (n - 1 - i)) & 1 == 1 {
-                    Fr::one()
+                    Fp128::one()
                 } else {
-                    Fr::zero()
+                    Fp128::zero()
                 }
             })
             .collect()
@@ -160,7 +160,7 @@ mod tests {
                 let y_bits = index_to_bits(y_int, l);
                 let val = eq_plus_one.evaluate(&y_bits);
                 if x_int < (1 << l) - 1 && y_int == x_int + 1 {
-                    assert_eq!(val, Fr::one(), "eq+1({x_int}, {y_int}) should be 1");
+                    assert_eq!(val, Fp128::one(), "eq+1({x_int}, {y_int}) should be 1");
                 } else {
                     assert!(val.is_zero(), "eq+1({x_int}, {y_int}) should be 0");
                 }
@@ -172,7 +172,7 @@ mod tests {
     fn evals_table_matches_pointwise() {
         let mut rng = ChaCha20Rng::seed_from_u64(42);
         let l = 4;
-        let r: Vec<Fr> = (0..l).map(|_| Fr::random(&mut rng)).collect();
+        let r: Vec<Fp128> = (0..l).map(|_| Fp128::random(&mut rng)).collect();
 
         let (eq_evals, eq_plus_one_evals) = EqPlusOnePolynomial::evals(&r, None);
 
@@ -198,8 +198,8 @@ mod tests {
     fn evals_with_scaling() {
         let mut rng = ChaCha20Rng::seed_from_u64(99);
         let l = 3;
-        let r: Vec<Fr> = (0..l).map(|_| Fr::random(&mut rng)).collect();
-        let scale = Fr::from_u64(5);
+        let r: Vec<Fp128> = (0..l).map(|_| Fp128::random(&mut rng)).collect();
+        let scale = Fp128::from_u64(5);
 
         let (eq_unscaled, successor) = EqPlusOnePolynomial::evals(&r, None);
         let (eq_scaled, scaled_successor) = EqPlusOnePolynomial::evals(&r, Some(scale));
@@ -217,12 +217,12 @@ mod tests {
     fn prefix_suffix_multiple_random_points() {
         let mut rng = ChaCha20Rng::seed_from_u64(456);
         for l in [4, 6, 8] {
-            let r: Vec<Fr> = (0..l).map(|_| Fr::random(&mut rng)).collect();
+            let r: Vec<Fp128> = (0..l).map(|_| Fp128::random(&mut rng)).collect();
             let direct = EqPlusOnePolynomial::new(r.clone());
             let ps = EqPlusOnePrefixSuffix::new(&r);
 
             for _ in 0..5 {
-                let y: Vec<Fr> = (0..l).map(|_| Fr::random(&mut rng)).collect();
+                let y: Vec<Fp128> = (0..l).map(|_| Fp128::random(&mut rng)).collect();
                 let (y_hi, y_lo) = y.split_at(l / 2);
 
                 let p0 = crate::Polynomial::new(ps.prefix_0.clone()).evaluate(y_lo);
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceeds usize shift width")]
     fn evals_rejects_shift_overflowing_dimension() {
-        let r = vec![Fr::one(); usize::BITS as usize];
+        let r = vec![Fp128::one(); usize::BITS as usize];
         let _ = EqPlusOnePolynomial::evals(&r, None);
     }
 
@@ -254,13 +254,13 @@ mod tests {
         // x=(2^l-2). The sum should be 1 - Π r_i (the missing all-ones term).
         let mut rng = ChaCha20Rng::seed_from_u64(789);
         let l = 5;
-        let r: Vec<Fr> = (0..l).map(|_| Fr::random(&mut rng)).collect();
+        let r: Vec<Fp128> = (0..l).map(|_| Fp128::random(&mut rng)).collect();
 
         let (_, eq_plus_one_evals) = EqPlusOnePolynomial::evals(&r, None);
-        let sum: Fr = eq_plus_one_evals.iter().copied().sum();
+        let sum: Fp128 = eq_plus_one_evals.iter().copied().sum();
 
-        let r_product: Fr = r.iter().copied().product();
-        let expected = Fr::one() - r_product;
+        let r_product: Fp128 = r.iter().copied().product();
+        let expected = Fp128::one() - r_product;
         assert_eq!(sum, expected);
     }
 }

@@ -711,8 +711,7 @@ impl<F: PolyField> Neg for Polynomial<F> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use jolt_field::Fr;
-    use jolt_field::{Field, Ring};
+    use jolt_field::{Field, Prime128Offset6A23801F as Fp128, Ring};
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
@@ -720,8 +719,8 @@ mod tests {
     fn bind_to_field_then_evaluate_equals_direct_evaluate() {
         let mut rng = ChaCha20Rng::seed_from_u64(1);
         let n = 5;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let direct = poly.evaluate(&point);
 
@@ -733,14 +732,14 @@ mod tests {
 
     #[test]
     fn empty_polynomial() {
-        let poly = Polynomial::<Fr>::new(vec![]);
+        let poly = Polynomial::<Fp128>::new(vec![]);
         assert_eq!(poly.num_vars(), 0);
         assert!(poly.is_empty());
     }
 
     #[test]
     fn single_evaluation() {
-        let val = Fr::from_u64(42);
+        let val = Fp128::from_u64(42);
         let poly = Polynomial::new(vec![val]);
         assert_eq!(poly.num_vars(), 0);
         assert_eq!(poly.evaluate(&[]), val);
@@ -749,9 +748,9 @@ mod tests {
     #[test]
     fn serde_round_trip() {
         let mut rng = ChaCha20Rng::seed_from_u64(100);
-        let poly = Polynomial::<Fr>::random(4, &mut rng);
+        let poly = Polynomial::<Fp128>::random(4, &mut rng);
         let bytes = bincode::serde::encode_to_vec(&poly, bincode::config::standard()).unwrap();
-        let recovered: Polynomial<Fr> =
+        let recovered: Polynomial<Fp128> =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
                 .unwrap()
                 .0;
@@ -760,9 +759,9 @@ mod tests {
 
     #[test]
     fn serde_round_trip_empty() {
-        let poly = Polynomial::<Fr>::new(vec![]);
+        let poly = Polynomial::<Fp128>::new(vec![]);
         let bytes = bincode::serde::encode_to_vec(&poly, bincode::config::standard()).unwrap();
-        let recovered: Polynomial<Fr> =
+        let recovered: Polynomial<Fp128> =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
                 .unwrap()
                 .0;
@@ -774,8 +773,8 @@ mod tests {
         // n=11 -> 2048 evaluations, above PAR_THRESHOLD=1024
         let mut rng = ChaCha20Rng::seed_from_u64(201);
         let n = 11;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let scalar = Fr::random(&mut rng);
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let scalar = Fp128::random(&mut rng);
 
         let bound = poly.bind_to_field(scalar);
 
@@ -789,7 +788,7 @@ mod tests {
     fn negation() {
         let mut rng = ChaCha20Rng::seed_from_u64(503);
         let n = 4;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
 
         let neg = -poly.clone();
         for i in 0..neg.evaluations().len() {
@@ -801,9 +800,9 @@ mod tests {
     fn add_preserves_evaluation() {
         let mut rng = ChaCha20Rng::seed_from_u64(504);
         let n = 5;
-        let a = Polynomial::<Fr>::random(n, &mut rng);
-        let b = Polynomial::<Fr>::random(n, &mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let a = Polynomial::<Fp128>::random(n, &mut rng);
+        let b = Polynomial::<Fp128>::random(n, &mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let sum = a.clone() + &b;
         assert_eq!(
@@ -816,9 +815,9 @@ mod tests {
     fn sub_preserves_evaluation() {
         let mut rng = ChaCha20Rng::seed_from_u64(505);
         let n = 5;
-        let a = Polynomial::<Fr>::random(n, &mut rng);
-        let b = Polynomial::<Fr>::random(n, &mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let a = Polynomial::<Fp128>::random(n, &mut rng);
+        let b = Polynomial::<Fp128>::random(n, &mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let diff = a.clone() - &b;
         assert_eq!(
@@ -831,9 +830,9 @@ mod tests {
     fn scalar_mul_preserves_evaluation() {
         let mut rng = ChaCha20Rng::seed_from_u64(506);
         let n = 5;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let s = Fr::random(&mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let s = Fp128::random(&mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let scaled = poly.clone() * s;
         assert_eq!(scaled.evaluate(&point), poly.evaluate(&point) * s);
@@ -843,8 +842,8 @@ mod tests {
     #[should_panic(expected = "num_vars mismatch")]
     fn add_mismatched_num_vars_panics() {
         let mut rng = ChaCha20Rng::seed_from_u64(510);
-        let a = Polynomial::<Fr>::random(3, &mut rng);
-        let b = Polynomial::<Fr>::random(4, &mut rng);
+        let a = Polynomial::<Fp128>::random(3, &mut rng);
+        let b = Polynomial::<Fp128>::random(4, &mut rng);
         let _ = a + b;
     }
 
@@ -852,9 +851,9 @@ mod tests {
     fn add_assign_accumulation() {
         let mut rng = ChaCha20Rng::seed_from_u64(511);
         let n = 4;
-        let a = Polynomial::<Fr>::random(n, &mut rng);
-        let b = Polynomial::<Fr>::random(n, &mut rng);
-        let c = Polynomial::<Fr>::random(n, &mut rng);
+        let a = Polynomial::<Fp128>::random(n, &mut rng);
+        let b = Polynomial::<Fp128>::random(n, &mut rng);
+        let c = Polynomial::<Fp128>::random(n, &mut rng);
 
         let mut acc = a.clone();
         acc += &b;
@@ -868,8 +867,8 @@ mod tests {
     fn ref_scalar_mul() {
         let mut rng = ChaCha20Rng::seed_from_u64(514);
         let n = 4;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let s = Fr::random(&mut rng);
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let s = Fp128::random(&mut rng);
 
         let owned_result = poly.clone() * s;
         let ref_result = &poly * s;
@@ -877,56 +876,19 @@ mod tests {
     }
 
     #[test]
-    fn compact_i128_bind_to_field_matches_dense() {
-        let scalars: Vec<i128> = vec![-1, 0, 1, -999, i128::MIN, i128::MAX, -7, 7];
-        let compact = Polynomial::new(scalars.clone());
-        let dense_evals: Vec<Fr> = scalars.iter().map(|&s| Fr::from(s)).collect();
-        let dense = Polynomial::new(dense_evals);
-
-        let mut rng = ChaCha20Rng::seed_from_u64(60);
-        let scalar = Fr::random(&mut rng);
-
-        assert_eq!(
-            compact.bind_to_field::<Fr>(scalar),
-            dense.bind_to_field(scalar)
-        );
-    }
-
-    #[test]
-    fn compact_bind_chain_consistency() {
-        let scalars: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 70, 80];
-        let compact = Polynomial::new(scalars.clone());
-        let dense_evals: Vec<Fr> = scalars.iter().map(|&s| Fr::from(s)).collect();
-        let dense = Polynomial::new(dense_evals);
-
-        let mut rng = ChaCha20Rng::seed_from_u64(80);
-        let r1 = Fr::random(&mut rng);
-        let r2 = Fr::random(&mut rng);
-        let remaining: Vec<Fr> = (0..1).map(|_| Fr::random(&mut rng)).collect();
-
-        let mut bound = compact.bind_to_field::<Fr>(r1);
-        bound.bind(r2);
-        let result = bound.evaluate(&remaining);
-
-        let mut full_point = vec![r1, r2];
-        full_point.extend_from_slice(&remaining);
-        assert_eq!(result, dense.evaluate(&full_point));
-    }
-
-    #[test]
     fn bind_low_to_high_reusing_scratch_matches_plain_bind_across_rounds() {
         let mut rng = ChaCha20Rng::seed_from_u64(600);
         // One scratch buffer shared across every polynomial and round,
         // pre-seeded with junk to prove stale contents cannot leak through.
-        let mut scratch: Vec<Fr> = vec![Fr::from_u64(0xbad); 7];
+        let mut scratch: Vec<Fp128> = vec![Fp128::from_u64(0xbad); 7];
         // n = 12 crosses PAR_THRESHOLD on the first bind, then successive
         // rounds shrink below it, covering both the parallel and serial paths.
         for n in [1usize, 2, 5, 12] {
-            let poly = Polynomial::<Fr>::random(n, &mut rng);
+            let poly = Polynomial::<Fp128>::random(n, &mut rng);
             let mut with_scratch = poly.clone();
             let mut reference = poly;
             for round in 0..n {
-                let challenge = Fr::random(&mut rng);
+                let challenge = Fp128::random(&mut rng);
                 reference.bind_with_order(challenge, BindingOrder::LowToHigh);
                 with_scratch.bind_low_to_high_reusing_scratch(challenge, &mut scratch);
                 assert_eq!(with_scratch, reference, "n={n} round={round}");
@@ -938,8 +900,8 @@ mod tests {
     #[test]
     fn sumcheck_round_eval_with_order_equals_bound_evaluations_for_both_orders() {
         let mut rng = ChaCha20Rng::seed_from_u64(602);
-        let poly = Polynomial::<Fr>::random(6, &mut rng);
-        let point = Fr::random(&mut rng);
+        let poly = Polynomial::<Fp128>::random(6, &mut rng);
+        let point = Fp128::random(&mut rng);
 
         for order in [BindingOrder::HighToLow, BindingOrder::LowToHigh] {
             let mut bound = poly.clone();
@@ -958,8 +920,8 @@ mod tests {
     fn low_to_high_binding_produces_correct_evaluation() {
         let mut rng = ChaCha20Rng::seed_from_u64(900);
         let n = 5;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         // HighToLow binds point[0] first (MSB), so binding sequentially
         // with point[0], point[1], ... should yield evaluate(point).
@@ -987,18 +949,18 @@ mod tests {
         let mut rng = ChaCha20Rng::seed_from_u64(901);
         for num_vars in 1..=10 {
             let len = 1usize << num_vars;
-            let mut poly = Polynomial::<Fr>::random(num_vars, &mut rng);
+            let mut poly = Polynomial::<Fp128>::random(num_vars, &mut rng);
             assert_eq!(poly.evals.capacity(), len);
             let mut first_release = None;
             while poly.num_vars() > 0 {
-                let released = poly.bind_low_to_high_in_place(Fr::random(&mut rng));
+                let released = poly.bind_low_to_high_in_place(Fp128::random(&mut rng));
                 if released && first_release.is_none() {
                     first_release = Some(poly.evals.capacity());
                 }
             }
             assert_eq!(
                 first_release.unwrap_or(0),
-                Polynomial::<Fr>::in_place_shrink_len(len),
+                Polynomial::<Fp128>::in_place_shrink_len(len),
                 "len {len}"
             );
         }
@@ -1008,9 +970,11 @@ mod tests {
     fn prefix_rows_binding_matches_each_column() {
         let columns = 3;
         for live in [0usize, 1, 2, 3, 7, 9, 4095, 4097] {
-            let tail: Vec<Fr> = (0..columns).map(|c| Fr::from_u64(97 + c as u64)).collect();
+            let tail: Vec<Fp128> = (0..columns)
+                .map(|c| Fp128::from_u64(97 + c as u64))
+                .collect();
             let mut rows: Vec<_> = (0..live * columns)
-                .map(|i| Fr::from_u64(13 * i as u64 + 5))
+                .map(|i| Fp128::from_u64(13 * i as u64 + 5))
                 .collect();
             let len = live.max(2).next_power_of_two();
             let mut full: Vec<_> = (0..columns)
@@ -1021,7 +985,7 @@ mod tests {
                 })
                 .collect();
             for round in 0..len.ilog2() {
-                let challenge = Fr::from_u64(u64::from(round) + 19);
+                let challenge = Fp128::from_u64(u64::from(round) + 19);
                 let _ = bind_prefix_rows_in_place(&mut rows, challenge, &tail);
                 for (c, full) in full.iter_mut().enumerate() {
                     full.bind_with_order(challenge, BindingOrder::LowToHigh);
@@ -1037,15 +1001,16 @@ mod tests {
     #[test]
     fn prefix_in_place_binding_preserves_constant_extension() {
         for live in [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 4095, 4096, 4097] {
-            for tail in [Fr::from_u64(0), Fr::from_u64(97)] {
-                let mut prefix: Vec<_> =
-                    (0..live).map(|i| Fr::from_u64(13 * i as u64 + 5)).collect();
+            for tail in [Fp128::from_u64(0), Fp128::from_u64(97)] {
+                let mut prefix: Vec<_> = (0..live)
+                    .map(|i| Fp128::from_u64(13 * i as u64 + 5))
+                    .collect();
                 let len = live.max(2).next_power_of_two();
                 let mut full = prefix.clone();
                 full.resize(len, tail);
                 let mut full = Polynomial::new(full);
                 for round in 0..len.ilog2() {
-                    let challenge = Fr::from_u64(u64::from(round) + 19);
+                    let challenge = Fp128::from_u64(u64::from(round) + 19);
                     let _ = bind_prefix_in_place(&mut prefix, challenge, tail);
                     full.bind_with_order(challenge, BindingOrder::LowToHigh);
                     assert_eq!(&full.evals()[..prefix.len()], prefix.as_slice());

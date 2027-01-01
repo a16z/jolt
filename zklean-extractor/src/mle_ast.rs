@@ -5,9 +5,6 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
 
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, SerializationError, Valid};
-use ark_std::{One, Zero};
-use num_bigint::BigUint;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use spongefish::Encoding;
@@ -15,8 +12,8 @@ use spongefish::Encoding;
 #[cfg(test)]
 use jolt_field::JoltField;
 use jolt_field::{
-    AdditiveGroup, CanonicalBytes, CanonicalEncoding, Field, NaiveAccumulator, Ring,
-    WithAccumulator,
+    AdditiveGroup, CanonicalBytes, CanonicalEncoding, Field, NaiveAccumulator, One,
+    Prime128Offset6A23801F, Ring, WithAccumulator, Zero,
 };
 
 #[cfg(test)]
@@ -24,7 +21,7 @@ use crate::util::Environment;
 use crate::util::LetBinderIndex;
 
 // Import scalar constants for internal use (pub use handles function re-exports)
-use crate::scalar_ops::{BN254_MODULUS, SCALAR_ONE, SCALAR_ZERO};
+use crate::scalar_ops::{FP128_MODULUS, SCALAR_ONE, SCALAR_ZERO};
 
 // Re-export scalar_ops for external use
 pub use crate::scalar_ops::{
@@ -62,16 +59,11 @@ const CSE_PREFIX: &str = "cse";
 // there's a single large AST, CSE with threshold 4 helps.
 const CSE_DEPTH_THRESHOLD: usize = 4;
 
-/// A 256-bit scalar value represented as 4 u64 limbs in little-endian order.
+/// A scalar value represented as 4 u64 limbs in little-endian order.
 /// Value = limb0 + limb1*2^64 + limb2*2^128 + limb3*2^192
 ///
-/// # Design Note
-///
-/// Using `[u64; 4]` supports full BN254 scalar field elements (~254 bits), which is
-/// required for gnark circuit generation where constants must be exact field values.
-///
-/// Lean4 extraction still works: `scalar_to_decimal_string()` converts `[u64; 4]`
-/// to decimal strings for Lean output.
+/// Kept at 4 limbs to match `CanonicalEncoding::CHALLENGE_SET_LIMBS` and the
+/// serialized `AstBundle` IR layout; `Fp128` values occupy the low 2 limbs.
 pub type Scalar = [u64; 4];
 
 type Index = u16;
@@ -138,7 +130,7 @@ fn edge_for_root(root: NodeId) -> Edge {
 // AST nodes for Poseidon hash operations during verifier transpilation.
 //
 // Note: These are kept here (rather than a separate module) because they're used by
-// MleAst's own trait impls (from_bytes, serialize_with_mode) and form part of MleAst's
+// MleAst's own trait impls (`from_bytes_le_*`, `to_bytes_le`) and form part of MleAst's
 // field implementation machinery. Unlike scalar_ops/ast_bundle, they can't be
 // cleanly decoupled from MleAst without introducing circular dependencies.
 // =============================================================================
@@ -163,8 +155,8 @@ thread_local! {
     static PENDING_APPEND: RefCell<Option<MleAst>> = const { RefCell::new(None) };
 }
 
-/// Set a pending MleAst value that will be retrieved by PoseidonAstTranscript::append_scalar.
-/// Called by MleAst::serialize_with_mode.
+/// Set a pending MleAst value that will be retrieved by a symbolic transcript adapter.
+/// Called by `CanonicalBytes::to_bytes_le` for `MleAst`.
 pub fn set_pending_append(value: MleAst) {
     PENDING_APPEND.with(|cell| {
         *cell.borrow_mut() = Some(value);
@@ -172,27 +164,9 @@ pub fn set_pending_append(value: MleAst) {
 }
 
 /// Take the pending append value (if any).
-/// Called by PoseidonAstTranscript::append_scalar to get the actual MleAst.
+/// Called by a symbolic transcript adapter to retrieve the `MleAst`.
 pub fn take_pending_append() -> Option<MleAst> {
     PENDING_APPEND.with(|cell| cell.borrow_mut().take())
-}
-
-thread_local! {
-    static PENDING_COMMITMENT_CHUNKS: RefCell<Option<Vec<MleAst>>> = const { RefCell::new(None) };
-}
-
-/// Set pending commitment chunks for PoseidonAstTranscript::append_serializable.
-/// Called by AstCommitment::serialize_with_mode.
-pub fn set_pending_commitment_chunks(chunks: Vec<MleAst>) {
-    PENDING_COMMITMENT_CHUNKS.with(|cell| {
-        *cell.borrow_mut() = Some(chunks);
-    });
-}
-
-/// Take the pending commitment chunks (if any).
-/// Called by PoseidonAstTranscript::append_serializable to get the 12 MleAst chunks.
-pub fn take_pending_commitment_chunks() -> Option<Vec<MleAst>> {
-    PENDING_COMMITMENT_CHUNKS.with(|cell| cell.borrow_mut().take())
 }
 
 thread_local! {
@@ -1135,38 +1109,16 @@ impl From<u128> for MleAst {
     }
 }
 
-impl<const N: usize> From<ark_ff::BigInt<N>> for MleAst {
-    fn from(_value: ark_ff::BigInt<N>) -> Self {
-        unimplemented!("hash unimplemented for MleAst")
-    }
-}
-
 impl allocative::Allocative for MleAst {
     fn visit<'a, 'b: 'a>(&self, _visitor: &'a mut allocative::Visitor<'b>) {
         unimplemented!("Not needed for constructing ASTs");
     }
 }
 
-impl ark_std::rand::prelude::Distribution<MleAst> for ark_std::rand::distributions::Standard {
-    fn sample<R: ark_std::rand::Rng + ?Sized>(&self, _rng: &mut R) -> MleAst {
-        unimplemented!("Not needed for constructing ASTs");
-    }
-}
-
-impl From<ark_ff::biginteger::signed_hi_32::SignedBigIntHi32<3>> for MleAst {
-    fn from(_value: ark_ff::biginteger::signed_hi_32::SignedBigIntHi32<3>) -> Self {
-        unimplemented!("Not needed for constructing ASTs");
-    }
-}
-
-/// Converts `[u64; N]` to a scalar constant. For N > 4, only the first 4 limbs
-/// are used; MleAst models BN254 scalar expressions.
-impl<const N: usize> From<[u64; N]> for MleAst {
-    fn from(value: [u64; N]) -> Self {
-        let mut limbs = [0u64; 4];
-        let copy_len = N.min(4);
-        limbs[..copy_len].copy_from_slice(&value[..copy_len]);
-        Self::new_scalar(limbs)
+impl MleAst {
+    fn from_fp128(value: Prime128Offset6A23801F) -> Self {
+        let [lo, hi] = value.to_limbs();
+        Self::new_scalar([lo, hi, 0, 0])
     }
 }
 
@@ -1194,56 +1146,15 @@ impl Ring for MleAst {
     }
 
     fn from_i64(n: i64) -> Self {
-        if n >= 0 {
-            Self::new_scalar([n as u64, 0, 0, 0])
-        } else {
-            const BN254_MODULUS: [u64; 4] = [
-                0x43e1f593f0000001,
-                0x2833e84879b97091,
-                0xb85045b68181585d,
-                0x30644e72e131a029,
-            ];
-
-            let abs_n = n.unsigned_abs();
-            let (l0, b0) = BN254_MODULUS[0].overflowing_sub(abs_n);
-            let (l1, b1) = BN254_MODULUS[1].overflowing_sub(b0 as u64);
-            let (l2, b2) = BN254_MODULUS[2].overflowing_sub(b1 as u64);
-            let (l3, _) = BN254_MODULUS[3].overflowing_sub(b2 as u64);
-
-            Self::new_scalar([l0, l1, l2, l3])
-        }
+        Self::from_fp128(Prime128Offset6A23801F::from_i64(n))
     }
 
     fn from_u128(n: u128) -> Self {
-        let low = n as u64;
-        let high = (n >> 64) as u64;
-        Self::new_scalar([low, high, 0, 0])
+        Self::from_fp128(Prime128Offset6A23801F::from_u128(n))
     }
 
     fn from_i128(n: i128) -> Self {
-        if n >= 0 {
-            let low = n as u64;
-            let high = (n >> 64) as u64;
-            Self::new_scalar([low, high, 0, 0])
-        } else {
-            const BN254_MODULUS: [u64; 4] = [
-                0x43e1f593f0000001,
-                0x2833e84879b97091,
-                0xb85045b68181585d,
-                0x30644e72e131a029,
-            ];
-
-            let abs_n = n.unsigned_abs();
-            let abs_low = abs_n as u64;
-            let abs_high = (abs_n >> 64) as u64;
-
-            let (l0, b0) = BN254_MODULUS[0].overflowing_sub(abs_low);
-            let (l1, b1) = BN254_MODULUS[1].overflowing_sub(abs_high + b0 as u64);
-            let (l2, b2) = BN254_MODULUS[2].overflowing_sub(b1 as u64);
-            let (l3, _) = BN254_MODULUS[3].overflowing_sub(b2 as u64);
-
-            Self::new_scalar([l0, l1, l2, l3])
-        }
+        Self::from_fp128(Prime128Offset6A23801F::from_i128(n))
     }
 }
 
@@ -1264,7 +1175,7 @@ impl Field for MleAst {
 }
 
 impl CanonicalBytes for MleAst {
-    const NUM_BYTES: usize = 32;
+    const NUM_BYTES: usize = Prime128Offset6A23801F::NUM_BYTES;
 
     fn to_bytes_le(&self, out: &mut [u8]) {
         assert_eq!(out.len(), Self::NUM_BYTES);
@@ -1273,54 +1184,33 @@ impl CanonicalBytes for MleAst {
     }
 }
 
-/// The canonical bytes, so a transcript absorbs the AST as it absorbs `Fr`.
+/// The canonical bytes, so a transcript absorbs the AST as it absorbs `Fp128`.
 impl Encoding for MleAst {
     fn encode(&self) -> impl AsRef<[u8]> {
-        let mut bytes = [0u8; 32];
+        let mut bytes = [0u8; Self::NUM_BYTES];
         self.to_bytes_le(&mut bytes);
         bytes
     }
 }
 
 impl CanonicalEncoding for MleAst {
-    const MODULUS_BITS: u32 = 254;
-    /// Mirrors BN254 `Fr`, which this AST models.
-    const CHALLENGE_SET_LIMBS: [u64; 4] = BN254_MODULUS;
+    const MODULUS_BITS: u32 = Prime128Offset6A23801F::MODULUS_BITS;
+    const CHALLENGE_SET_LIMBS: [u64; 4] = FP128_MODULUS;
 
     fn from_bytes_le_reduced(bytes: &[u8]) -> Self {
         if let Some(challenge) = take_pending_challenge() {
             return challenge;
         }
 
-        let value = BigUint::from_bytes_le(bytes)
-            % BigUint::from_bytes_le(&BN254_MODULUS.map(u64::to_le_bytes).concat());
-        let digits = value.to_u64_digits();
-        let mut limbs = [0u64; 4];
-        for (dst, src) in limbs.iter_mut().zip(digits) {
-            *dst = src;
-        }
-        Self::new_scalar(limbs)
+        Self::from_fp128(Prime128Offset6A23801F::from_bytes_le_reduced(bytes))
     }
 
     fn from_bytes_le_checked(bytes: &[u8]) -> Option<Self> {
         if let Some(challenge) = take_pending_challenge() {
             return Some(challenge);
         }
-        if bytes.len() != Self::NUM_BYTES {
-            return None;
-        }
 
-        let value = BigUint::from_bytes_le(bytes);
-        let modulus = BigUint::from_bytes_le(&BN254_MODULUS.map(u64::to_le_bytes).concat());
-        if value >= modulus {
-            return None;
-        }
-        let digits = value.to_u64_digits();
-        let mut limbs = [0u64; 4];
-        for (dst, src) in limbs.iter_mut().zip(digits) {
-            *dst = src;
-        }
-        Some(Self::new_scalar(limbs))
+        Prime128Offset6A23801F::from_bytes_le_checked(bytes).map(Self::from_fp128)
     }
 
     fn to_u128_checked(&self) -> Option<u128> {
@@ -1331,11 +1221,11 @@ impl CanonicalEncoding for MleAst {
     }
 
     fn from_u128_checked(value: u128) -> Option<Self> {
-        Some(Self::from_u128(value))
+        Prime128Offset6A23801F::from_u128_checked(value).map(Self::from_fp128)
     }
 
     fn from_u128_reduced(value: u128) -> Self {
-        Self::from_u128(value)
+        Self::from_fp128(Prime128Offset6A23801F::from_u128_reduced(value))
     }
 
     fn num_bits(&self) -> u32 {
@@ -1352,136 +1242,7 @@ impl WithAccumulator for MleAst {
     type SignedProductAccumulator = NaiveAccumulator<Self>;
 }
 
-/// Serialization for MleAst uses thread-local tunneling to pass symbolic values
-/// through the generic `Transcript` trait (which expects `CanonicalSerialize`).
-///
-/// `serialize_with_mode` stores `self` in a thread-local via `set_pending_append`,
-/// which `PoseidonAstTranscript::raw_append_scalar` retrieves via `take_pending_append`.
-impl CanonicalSerialize for MleAst {
-    fn serialize_with_mode<W: std::io::Write>(
-        &self,
-        _writer: W,
-        _compress: ark_serialize::Compress,
-    ) -> Result<(), SerializationError> {
-        set_pending_append(*self);
-        Ok(())
-    }
-
-    fn serialized_size(&self, _compress: ark_serialize::Compress) -> usize {
-        // Return 32 bytes (standard field element size) for append_scalar length calculations
-        32
-    }
-}
-
-/// Required by `JoltField` trait bound but not called during symbolic execution.
-impl CanonicalDeserialize for MleAst {
-    fn deserialize_with_mode<R: std::io::Read>(
-        _reader: R,
-        _compress: ark_serialize::Compress,
-        _validate: ark_serialize::Validate,
-    ) -> Result<Self, SerializationError> {
-        unimplemented!("MleAst deserialization not needed. We build ASTs, not read them")
-    }
-}
-
-/// Required by `CanonicalDeserialize` but not called during symbolic execution.
-impl Valid for MleAst {
-    fn check(&self) -> Result<(), SerializationError> {
-        unimplemented!("MleAst validation not needed")
-    }
-}
-
-impl CanonicalSerialize for Atom {
-    fn serialize_with_mode<W: std::io::Write>(
-        &self,
-        _writer: W,
-        _compress: ark_serialize::Compress,
-    ) -> Result<(), SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-
-    fn serialized_size(&self, _compress: ark_serialize::Compress) -> usize {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-impl CanonicalDeserialize for Atom {
-    fn deserialize_with_mode<R: std::io::Read>(
-        _reader: R,
-        _compress: ark_serialize::Compress,
-        _validate: ark_serialize::Validate,
-    ) -> Result<Self, SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-impl Valid for Atom {
-    fn check(&self) -> Result<(), SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-impl CanonicalSerialize for Edge {
-    fn serialize_with_mode<W: std::io::Write>(
-        &self,
-        _writer: W,
-        _compress: ark_serialize::Compress,
-    ) -> Result<(), SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-
-    fn serialized_size(&self, _compress: ark_serialize::Compress) -> usize {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-impl CanonicalDeserialize for Edge {
-    fn deserialize_with_mode<R: std::io::Read>(
-        _reader: R,
-        _compress: ark_serialize::Compress,
-        _validate: ark_serialize::Validate,
-    ) -> Result<Self, SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-impl Valid for Edge {
-    fn check(&self) -> Result<(), SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-impl CanonicalSerialize for Node {
-    fn serialize_with_mode<W: std::io::Write>(
-        &self,
-        _writer: W,
-        _compress: ark_serialize::Compress,
-    ) -> Result<(), SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-
-    fn serialized_size(&self, _compress: ark_serialize::Compress) -> usize {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-impl CanonicalDeserialize for Node {
-    fn deserialize_with_mode<R: std::io::Read>(
-        _reader: R,
-        _compress: ark_serialize::Compress,
-        _validate: ark_serialize::Validate,
-    ) -> Result<Self, SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-impl Valid for Node {
-    fn check(&self) -> Result<(), SerializationError> {
-        unimplemented!("Not needed for constructing ASTs")
-    }
-}
-
-pub use crate::ast_bundle::{Assertion, AstBundle, AstCommitment, TargetField, WitnessType};
+pub use crate::ast_bundle::{Assertion, AstBundle, AstCommitment, WitnessType};
 
 #[cfg(test)]
 mod tests {
@@ -1529,28 +1290,6 @@ mod tests {
         assert_eq!(retrieved.unwrap().root(), value.root());
 
         let empty = take_pending_append();
-        assert!(empty.is_none());
-    }
-
-    #[test]
-    fn test_pending_commitment_chunks_round_trip() {
-        let chunks = vec![
-            MleAst::from_u64(1),
-            MleAst::from_u64(2),
-            MleAst::from_u64(3),
-        ];
-
-        set_pending_commitment_chunks(chunks.clone());
-        let retrieved = take_pending_commitment_chunks();
-
-        assert!(retrieved.is_some());
-        let retrieved_chunks = retrieved.unwrap();
-        assert_eq!(retrieved_chunks.len(), 3);
-        for (i, chunk) in retrieved_chunks.iter().enumerate() {
-            assert_eq!(chunk.root(), chunks[i].root());
-        }
-
-        let empty = take_pending_commitment_chunks();
         assert!(empty.is_none());
     }
 
@@ -1638,10 +1377,10 @@ mod tests {
         assert!(matches!(
             node_neg,
             Node::Atom(Atom::Scalar([
-                0x43e1f593f0000000,
-                0x2833e84879b97091,
-                0xb85045b68181585d,
-                0x30644e72e131a029
+                0xffff_ffff_95dc_7fe0,
+                0xffff_ffff_ffff_ffff,
+                0,
+                0
             ]))
         ));
 

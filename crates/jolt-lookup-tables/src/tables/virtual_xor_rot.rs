@@ -96,66 +96,66 @@ mod tests {
     use super::*;
     use crate::tables::test_utils::{mle_full_hypercube_test, mle_random_test, prefix_suffix_test};
     use crate::XLEN;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
 
     #[test]
     fn mle_random_rot32() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 32>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 32>>();
     }
 
     #[test]
     fn prefix_suffix_rot32() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 32>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 32>>();
     }
 
     #[test]
     fn mle_random_rot24() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 24>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 24>>();
     }
 
     #[test]
     fn prefix_suffix_rot24() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 24>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 24>>();
     }
 
     #[test]
     fn mle_random_rot16() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 16>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 16>>();
     }
 
     #[test]
     fn prefix_suffix_rot16() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 16>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 16>>();
     }
 
     #[test]
     fn mle_random_rot63() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 63>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 63>>();
     }
 
     #[test]
     fn prefix_suffix_rot63() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 63>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 63>>();
     }
 
     #[test]
     fn mle_full_hypercube_rot32() {
-        mle_full_hypercube_test::<8, Fr, VirtualXORROTTable<8, 32>>();
+        mle_full_hypercube_test::<8, Fp128, VirtualXORROTTable<8, 32>>();
     }
 
     #[test]
     fn mle_full_hypercube_rot63() {
-        mle_full_hypercube_test::<8, Fr, VirtualXORROTTable<8, 63>>();
+        mle_full_hypercube_test::<8, Fp128, VirtualXORROTTable<8, 63>>();
     }
 
     #[test]
     fn keccak_rotations_match_mle_and_decomposition() {
-        mle_full_hypercube_test::<8, Fr, VirtualXORROTTable<8, 2>>();
-        mle_full_hypercube_test::<8, Fr, VirtualXORROTTable<8, 61>>();
-        mle_random_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 2>>();
-        mle_random_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 61>>();
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 2>>();
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTTable<XLEN, 61>>();
+        mle_full_hypercube_test::<8, Fp128, VirtualXORROTTable<8, 2>>();
+        mle_full_hypercube_test::<8, Fp128, VirtualXORROTTable<8, 61>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 2>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 61>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 2>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTTable<XLEN, 61>>();
     }
 
     #[test]

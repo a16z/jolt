@@ -1,5 +1,5 @@
 use jolt_claims::protocols::jolt::{JoltOneHotConfig, JoltPolynomialId};
-use jolt_field::Fr;
+use jolt_field::Prime128Offset6A23801F as Fp128;
 use jolt_program::{
     execution::{JoltProgram, TraceData, TraceOutput},
     preprocess::{BytecodePreprocessing, JoltProgramPreprocessing, RAMPreprocessing},
@@ -115,7 +115,7 @@ pub fn with_sample_backend<R>(f: impl FnOnce(&TraceBackend) -> R) -> R {
 /// path meeting at the `Extract` impls. Driven by the derive-generated
 /// per-field consistency tests.
 #[expect(clippy::unwrap_used, reason = "test assertion helper")]
-pub fn assert_bundle_column_matches<B>(id: JoltPolynomialId, value: impl Fn(&B) -> Fr)
+pub fn assert_bundle_column_matches<B>(id: JoltPolynomialId, value: impl Fn(&B) -> Fp128)
 where
     B: WitnessBundle + Clone + Send + Sync,
 {
@@ -125,8 +125,8 @@ where
             "{id:?} is not in the bundle's annotated id set"
         );
         let rows: Vec<B> = backend.bundles().unwrap();
-        let column: Vec<Fr> = rows.iter().map(value).collect();
-        let table = JoltWitnessOracle::<Fr>::oracle_table(backend, id).unwrap();
+        let column: Vec<Fp128> = rows.iter().map(value).collect();
+        let table = JoltWitnessOracle::<Fp128>::oracle_table(backend, id).unwrap();
         assert_eq!(
             column, table,
             "bundle column diverges from oracle_table for {id:?}"

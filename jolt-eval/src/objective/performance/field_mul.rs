@@ -1,5 +1,5 @@
-use jolt_field::Fr;
-use jolt_field::{Field, Ring};
+use jolt_field::{Field, Prime128Offset6A23801F, Ring};
+use rand::Rng;
 
 use crate::objective::{Objective, OptimizationObjective, PerformanceObjective};
 
@@ -18,7 +18,7 @@ const NUM_ITERS: usize = 10_000;
 pub struct MulU64Objective;
 
 impl Objective for MulU64Objective {
-    type Setup = (Fr, u64);
+    type Setup = (Prime128Offset6A23801F, u64);
 
     fn name(&self) -> &str {
         "field_mul_u64"
@@ -30,7 +30,7 @@ impl Objective for MulU64Objective {
 
     fn setup(&self) -> Self::Setup {
         let mut rng = rand::thread_rng();
-        (Fr::random(&mut rng), rand::Rng::gen(&mut rng))
+        (Prime128Offset6A23801F::random(&mut rng), Rng::gen(&mut rng))
     }
 
     fn run(&self, setup: Self::Setup) {
@@ -51,7 +51,7 @@ impl Objective for MulU64Objective {
 pub struct MulI64Objective;
 
 impl Objective for MulI64Objective {
-    type Setup = (Fr, i64);
+    type Setup = (Prime128Offset6A23801F, i64);
 
     fn name(&self) -> &str {
         "field_mul_i64"
@@ -63,7 +63,7 @@ impl Objective for MulI64Objective {
 
     fn setup(&self) -> Self::Setup {
         let mut rng = rand::thread_rng();
-        (Fr::random(&mut rng), rand::Rng::gen(&mut rng))
+        (Prime128Offset6A23801F::random(&mut rng), Rng::gen(&mut rng))
     }
 
     fn run(&self, setup: Self::Setup) {
@@ -84,7 +84,7 @@ impl Objective for MulI64Objective {
 pub struct MulU128Objective;
 
 impl Objective for MulU128Objective {
-    type Setup = (Fr, u128);
+    type Setup = (Prime128Offset6A23801F, u128);
 
     fn name(&self) -> &str {
         "field_mul_u128"
@@ -96,7 +96,7 @@ impl Objective for MulU128Objective {
 
     fn setup(&self) -> Self::Setup {
         let mut rng = rand::thread_rng();
-        (Fr::random(&mut rng), rand::Rng::gen(&mut rng))
+        (Prime128Offset6A23801F::random(&mut rng), Rng::gen(&mut rng))
     }
 
     fn run(&self, setup: Self::Setup) {
@@ -117,7 +117,7 @@ impl Objective for MulU128Objective {
 pub struct MulI128Objective;
 
 impl Objective for MulI128Objective {
-    type Setup = (Fr, i128);
+    type Setup = (Prime128Offset6A23801F, i128);
 
     fn name(&self) -> &str {
         "field_mul_i128"
@@ -129,7 +129,7 @@ impl Objective for MulI128Objective {
 
     fn setup(&self) -> Self::Setup {
         let mut rng = rand::thread_rng();
-        (Fr::random(&mut rng), rand::Rng::gen(&mut rng))
+        (Prime128Offset6A23801F::random(&mut rng), Rng::gen(&mut rng))
     }
 
     fn run(&self, setup: Self::Setup) {

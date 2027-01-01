@@ -5,7 +5,7 @@ use crate::{Z3_RANDOM_SEED, Z3_TIMEOUT_MS};
 use jolt_claims::protocols::composed::r1cs::rv64::{
     self, NUM_R1CS_INPUTS, NUM_VARS_PER_CYCLE, V_BRANCH, V_CONST, V_IS_NOOP, V_NEXT_IS_NOOP,
 };
-use jolt_field::{Fr, Ring};
+use jolt_field::{Prime128Offset6A23801F, Ring};
 use jolt_r1cs::SparseRow;
 use jolt_riscv::{
     CircuitFlags, Flags, InstructionFlags, JoltInstruction, CIRCUIT_FLAGS, NUM_CIRCUIT_FLAGS,
@@ -108,11 +108,11 @@ struct JoltState<T = Int> {
     virtual_sequence_active: T,
 }
 
-fn signed_coefficient(value: &Fr) -> Int {
+fn signed_coefficient(value: &Prime128Offset6A23801F) -> Int {
     const COEFFICIENTS: [i128; 7] = [-(1i128 << 64), -4, -2, -1, 1, 2, 4];
     let coefficient = COEFFICIENTS
         .into_iter()
-        .find(|candidate| *value == Fr::from_i128(*candidate))
+        .find(|candidate| *value == Prime128Offset6A23801F::from_i128(*candidate))
         .unwrap_or_else(|| panic!("unsupported RV64 R1CS coefficient: {value:?}"));
     Int::from_str(&coefficient.to_string()).unwrap()
 }
@@ -194,7 +194,10 @@ impl JoltState {
         })
     }
 
-    fn sparse_row_to_int(row: &SparseRow<Fr>, vars: &[Int; NUM_VARS_PER_CYCLE]) -> Int {
+    fn sparse_row_to_int(
+        row: &SparseRow<Prime128Offset6A23801F>,
+        vars: &[Int; NUM_VARS_PER_CYCLE],
+    ) -> Int {
         row.iter().fold(Int::from(0), |sum, (index, coefficient)| {
             sum + signed_coefficient(coefficient) * &vars[*index]
         })
@@ -203,7 +206,7 @@ impl JoltState {
     fn add_r1cs_constraints(&self, solver: &mut Solver) {
         // Every listed instruction pins `Halt = 0`, the only column the claimed
         // panic bit scales, so either claim gives the same constraints.
-        let matrices = rv64::rv64_trace_constraints::<Fr>(false);
+        let matrices = rv64::rv64_trace_constraints::<Prime128Offset6A23801F>(false);
         let vars = self.r1cs_vars();
         for ((a, b), c) in matrices.a.iter().zip(&matrices.b).zip(&matrices.c) {
             let a = Self::sparse_row_to_int(a, &vars);
