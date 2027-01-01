@@ -1,9 +1,9 @@
 //! Per-curve parameters of the Dory scheme.
 //!
-//! [`DoryCurve`] ties a Jolt pairing group (`jolt_crypto::Bn254`,
-//! `jolt_crypto::Bls12381`) to dory-pcs's arkworks types for the same curve
-//! and to the Jolt kernels the scheme uses on it. The scheme, commitment,
-//! hint, proof, setup, streaming and transcript code is generic over it.
+//! [`DoryCurve`] ties a Jolt pairing group (`jolt_crypto::Bn254`) to dory-pcs's
+//! arkworks types for the same curve and to the Jolt kernels the scheme uses
+//! on it. The scheme, commitment, hint, proof, setup, streaming and transcript
+//! code is generic over it.
 
 use std::fmt::Debug;
 use std::ops::Deref;
@@ -94,10 +94,9 @@ pub type ArkProof<C> =
 
 /// A pairing curve the Dory scheme is instantiated over.
 ///
-/// Sealed: implemented for `jolt_crypto::Bn254` (feature `bn254`) and
-/// `jolt_crypto::Bls12381` (feature `bls12-381`). Every conversion between
-/// the Jolt and dory-pcs wrappers is exact, since both wrap the same arkworks
-/// value. Its scalars are drawable from a Jolt transcript.
+/// Sealed: implemented for `jolt_crypto::Bn254` (feature `bn254`). Every
+/// conversion between the Jolt and dory-pcs wrappers is exact, since both wrap
+/// the same arkworks value. Its scalars are drawable from a Jolt transcript.
 pub trait DoryCurve: PairingGroup<ScalarField: ChallengeCodec> + Default + Sealed {
     /// dory-pcs's scalar wrapper.
     type ArkFr: DoryField + Debug;
@@ -514,117 +513,5 @@ mod bn254 {
         g1_bytes: 32,
         g2_bytes: 64,
         gt_bytes: 384,
-    );
-}
-
-#[cfg(feature = "bls12-381")]
-mod bls12_381 {
-    use ark_bls12_381::{Fq12, Fr as ArkworksFr, G1Affine, G1Projective, G2Projective};
-    use ark_ec::pairing::PairingOutput;
-    use dory::backends::arkworks::bls12_381::{
-        ArkDoryProof, ArkFr, ArkG1, ArkG2, ArkGT, ArkworksProverSetup, ArkworksVerifierSetup,
-        G1Routines, G2Routines, BLS12_381 as Engine,
-    };
-    use jolt_crypto::ec::bls12_381::batch_addition;
-    use jolt_crypto::{Bls12381 as Curve, Bls12381G1 as JoltG1, Bls12381GT as JoltGT};
-    use jolt_field::Bls12381Fr as JoltFr;
-
-    // jolt-crypto's BLS12-381 vector updates and batch addition return
-    // `Result`s for mismatched lengths and out-of-range indices. These
-    // adapters give them BN254's infallible signatures so `impl_dory_curve!`
-    // stays uniform. Their callers rule out both errors first: the
-    // `DoryRoutines` impls assert equal lengths, and `streaming.rs` only
-    // collects column indices below the base-prefix length.
-    fn batch_g1_additions_multi_affine(
-        bases: &[G1Affine],
-        indices_sets: &[Vec<usize>],
-    ) -> Vec<G1Affine> {
-        match batch_addition::batch_g1_additions_multi_affine(bases, indices_sets) {
-            Ok(sums) => sums,
-            Err(err) => unreachable!("precondition checked by caller: {err}"),
-        }
-    }
-
-    mod glv_g1 {
-        use ark_bls12_381::{Fr, G1Projective};
-        use jolt_crypto::ec::bls12_381::glv::g1;
-
-        pub(super) use g1::fixed_base_vector_msm_g1;
-
-        pub(super) fn vector_add_scalar_mul_g1_online(
-            v: &mut [G1Projective],
-            generators: &[G1Projective],
-            scalar: Fr,
-        ) {
-            if let Err(err) = g1::vector_add_scalar_mul_g1_online(v, generators, scalar) {
-                unreachable!("precondition checked by caller: {err}");
-            }
-        }
-
-        pub(super) fn vector_scalar_mul_add_gamma_g1_online(
-            v: &mut [G1Projective],
-            scalar: Fr,
-            gamma: &[G1Projective],
-        ) {
-            if let Err(err) = g1::vector_scalar_mul_add_gamma_g1_online(v, scalar, gamma) {
-                unreachable!("precondition checked by caller: {err}");
-            }
-        }
-    }
-
-    mod glv_g2 {
-        use ark_bls12_381::{Fr, G2Projective};
-        use jolt_crypto::ec::bls12_381::glv::g2;
-        use rayon::prelude::*;
-
-        /// Runs the online kernel once per scalar: it builds its joint table
-        /// for each scalar, and jolt-crypto has no kernel that shares one
-        /// across scalars.
-        pub(super) fn fixed_base_vector_msm_g2(
-            base: &G2Projective,
-            scalars: &[Fr],
-        ) -> Vec<G2Projective> {
-            scalars
-                .par_iter()
-                .map(|scalar| {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "glv_four_scalar_mul_online returns one point per base and is passed exactly one base"
-                    )]
-                    g2::glv_four_scalar_mul_online(*scalar, &[*base])[0]
-                })
-                .collect()
-        }
-
-        pub(super) fn vector_add_scalar_mul_g2_online(
-            v: &mut [G2Projective],
-            generators: &[G2Projective],
-            scalar: Fr,
-        ) {
-            if let Err(err) = g2::vector_add_scalar_mul_g2_online(v, generators, scalar) {
-                unreachable!("precondition checked by caller: {err}");
-            }
-        }
-
-        pub(super) fn vector_scalar_mul_add_gamma_g2_online(
-            v: &mut [G2Projective],
-            scalar: Fr,
-            gamma: &[G2Projective],
-        ) {
-            if let Err(err) = g2::vector_scalar_mul_add_gamma_g2_online(v, scalar, gamma) {
-                unreachable!("precondition checked by caller: {err}");
-            }
-        }
-    }
-
-    // BN254's 512 KiB cap scaled by the GT width ratio 576 / 384, the
-    // element that dominates every round.
-    impl_dory_curve!(
-        instance_tag: b"/bls12-381",
-        max_serialized_proof_bytes: 768 * 1024,
-        fr_bytes: 32,
-        g1_bytes: 48,
-        g2_bytes: 96,
-        gt_bytes: 576,
     );
 }

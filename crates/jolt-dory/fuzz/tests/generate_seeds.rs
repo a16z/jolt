@@ -4,13 +4,11 @@
 //! garbage.
 //!
 //! Run explicitly, then commit the outputs:
-//! `cargo test --manifest-path crates/jolt-dory/fuzz/Cargo.toml --features bls12-381 -- --ignored`
+//! `cargo test --manifest-path crates/jolt-dory/fuzz/Cargo.toml -- --ignored`
 
 use std::fs;
 use std::path::Path;
 
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::Bls12381;
 use jolt_crypto::Bn254;
 use jolt_dory::{DoryCurve, DorySchemeOf};
 use jolt_field::Field;
@@ -75,6 +73,4 @@ fn generate_deser_commitment_seeds() {
     fs::create_dir_all(&seed_dir).expect("seed directory");
 
     write_seeds::<Bn254>(&seed_dir, "");
-    #[cfg(feature = "bls12-381")]
-    write_seeds::<Bls12381>(&seed_dir, "bls12-381-");
 }

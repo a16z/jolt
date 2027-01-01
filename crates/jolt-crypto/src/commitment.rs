@@ -319,16 +319,6 @@ impl Error for VectorOpeningError {}
 /// (via `scalar_mul` + addition; `JoltGroup` requires `Default == identity`).
 /// Non-group commitment types (e.g., lattice vectors) can implement this
 /// trait directly for their native scalar field.
-#[cfg_attr(
-    all(feature = "bn254", feature = "bls12-381"),
-    doc = r"
-```compile_fail,E0271
-use jolt_crypto::{Bls12381G1, HomomorphicCommitment};
-fn assert_homomorphic<C: HomomorphicCommitment<F>, F: jolt_field::JoltField>() {}
-assert_homomorphic::<Bls12381G1, jolt_field::Fr>();
-```
-"
-)]
 pub trait HomomorphicCommitment<F: JoltField>: Clone + Default {
     #[must_use]
     fn add(c1: &Self, c2: &Self) -> Self;

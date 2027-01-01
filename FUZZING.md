@@ -172,8 +172,7 @@ without forcing every verifier fuzz target into that feature mode.
 (a positive integer, in bytes). libFuzzer reads at most that many bytes of each
 corpus file, so it would mutate a truncated copy of a longer seed or regression;
 `check` rejects such a file. A target whose valid inputs are longer raises the
-cap: `jolt-dory/deser_commitment` sets `max-len = 8192` because a serialized
-verifier setup and a BLS12-381 proof each exceed 4096 bytes.
+cap with `max-len` in `[package.metadata.jolt-fuzz.targets.<name>]`.
 
 ## Interpreting fuzz output
 

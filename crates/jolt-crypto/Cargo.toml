@@ -31,15 +31,6 @@ bn254 = [
   "dep:num-traits",
   "jolt-field/bn254",
 ]
-bls12-381 = [
-  "dep:ark-bls12-381",
-  "dep:ark-ec",
-  "dep:ark-ff",
-  "dep:ark-serialize",
-  "dep:ark-std",
-  "dep:thiserror",
-  "jolt-field/bls12-381",
-]
 parallel = [
   "dep:rayon",
   "jolt-poly/parallel",
@@ -55,7 +46,6 @@ jolt-transcript = { path = "../jolt-transcript", default-features = false }
 serde = { workspace = true, features = ["derive", "alloc"] }
 rand_core = { workspace = true }
 
-ark-bls12-381 = { workspace = true, features = ["curve"], optional = true }
 ark-bn254 = { workspace = true, features = ["curve"], optional = true }
 ark-ec = { workspace = true, optional = true }
 ark-ff = { workspace = true, optional = true }
@@ -65,7 +55,6 @@ num-bigint = { workspace = true, optional = true }
 num-integer = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
-thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
 jolt-optimizations = { workspace = true }
@@ -104,12 +93,3 @@ required-features = ["bn254"]
 [[bench]]
 name = "curves"
 harness = false
-
-[[test]]
-name = "bls12_381_routines"
-required-features = ["bls12-381"]
-
-[[bench]]
-name = "curve_routines"
-harness = false
-required-features = ["bls12-381", "bn254", "parallel"]

@@ -254,8 +254,7 @@ impl<PCS: VerifierCommitmentScheme> ProgramPreprocessing<PCS> {
     /// `field-inline` (selects the domain tag) and on the PCS: `Committed`
     /// carries PCS-specific fields, and
     /// [`VerifierCommitmentScheme::INSTANCE_TAG`] keeps apart two
-    /// instantiations whose `Full` views encode alike (Dory over BN254 and
-    /// over BLS12-381).
+    /// instantiations whose `Full` views encode alike.
     pub(crate) fn digest(&self) -> Result<[u8; 32], VerifierError> {
         // The tag is hashed unframed, so an empty one adds nothing to the
         // preimage. Under one domain, tags that differ give different

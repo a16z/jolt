@@ -35,8 +35,6 @@
 //! - `bn254` (default): BN254 `Fr`/`Fq` wrapping arkworks, plus
 //!   `WideAccumulator`, a 9-limb accumulator with deferred Montgomery
 //!   reduction (first-party Barrett/Montgomery kernels).
-//! - `bls12-381`: BLS12-381 scalar and base fields wrapping arkworks. The
-//!   scalar field shares its Montgomery and Barrett kernels with BN254.
 //! - `solinas`: fully first-party pseudo-Mersenne fields `p = 2^k − c` —
 //!   `Fp32`/`Fp64` stamped from one fold algebra plus the hand-written
 //!   two-limb `Fp128`; cyclotomic extension towers `FpExt2`/`FpExt4`/
@@ -51,7 +49,6 @@
 //! # Feature flags
 //!
 //! - `bn254` (default) — the arkworks-backed BN254 backend.
-//! - `bls12-381` — the arkworks-backed BLS12-381 backend.
 //! - `solinas` — the pseudo-Mersenne backend (scalar, extension, unreduced,
 //!   packed, and the conditional-parallelism helpers in
 //!   `solinas::parallel`).
@@ -103,12 +100,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod accum;
-#[cfg(any(
-    feature = "bn254",
-    feature = "bls12-381",
-    feature = "solinas",
-    feature = "binary"
-))]
+#[cfg(any(feature = "bn254", feature = "solinas", feature = "binary"))]
 macro_rules! zeroed_field_vec {
     () => {
         #[inline]
@@ -126,18 +118,11 @@ macro_rules! zeroed_field_vec {
 mod algebra;
 #[cfg(feature = "binary")]
 mod binary;
-#[cfg(feature = "bls12-381")]
-pub mod bls12_381;
 #[cfg(feature = "bn254")]
 mod bn254;
 #[cfg(all(
     feature = "spongefish",
-    any(
-        feature = "bn254",
-        feature = "bls12-381",
-        feature = "solinas",
-        feature = "binary"
-    )
+    any(feature = "bn254", feature = "solinas", feature = "binary")
 ))]
 mod encoding;
 mod extension;
@@ -146,7 +131,7 @@ mod fp128_accumulators;
 mod limbs;
 mod ops;
 mod packed;
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 mod prime_field;
 mod schedules;
 pub mod signed;
@@ -191,8 +176,6 @@ compile_error!(
 );
 #[cfg(feature = "binary")]
 pub use binary::{F128, F192, F64, F8};
-#[cfg(feature = "bls12-381")]
-pub use bls12_381::{Fq as Bls12381Fq, Fr as Bls12381Fr};
 #[cfg(feature = "bn254")]
 pub use bn254::{Fq, Fr, FrSignedProductAccumulator, FrSmallScalarAccumulator, WideAccumulator};
 pub use extension::{Ext2Config, Ext2NonResidueKind, ExtField, MulBaseUnreduced, NegOneNr, TwoNr};

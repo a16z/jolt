@@ -18,15 +18,8 @@
 
 #[cfg(feature = "binary")]
 use jolt_field::CanonicalBytes;
-#[cfg(any(
-    feature = "solinas",
-    feature = "bn254",
-    feature = "bls12-381",
-    feature = "binary"
-))]
+#[cfg(any(feature = "solinas", feature = "bn254", feature = "binary"))]
 use jolt_field::CanonicalEncoding;
-#[cfg(feature = "bls12-381")]
-use jolt_field::{Bls12381Fq, Bls12381Fr};
 #[cfg(feature = "solinas")]
 use jolt_field::{
     Ext2, ExtField, Fp128, Fp32, Fp64, FpExt4, FpExt8, Prime128Offset275, Prime24Offset3,
@@ -99,14 +92,6 @@ mod sealed {
 /// cap allows at most 299,593 < 2^19 elements, so the whole message has
 /// TV < 2^-177, within the 2^-161 budget; the width would meet the budget up
 /// to 2^35 elements.
-///
-/// # BLS12-381 (`bls12-381`)
-///
-/// `Bls12381Fr` reduces 56 bytes per element and `Bls12381Fq` reduces 72
-/// bytes per element. Both widths are whole words. The respective moduli
-/// have 255 and 381 bits, leaving 193 and 195 bits of slack. By the same TV
-/// bound as BN254, even a message of 2^19 elements has TV below 2^-176
-/// for either field.
 ///
 /// # Binary fields (`binary`)
 ///
@@ -346,7 +331,7 @@ extension_codec!(FpExt4, 4);
 #[cfg(feature = "solinas")]
 extension_codec!(FpExt8, 8);
 
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 macro_rules! reduction_codec {
     ($($field:ident => $width:literal),+ $(,)?) => {$(
         impl Sealed for $field {}
@@ -379,9 +364,6 @@ macro_rules! reduction_codec {
 
 #[cfg(feature = "bn254")]
 reduction_codec!(Fr => 56, Fq => 56);
-
-#[cfg(feature = "bls12-381")]
-reduction_codec!(Bls12381Fr => 56, Bls12381Fq => 72);
 
 // F8/F64/F128 checked decoding wraps the entire little-endian integer;
 // F192 checked decoding accepts every 24-byte tuple of three F64 coordinates.

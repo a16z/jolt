@@ -25,6 +25,3 @@ pub use commitment::{
 
 #[cfg(feature = "bn254")]
 pub use ec::bn254::{Bn254, Bn254G1, Bn254G2, Bn254GT};
-
-#[cfg(feature = "bls12-381")]
-pub use ec::bls12_381::{Bls12381, Bls12381G1, Bls12381G2, Bls12381GT};
