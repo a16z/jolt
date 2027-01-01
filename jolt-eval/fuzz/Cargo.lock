@@ -493,7 +493,6 @@ name = "common"
 version = "0.2.0"
 dependencies = [
  "allocative 0.4.0",
- "ark-serialize",
  "serde",
  "syn 3.0.10",
 ]
@@ -1468,7 +1467,6 @@ dependencies = [
 name = "jolt-program"
 version = "0.1.0"
 dependencies = [
- "ark-serialize",
  "common",
  "jolt-riscv",
  "object 0.41.0",
@@ -1516,7 +1514,6 @@ dependencies = [
 name = "jolt-riscv"
 version = "0.1.0"
 dependencies = [
- "ark-serialize",
  "serde",
  "strum",
  "thiserror",
@@ -2595,7 +2592,6 @@ name = "tracer"
 version = "0.2.0"
 dependencies = [
  "addr2line",
- "ark-serialize",
  "clap",
  "common",
  "derive_more",
@@ -2610,7 +2606,6 @@ dependencies = [
  "postcard",
  "rayon",
  "serde",
- "serde_json",
  "strum",
  "strum_macros",
  "thiserror",

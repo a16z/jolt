@@ -79,3 +79,23 @@ macro_rules! curve_serialization_tests {
 use jolt_crypto::{Bn254, Bn254G1, Bn254G2, Bn254GT};
 #[cfg(feature = "bn254")]
 curve_serialization_tests!(bn254, Bn254, Bn254G1, Bn254G2, Bn254GT);
+
+/// A sequence of `NoCommitment` decodes only when empty. An element that
+/// decoded from zero bytes would cost the decoder one step per announced
+/// element with nothing behind the count.
+#[test]
+#[expect(clippy::expect_used, reason = "tests should fail loudly")]
+fn no_commitment_is_never_decoded() {
+    use jolt_crypto::NoCommitment;
+
+    let config = bincode::config::standard();
+    let (empty, consumed): (Vec<NoCommitment>, _) =
+        bincode::serde::decode_from_slice(&[0], config).expect("empty sequence");
+    assert_eq!((empty, consumed), (Vec::new(), 1));
+    for count in [3u64, u64::MAX] {
+        let encoded = bincode::serde::encode_to_vec(count, config).expect("encode count");
+        assert!(
+            bincode::serde::decode_from_slice::<Vec<NoCommitment>, _>(&encoded, config).is_err()
+        );
+    }
+}

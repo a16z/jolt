@@ -1,14 +1,5 @@
 [workspace]
 
-# The fuzz sub-workspace does not inherit the root workspace's `[patch.crates-io]`.
-# tracer and jolt-program pull `ark-serialize` (and transitively `ark-ff`) which
-# must resolve to the a16z fork so serialized types match the rest of the tree.
-[patch.crates-io]
-ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
-ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
-ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
-ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
-
 [package]
 name = "tracer-fuzz"
 version = "0.0.0"

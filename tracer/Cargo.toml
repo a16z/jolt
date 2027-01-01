@@ -30,7 +30,6 @@ std = [
   "object/std",
   "tracing/std",
   "postcard/use-std",
-  "serde_json/std",
 ]
 test-utils = ["dep:rand"]
 field-inline = [
@@ -55,10 +54,8 @@ object.workspace = true
 tracing = { workspace = true, features = [
   "attributes",
 ], default-features = false }
-ark-serialize.workspace = true
 derive_more.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 strum_macros.workspace = true
 strum.workspace = true
 rand = { workspace = true, optional = true }
@@ -78,6 +75,7 @@ ignored = ["strum"]
 [dev-dependencies]
 rand.workspace = true
 blake3.workspace = true
+serde_json = { workspace = true, features = ["std"] }
 # Owns the guest build cache location the tests and example harnesses build into.
 jolt-host.workspace = true
 # Linked by the trace_* example harnesses for inline inventory registration.

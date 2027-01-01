@@ -1,7 +1,5 @@
 #[cfg(feature = "std")]
 use allocative::Allocative;
-#[cfg(feature = "std")]
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use core::{
     error::Error,
     fmt::{Display, Formatter, Result as FmtResult},
@@ -135,12 +133,12 @@ impl Error for MemoryLayoutError {}
 /// The advice fields are *not* public: they hold the prover's private inputs,
 /// populated so the emulator can service loads from the advice memory regions.
 /// The verifier never reads them (advice is bound through polynomial
-/// commitments), so both serialization impls emit them as empty to keep
+/// commitments), so serialization emits them as empty to keep
 /// private bytes out of any serialized device (e.g. a host publishing
 /// `program_io` alongside a proof). Deserialization still accepts populated
 /// advice fields, so pre-existing blobs decode unchanged.
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "std", derive(Allocative, CanonicalDeserialize))]
+#[cfg_attr(feature = "std", derive(Allocative))]
 pub struct JoltDevice {
     pub inputs: Vec<u8>,
     /// Private prover input; serialized as empty (see struct docs).
@@ -163,36 +161,6 @@ fn serialize_advice_stripped<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     Vec::<u8>::new().serialize(serializer)
-}
-
-/// Mirrors the derived impl except that the advice fields are written as
-/// empty vectors — advice bytes are private inputs and must not leave the
-/// host in a serialized device.
-#[cfg(feature = "std")]
-impl CanonicalSerialize for JoltDevice {
-    fn serialize_with_mode<W: ark_serialize::Write>(
-        &self,
-        mut writer: W,
-        compress: ark_serialize::Compress,
-    ) -> Result<(), ark_serialize::SerializationError> {
-        let empty_advice = Vec::<u8>::new();
-        self.inputs.serialize_with_mode(&mut writer, compress)?;
-        empty_advice.serialize_with_mode(&mut writer, compress)?;
-        empty_advice.serialize_with_mode(&mut writer, compress)?;
-        self.outputs.serialize_with_mode(&mut writer, compress)?;
-        self.panic.serialize_with_mode(&mut writer, compress)?;
-        self.memory_layout
-            .serialize_with_mode(&mut writer, compress)
-    }
-
-    fn serialized_size(&self, compress: ark_serialize::Compress) -> usize {
-        let empty_advice = Vec::<u8>::new();
-        self.inputs.serialized_size(compress)
-            + 2 * empty_advice.serialized_size(compress)
-            + self.outputs.serialized_size(compress)
-            + self.panic.serialized_size(compress)
-            + self.memory_layout.serialized_size(compress)
-    }
 }
 
 impl JoltDevice {
@@ -402,10 +370,7 @@ impl Default for MemoryConfig {
 /// past the end of the domain. Stores to code, canary, input and advice words
 /// must keep their values.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "std",
-    derive(Allocative, CanonicalSerialize, CanonicalDeserialize)
-)]
+#[cfg_attr(feature = "std", derive(Allocative))]
 pub struct MemoryLayout {
     /// The total size of the elf's sections, including the .text, .data, .rodata, and .bss sections.
     pub program_size: u64,
@@ -947,30 +912,6 @@ mod tests {
         device.outputs = vec![7, 8];
         device.panic = true;
         device
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn canonical_serialization_strips_advice() {
-        use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-
-        let device = device_with_advice();
-        let mut public_device = device.clone();
-        public_device.trusted_advice.clear();
-        public_device.untrusted_advice.clear();
-
-        let mut bytes = Vec::new();
-        device.serialize_compressed(&mut bytes).unwrap();
-        assert_eq!(bytes.len(), device.compressed_size());
-
-        let mut public_bytes = Vec::new();
-        public_device
-            .serialize_compressed(&mut public_bytes)
-            .unwrap();
-        assert_eq!(bytes, public_bytes);
-
-        let roundtrip = JoltDevice::deserialize_compressed(bytes.as_slice()).unwrap();
-        assert_eq!(roundtrip, public_device);
     }
 
     #[test]
