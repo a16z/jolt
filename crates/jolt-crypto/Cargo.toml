@@ -57,10 +57,8 @@ num-traits = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
-jolt-optimizations = { workspace = true }
 ark-std = { workspace = true }
 rand_chacha = { workspace = true }
-sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 bincode = { workspace = true }
 criterion = { workspace = true }

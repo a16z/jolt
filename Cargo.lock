@@ -3545,7 +3545,6 @@ dependencies = [
  "bincode 2.0.1",
  "criterion",
  "jolt-field",
- "jolt-optimizations",
  "jolt-poly",
  "jolt-transcript",
  "num-bigint",
@@ -3556,7 +3555,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "sha2 0.11.1",
 ]
 
 [[package]]
