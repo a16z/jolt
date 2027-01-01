@@ -45,6 +45,7 @@ fn fibonacci() -> ProfileArgs {
         streaming: None,
         guest_elf: None,
         input_file: None,
+        advice_file: None,
         result_json: None,
         #[cfg(feature = "akita")]
         akita_chunk_profile: AkitaChunkProfile::new(1, 0),
