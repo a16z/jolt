@@ -67,8 +67,8 @@
 //! # Byte compatibility (hard invariants)
 //!
 //! Wire and transcript encodings are byte-identical to `jolt-field` at the
-//! rebuild baseline, for both backends, so replacing that crate cannot
-//! change proof bytes:
+//! rebuild baseline for the fields that existed there. All backends follow
+//! these encoding contracts:
 //!
 //! - Proof/wire serialization is serde + bincode over canonical
 //!   little-endian bytes (see [`impl_serde_bytes!`]); deserialization
@@ -131,6 +131,8 @@ mod fp128_accumulators;
 mod limbs;
 mod ops;
 mod packed;
+#[cfg(feature = "bn254")]
+mod prime_field;
 mod schedules;
 pub mod signed;
 #[cfg(feature = "solinas")]

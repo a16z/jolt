@@ -5,7 +5,9 @@ use jolt_akita::{
     AkitaChunkProfile, AkitaField, AkitaNativeBatchPolynomials, AkitaNativeBatching,
     AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams, AKITA_ONE_HOT_K16,
 };
-use jolt_openings::{BatchOpeningScheme, CommitmentScheme, OpeningsError};
+use jolt_openings::{
+    BatchOpeningScheme, CommitmentScheme, OpeningsError, VerifierCommitmentScheme,
+};
 use jolt_poly::{MultilinearPoly, OneHotIndexOrder, OneHotPolynomial};
 use jolt_transcript::{prover_transcript, Blake2b512};
 
@@ -18,7 +20,7 @@ fn one_hot_setup(
     max_polys: usize,
 ) -> (
     <AkitaScheme as CommitmentScheme>::ProverSetup,
-    <AkitaScheme as CommitmentScheme>::VerifierSetup,
+    <AkitaScheme as VerifierCommitmentScheme>::VerifierSetup,
 ) {
     AkitaScheme::setup(AkitaSetupParams::one_hot_only(
         NUM_VARS,

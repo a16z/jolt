@@ -30,7 +30,7 @@ use jolt_claims::protocols::{
 use jolt_claims::NoChallenges;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_riscv::JoltInstructionRow;
 use jolt_transcript::FieldTranscript;
 
@@ -164,7 +164,7 @@ impl<F: JoltField> Stage6bSumchecks<F> {
         eta: Option<F>,
     ) -> Result<Self, VerifierError>
     where
-        PCS: CommitmentScheme<Field = F>,
+        PCS: VerifierCommitmentScheme<Field = F>,
         VC: VectorCommitment<Field = F>,
     {
         // The pre-/around-6a draws consumed by the legs ride on the stage-6a

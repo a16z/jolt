@@ -1,4 +1,5 @@
-//! Fixed-tape, little-endian field challenge codecs.
+//! Fixed-tape, little-endian challenge codecs for field elements and raw
+//! bytes.
 //!
 //! Each call is one verifier message: all elements share a conventional total
 //! variation (TV) budget of at most 2^-161. The soundness theorem charges twice
@@ -33,7 +34,6 @@ use jolt_field::{F128, F192, F64, F8};
 use spongefish::instantiations::Keccak;
 use spongefish::{DuplexSpongeInterface, VerificationError};
 
-#[cfg(any(feature = "solinas", feature = "binary"))]
 use crate::codec::WORD_BYTES;
 #[cfg(feature = "transcript-blake2b")]
 use crate::Blake2b512;
@@ -45,7 +45,8 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Decodes a fixed-length uniform byte tape into one message of field elements.
+/// Decodes a fixed-length uniform byte tape into one message of challenges:
+/// field elements, or raw bytes for [`ChallengeBytes`].
 ///
 /// Implementations must budget conventional TV ≤ 2^-161 for the entire message,
 /// including rejection-pool exhaustion, rather than for each element separately.
@@ -99,6 +100,13 @@ mod sealed {
 /// making the map a bijection with zero bias and no exhaustion. An `F8`
 /// message squeezes `ceil(len / 8)` words and decodes its first `len` bytes.
 ///
+/// # Bytes
+///
+/// [`ChallengeBytes<N>`] copies `N` squeezed bytes into each challenge. The
+/// map is the identity, so it has zero bias and no exhaustion. A message of
+/// `len` challenges squeezes `ceil(len·N / 8)` words and decodes its first
+/// `len·N` bytes, as for `F8`.
+///
 /// The trait is sealed: every implementation lives in this module, next to
 /// the argument for its TV bound.
 ///
@@ -133,9 +141,6 @@ pub trait ChallengeCodec: Sized + Sealed {
 /// A sponge whose squeezed bytes are uniform, up to the sponge's own
 /// security. Field challenges are decoded from raw squeezed bytes, so the
 /// codecs' TV bounds hold only on such a sponge.
-///
-/// `PoseidonSponge` is not one: each block it squeezes is the little-endian
-/// encoding of a BN254 scalar, whose top bits are far from uniform.
 ///
 /// It is public because it bounds the sponge of the public
 /// `FieldTranscript<F>` implementations. Callers name it only as that bound
@@ -323,13 +328,9 @@ extension_codec!(FpExt4, 4);
 #[cfg(feature = "solinas")]
 extension_codec!(FpExt8, 8);
 
-/// Bytes per BN254 element in every message: seven words.
-#[cfg(feature = "bn254")]
-const BN254_ELEMENT_BYTES: usize = 56;
-
 #[cfg(feature = "bn254")]
 macro_rules! reduction_codec {
-    ($($field:ident),+ $(,)?) => {$(
+    ($($field:ident => $width:literal),+ $(,)?) => {$(
         impl Sealed for $field {}
 
         impl ChallengeCodec for $field {
@@ -337,11 +338,11 @@ macro_rules! reduction_codec {
                 ChallengeSetSize::from_limbs(<Self as CanonicalEncoding>::CHALLENGE_SET_LIMBS);
 
             fn challenge_bytes(len: usize) -> Option<usize> {
-                len.checked_mul(BN254_ELEMENT_BYTES)
+                len.checked_mul($width)
             }
 
             fn decode_challenge(bytes: &[u8]) -> Option<Self> {
-                (bytes.len() == BN254_ELEMENT_BYTES).then(|| Self::from_bytes_le_reduced(bytes))
+                (bytes.len() == $width).then(|| Self::from_bytes_le_reduced(bytes))
             }
 
             fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>> {
@@ -349,7 +350,7 @@ macro_rules! reduction_codec {
                     return None;
                 }
                 let mut result = Vec::with_capacity(len);
-                for chunk in bytes.chunks_exact(BN254_ELEMENT_BYTES) {
+                for chunk in bytes.chunks_exact($width) {
                     result.push(Self::from_bytes_le_reduced(chunk));
                 }
                 Some(result)
@@ -359,7 +360,7 @@ macro_rules! reduction_codec {
 }
 
 #[cfg(feature = "bn254")]
-reduction_codec!(Fr, Fq);
+reduction_codec!(Fr => 56, Fq => 56);
 
 // F8/F64/F128 checked decoding wraps the entire little-endian integer;
 // F192 checked decoding accepts every 24-byte tuple of three F64 coordinates.
@@ -404,6 +405,58 @@ macro_rules! binary_codec {
 
 #[cfg(feature = "binary")]
 binary_codec!(F8, F64, F128, F192);
+
+/// `N` uniform bytes as one challenge, for protocols whose verifier message
+/// is a bit string rather than a field element: for example a proof-of-work
+/// bit followed by a label that the protocol reads in its own alphabet.
+///
+/// Its codec is the identity on squeezed bytes ([`ChallengeCodec`], "Bytes"),
+/// so every `N`-byte string is equally likely and the protocol can count bad
+/// challenges exactly. It works with every [`FieldTranscript`] implementation,
+/// like a field.
+///
+/// [`FieldTranscript`]: crate::FieldTranscript
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChallengeBytes<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> ChallengeBytes<N> {
+    /// The challenges' total width in bytes, `len·N`.
+    fn width(len: usize) -> Option<usize> {
+        len.checked_mul(N)
+    }
+}
+
+impl<const N: usize> Sealed for ChallengeBytes<N> {}
+
+impl<const N: usize> ChallengeCodec for ChallengeBytes<N> {
+    /// `2^(8N)`, saturating at `2^256 − 1` from `N = 32` on.
+    const CHALLENGE_SET_SIZE: ChallengeSetSize =
+        ChallengeSetSize::power_of_two(if N < 32 { 8 * N as u32 } else { 256 });
+
+    fn challenge_bytes(len: usize) -> Option<usize> {
+        Self::width(len)?.checked_next_multiple_of(WORD_BYTES)
+    }
+
+    fn decode_challenge(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::challenge_bytes(1)? {
+            return None;
+        }
+        Some(Self(bytes.get(..N)?.try_into().ok()?))
+    }
+
+    fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>> {
+        if bytes.len() != Self::challenge_bytes(len)? {
+            return None;
+        }
+        let mut result = Vec::with_capacity(len);
+        for index in 0..len {
+            let start = Self::width(index)?;
+            let chunk = bytes.get(start..start.checked_add(N)?)?;
+            result.push(Self(chunk.try_into().ok()?));
+        }
+        Some(result)
+    }
+}
 
 /// Bytes squeezed for a message of `len` elements of `F`.
 ///

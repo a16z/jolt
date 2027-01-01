@@ -3,7 +3,7 @@ use jolt_claims::protocols::field_inline::FieldRegistersTraceDimensions;
 use jolt_claims::protocols::jolt::{geometry::dimensions::JoltFormulaDimensions, JoltRelationId};
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_transcript::FieldTranscript;
 
 #[cfg(feature = "field-inline")]
@@ -89,22 +89,11 @@ pub fn verify<PCS, VC, T, ZkProof>(
     stage4: &Stage4Output<PCS::Field, VC::Output>,
 ) -> Result<Stage5Output<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {
-    let log_k = crate::num::ilog2(checked.ram_K);
-    let trace_dimensions = formula_dimensions.trace;
-
-    let sumchecks = Stage5Sumchecks {
-        instruction_read_raf: InstructionReadRaf::new(formula_dimensions.instruction_read_raf),
-        ram_ra_claim_reduction: RamRaClaimReduction::new(trace_dimensions, log_k),
-        registers_val_evaluation: RegistersValEvaluation::new(trace_dimensions),
-        #[cfg(feature = "field-inline")]
-        field_registers_val_evaluation: FieldRegistersValEvaluation::new(
-            FieldRegistersTraceDimensions::new(trace_dimensions.log_t()),
-        ),
-    };
+    let sumchecks = build_stage5_batch(checked.ram_K, formula_dimensions);
 
     // Draw each relation's batching gamma in declaration order (instruction, then RAM);
     // registers draws nothing, and neither does the `field-inline` value-evaluation member.
@@ -177,5 +166,23 @@ where
             output_points,
             instruction_r_address,
         }))
+    }
+}
+
+pub(crate) fn build_stage5_batch<F: JoltField>(
+    ram_words: usize,
+    formula_dimensions: &JoltFormulaDimensions,
+) -> Stage5Sumchecks<F> {
+    let address_bits = crate::num::ilog2(ram_words);
+    let trace_dimensions = formula_dimensions.trace;
+
+    Stage5Sumchecks {
+        instruction_read_raf: InstructionReadRaf::new(formula_dimensions.instruction_read_raf),
+        ram_ra_claim_reduction: RamRaClaimReduction::new(trace_dimensions, address_bits),
+        registers_val_evaluation: RegistersValEvaluation::new(trace_dimensions),
+        #[cfg(feature = "field-inline")]
+        field_registers_val_evaluation: FieldRegistersValEvaluation::new(
+            FieldRegistersTraceDimensions::new(trace_dimensions.log_t()),
+        ),
     }
 }

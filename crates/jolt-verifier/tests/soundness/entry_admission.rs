@@ -8,14 +8,14 @@
 use std::sync::Arc;
 
 use jolt_crypto::VectorCommitment;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_verifier::{JoltVerifierPreprocessing, ProgramPreprocessing, VerifierError};
 
 fn with_padding_entry<PCS, VC>(
     preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
 ) -> JoltVerifierPreprocessing<PCS, VC>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     JoltVerifierPreprocessing<PCS, VC>: Clone,
 {

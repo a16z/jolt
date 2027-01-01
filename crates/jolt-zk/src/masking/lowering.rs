@@ -109,6 +109,17 @@ impl OperandShapeDomain {
         Self { rule, ..self }
     }
 
+    /// Number of auxiliary slots allocated in this domain so far.
+    ///
+    /// Callers combining an opening backend's leading auxiliary block with
+    /// Jolt's trailing auxiliary slots read this count right after
+    /// `count_masked` and before extending the domain, so the split offset is
+    /// preserved without consuming `self`.
+    #[must_use]
+    pub const fn auxiliary_count(&self) -> usize {
+        self.slots.next
+    }
+
     /// The pad layout: `base` message slots, the auxiliary slots counted,
     /// and the operand pads recorded.
     ///

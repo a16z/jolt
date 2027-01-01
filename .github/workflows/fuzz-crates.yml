@@ -123,14 +123,14 @@ jobs:
           esac
 
           echo "name=$profile" >> "$GITHUB_OUTPUT"
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           toolchain: nightly-2026-08-24
           components: llvm-tools-preview,rust-src
           target: ${{ matrix.workspace == 'jolt-eval' && 'riscv64imac-unknown-none-elf' || '' }}
           cache: false
       - name: Install pinned cargo-fuzz
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-fuzz@0.13.2
       # Caches follow rust.yml's strategy: only main saves, because a
@@ -233,3 +233,8 @@ jobs:
           path: ${{ matrix.directory }}/coverage/
           if-no-files-found: error
           retention-days: 14
+      # The jolt-eval targets build guests into target/jolt-guest-targets, and
+      # Swatinem/rust-cache saves target/ on main. See the same step in rust.yml.
+      - name: Drop guest builds before the cache save
+        if: always() && matrix.workspace == 'jolt-eval'
+        run: rm -rf target/jolt-guest-targets

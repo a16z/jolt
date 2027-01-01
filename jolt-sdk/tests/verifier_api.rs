@@ -2,9 +2,25 @@
 // These fixtures contain Dory proofs; Akita uses a different proof envelope.
 #[cfg(all(feature = "host", not(feature = "akita")))]
 mod tests {
+    use jolt_field::CanonicalEncoding;
     use jolt_sdk::{
         deserialize_verifier_object, JoltDevice, JoltVerifierPreprocessing, RV64IMACProof,
-        VerifierTranscript,
+        VerifierField, VerifierPCS, VerifierTranscript, VerifierVC,
+    };
+
+    /// The published order of BN254's scalar field (EIP-197) as
+    /// little-endian limbs.
+    const SCALAR_FIELD_ORDER: [u64; 4] = [
+        0x43e1_f593_f000_0001,
+        0x2833_e848_79b9_7091,
+        0xb850_45b6_8181_585d,
+        0x3064_4e72_e131_a029,
+    ];
+
+    const _: () = {
+        let [a0, a1, a2, a3] = <VerifierField as CanonicalEncoding>::CHALLENGE_SET_LIMBS;
+        let [b0, b1, b2, b3] = SCALAR_FIELD_ORDER;
+        assert!(a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3);
     };
 
     #[test]
@@ -39,9 +55,9 @@ mod tests {
         let start = std::time::Instant::now();
         println!("Verifying proof...");
         let result = jolt_sdk::jolt_verifier::verify::<
-            jolt_sdk::VerifierField,
-            jolt_sdk::VerifierPCS,
-            jolt_sdk::VerifierVC,
+            VerifierField,
+            VerifierPCS,
+            VerifierVC,
             VerifierTranscript<'_>,
         >(&preprocessing, &device, &proof, None);
         let duration = start.elapsed();

@@ -10,7 +10,7 @@ pub(super) fn add_stage1<F, PCS, VC, ZkProof>(
 ) -> Result<Builder<F, VC::Output>, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>,
+    PCS: VerifierCommitmentScheme<Field = F>,
     VC: VectorCommitment<Field = F>,
     VC::Output: Clone,
 {
@@ -135,7 +135,7 @@ fn stage1_spartan_outer_output_expr<F: JoltField>(
 ) -> VerifierExpr<F> {
     use crate::stages::relations::SymbolicOf;
     use crate::stages::stage1::outer_remainder::OuterRemainder;
-    map_expr(SymbolicOf::<F, OuterRemainder<F>>::new(dimensions.clone()).output_expression())
+    map_output_expr(SymbolicOf::<F, OuterRemainder<F>>::new(dimensions.clone()).output_expression())
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use dory::primitives::arithmetic::Group;
 use jolt_dory::{DoryCommitment, DoryProof, DoryScheme, DoryVerifierSetup};
 use jolt_field::{Field, Fr};
-use jolt_openings::CommitmentScheme;
+use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 use jolt_poly::Polynomial;
 use jolt_transcript::{prover_transcript, Blake2b512};
 use libfuzzer_sys::fuzz_target;

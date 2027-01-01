@@ -1,6 +1,7 @@
 //! Arithmetic benchmark coverage for the 63-bit carry-preserving scalar and
-//! packed kernels introduced by the Akita #427 port, and for quadratic
-//! extension multiplication over the full-word prime `2^64 - 59`.
+//! packed kernels introduced by the Akita #427 port, quadratic extension
+//! multiplication and `dot_base` over the full-word prime `2^64 - 59`, and
+//! `dot_base` over the generic non-residue prime `2^62 - 143`.
 //!
 //! Run with:
 //! `cargo bench -p jolt-algebra --no-default-features --features solinas --bench fp64_kernels`
@@ -9,7 +10,8 @@
 mod harness {
     use criterion::Criterion;
     use jolt_algebra::{
-        Ext2, Field, Fp64, FpExt2, NegOneNr, Packed, Prime64Offset59, Ring, WithPacking,
+        Ext2, Ext2Config, Field, Fp64, FpExt2, MulBaseUnreduced, NegOneNr, Packed, Prime64Offset59,
+        Ring, WithPacking,
     };
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
@@ -23,6 +25,15 @@ mod harness {
     type E64 = Ext2<F64>;
     type PE64 = <E64 as WithPacking>::Packing;
     type E64NegOne = FpExt2<F64, NegOneNr>;
+
+    // Exercise a non-residue without a dedicated extension multiply.
+    type F62 = Fp64<{ (1 << 62) - 143 }>;
+    struct ThreeNr;
+    impl Ext2Config<F62> for ThreeNr {
+        fn non_residue() -> F62 {
+            F62::from_u64(3)
+        }
+    }
 
     pub(crate) fn bench(c: &mut Criterion) {
         let mut rng = ChaCha20Rng::seed_from_u64(0xA427_0063);
@@ -71,6 +82,10 @@ mod harness {
         let _ = group.bench_function("ext2_packed_mul", |bencher| {
             bencher.iter(|| black_box(pea) * black_box(peb));
         });
+        let scalars: Vec<F64> = (0..chain.len()).map(|_| F64::random(&mut rng)).collect();
+        let _ = group.bench_function("ext2_dot_base_1024", |bencher| {
+            bencher.iter(|| E64::dot_base(black_box(&chain), black_box(&scalars)));
+        });
         let _ = group.bench_function("ext2_dependent_mul_1024", |bencher| {
             bencher.iter(|| {
                 chain
@@ -79,6 +94,13 @@ mod harness {
             });
         });
         group.finish();
+
+        type E62 = FpExt2<F62, ThreeNr>;
+        let powers: Vec<E62> = (0..1024).map(|_| E62::random(&mut rng)).collect();
+        let scalars: Vec<F62> = (0..1024).map(|_| F62::random(&mut rng)).collect();
+        let _ = c.bench_function("fp64_prime62_offset143/ext2_dot_base_1024", |bencher| {
+            bencher.iter(|| E62::dot_base(black_box(&powers), black_box(&scalars)));
+        });
     }
 }
 

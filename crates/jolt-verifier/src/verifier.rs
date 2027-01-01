@@ -9,11 +9,11 @@ use jolt_claims::protocols::jolt::{JoltOneHotConfig, JoltReadWriteConfig};
 use jolt_crypto::HomomorphicCommitment;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 #[cfg(feature = "akita")]
-use jolt_openings::GroupBatchOpening;
+use jolt_openings::VerifierGroupBatchOpening;
 #[cfg(not(feature = "akita"))]
-use jolt_openings::{AdditivelyHomomorphic, ZkOpeningScheme};
+use jolt_openings::{VerifierAdditivelyHomomorphic, VerifierZkOpeningScheme};
 use jolt_program::preprocess::ram::write_protected_word_intervals;
 use jolt_program::preprocess::{compute_max_ram_k, compute_min_ram_k};
 use jolt_sumcheck::SumcheckProof;
@@ -37,7 +37,7 @@ use crate::{
         JOLT_VERIFIER_CONFIG, JOLT_VERIFIER_INSTRUCTION_PROFILE, MIN_PADDED_TRACE_LENGTH,
     },
     num,
-    preprocessing::JoltVerifierPreprocessing,
+    preprocessing::{JoltVerifierPreprocessing, ProgramPreprocessing},
     proof::{JoltProof, TracePolynomialOrder},
     stages::{
         stage1, stage2, stage3, stage4, stage5, stage6a, stage6b, stage7, stage8,
@@ -55,9 +55,9 @@ pub fn verify<'a, F, PCS, VC, T>(
 ) -> Result<(), VerifierError>
 where
     F: JoltField + Encoding,
-    PCS: CommitmentScheme<Field = F>
-        + AdditivelyHomomorphic
-        + ZkOpeningScheme<HidingCommitment = VC::Output>,
+    PCS: VerifierCommitmentScheme<Field = F>
+        + VerifierAdditivelyHomomorphic
+        + VerifierZkOpeningScheme<HidingCommitment = VC::Output>,
     PCS::Output: Encoding + HomomorphicCommitment<F>,
     VC: VectorCommitment<Field = F>,
     VC::Output: Copy + HomomorphicCommitment<F> + Encoding,
@@ -195,7 +195,7 @@ pub fn verify<'a, F, PCS, VC, T>(
 ) -> Result<(), VerifierError>
 where
     F: JoltField + Encoding,
-    PCS: CommitmentScheme<Field = F> + GroupBatchOpening,
+    PCS: VerifierGroupBatchOpening<Field = F>,
     PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
     PCS::VerifierSetup: OneHotTraceSetupMetadata,
     VC: VectorCommitment<Field = F>,
@@ -227,7 +227,7 @@ pub fn verify_with_context<'a, F, PCS, VC, T>(
 ) -> Result<(), VerifierError>
 where
     F: JoltField + Encoding,
-    PCS: CommitmentScheme<Field = F> + GroupBatchOpening,
+    PCS: VerifierGroupBatchOpening<Field = F>,
     PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
     PCS::VerifierSetup: OneHotTraceSetupMetadata,
     VC: VectorCommitment<Field = F>,
@@ -414,7 +414,7 @@ pub fn validate_and_seed_transcript<PCS, VC, T, ZkProof>(
     new_transcript: impl FnOnce(&JoltStatement<'_>) -> T,
 ) -> Result<(CheckedInputs, T), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     PCS::Output: Encoding,
     VC: VectorCommitment<Field = PCS::Field>,
     VC::Output: Encoding,
@@ -463,6 +463,34 @@ pub struct CheckedInputs {
     pub precommitted: PrecommittedSchedule,
 }
 
+pub(crate) fn validate_program_profile<PCS: VerifierCommitmentScheme>(
+    program: &ProgramPreprocessing<PCS>,
+) -> Result<(), VerifierError> {
+    // Full artifacts expose rows for profile and operand checks. A committed Akita
+    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
+    if let Some(full) = program.as_full() {
+        if let Some(row) = full
+            .bytecode
+            .bytecode
+            .iter()
+            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
+        {
+            return Err(VerifierError::UnsupportedInstruction {
+                kind: row.instruction_kind,
+            });
+        }
+        #[cfg(feature = "field-inline")]
+        for row in &full.bytecode.bytecode {
+            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
+                |error| VerifierError::InvalidFieldInlineBytecode {
+                    reason: error.to_string(),
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_inputs<PCS, VC, ZkProof>(
     preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
     public_io: &JoltDevice,
@@ -470,7 +498,7 @@ pub fn validate_inputs<PCS, VC, ZkProof>(
     trusted_advice_commitment_present: bool,
 ) -> Result<CheckedInputs, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let trace_length = proof.trace_length;
@@ -532,28 +560,7 @@ where
         });
     }
 
-    // Full artifacts expose rows for profile and operand checks. A committed Akita
-    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
-    if let Some(full) = program.as_full() {
-        if let Some(row) = full
-            .bytecode
-            .bytecode
-            .iter()
-            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
-        {
-            return Err(VerifierError::UnsupportedInstruction {
-                kind: row.instruction_kind,
-            });
-        }
-        #[cfg(feature = "field-inline")]
-        for row in &full.bytecode.bytecode {
-            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
-                |error| VerifierError::InvalidFieldInlineBytecode {
-                    reason: error.to_string(),
-                },
-            )?;
-        }
-    }
+    validate_program_profile(program)?;
     program.validate_entry_row()?;
     #[cfg(all(feature = "field-inline", not(feature = "akita")))]
     stage6b::field_inline::require_full_program(program.committed().is_some())?;
@@ -658,7 +665,7 @@ fn validate_zk_vector_commitment_setup<PCS, VC>(
     preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
 ) -> Result<usize, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let setup = preprocessing
@@ -679,7 +686,7 @@ pub fn validate_proof_consistency<PCS, VC, ZkProof>(
     zk: bool,
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     // A build with field-inline enabled proves every guest under the composed protocol, so the
@@ -779,7 +786,7 @@ pub(crate) fn absorb_commitments<PCS, VC, ZkProof, T>(
     trusted_advice_commitment: Option<&PCS::Output>,
     transcript: &mut T,
 ) where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     PCS::Output: Encoding,
     VC: VectorCommitment<Field = PCS::Field>,
     T: Transcript,
@@ -994,7 +1001,7 @@ pub fn validate_inputs_from_parts<PCS, VC>(
     zk: bool,
 ) -> Result<CheckedInputs, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let memory_layout = preprocessing.program.memory_layout();
@@ -1191,8 +1198,7 @@ mod tests {
     use jolt_crypto::PedersenSetup;
     use jolt_crypto::{Bn254G1, Commitment, Pedersen, VectorCommitmentOpening};
     use jolt_field::Fr;
-    use jolt_openings::{CommitmentScheme, OpeningsError};
-    use jolt_poly::MultilinearPoly;
+    use jolt_openings::{OpeningsError, VerifierCommitmentScheme};
     use jolt_program::preprocess::JoltProgramPreprocessing;
     use jolt_riscv::{JoltInstructionKind, JoltInstructionRow, NormalizedOperands};
     use jolt_sumcheck::{
@@ -1214,40 +1220,13 @@ mod tests {
         type Output = TestCommitment;
     }
 
-    impl CommitmentScheme for TestPcs {
+    impl VerifierCommitmentScheme for TestPcs {
         type Field = Fr;
         type Proof = ();
-        type ProverSetup = ();
         type VerifierSetup = ();
         type VerificationContext<'a> = ();
-        type OpeningHint = ();
-        type SetupParams = ();
 
-        fn setup(
-            _params: Self::SetupParams,
-        ) -> Result<(Self::ProverSetup, Self::VerifierSetup), OpeningsError> {
-            Ok(((), ()))
-        }
-
-        fn verifier_setup(_prover_setup: &Self::ProverSetup) -> Self::VerifierSetup {}
-
-        fn commit<P: MultilinearPoly<Self::Field> + ?Sized>(
-            _poly: &P,
-            _setup: &Self::ProverSetup,
-        ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError> {
-            Ok((TestCommitment, ()))
-        }
-
-        fn open<P: MultilinearPoly<Self::Field> + ?Sized>(
-            _poly: &P,
-            _point: &[Self::Field],
-            _eval: Self::Field,
-            _setup: &Self::ProverSetup,
-            _hint: Option<Self::OpeningHint>,
-            _transcript: &mut impl FieldTranscript<Self::Field>,
-        ) -> Result<Self::Proof, OpeningsError> {
-            Ok(())
-        }
+        const INSTANCE_TAG: &'static [u8] = b"";
 
         fn verify(
             _commitment: &Self::Output,
@@ -1316,6 +1295,17 @@ mod tests {
         }
         let is_zk = JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold;
         let mut proof = proof_with_zk(is_zk, if is_zk { zk_claims() } else { clear_claims() });
+        #[cfg(feature = "field-inline")]
+        {
+            let matching_io = JoltDevice {
+                memory_layout: preprocessing.program.memory_layout().clone(),
+                ..JoltDevice::default()
+            };
+            assert!(matches!(
+                validate_inputs(&preprocessing, &matching_io, &proof, false),
+                Err(VerifierError::InvalidFieldInlineBytecode { .. })
+            ));
+        }
         proof.protocol.zk = if is_zk {
             ZkConfig::Transparent
         } else {

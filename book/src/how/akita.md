@@ -67,9 +67,10 @@ Akita uses transparent setup. Jolt supplies versioned schedule catalogs as `.aks
 The workspace pins Akita to one Git revision, the `rev` of the `akita-*`
 entries under `[workspace.dependencies]` in the root `Cargo.toml`.
 Jolt delegates to Akita's adaptive ring-dimension schedule configuration
-and uses the CPU backend for every fold. Verifier preprocessing streams
-setup-prefix commitments from the public seed and materializes only the
-public matrix prefix needed for verification.
+and uses the CPU backend for every fold. Preprocessing streams the
+setup-prefix commitments the catalogs require from the public seed and stores
+them in the verifier setup, so a verifier that does not link the prover takes
+them from there and materializes only the public matrix prefix it needs.
 The default K=16 catalog covers traces through `2^31` cycles.
 
 Akita's planner admits a Module-SIS instance only when its ADPS16 quantum

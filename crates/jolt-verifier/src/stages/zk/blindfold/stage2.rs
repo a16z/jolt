@@ -29,7 +29,7 @@ pub(super) fn add_stage2<F, PCS, VC, ZkProof>(
 ) -> Result<Builder<F, VC::Output>, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>,
+    PCS: VerifierCommitmentScheme<Field = F>,
     VC: VectorCommitment<Field = F>,
     VC::Output: Clone,
 {
@@ -355,7 +355,7 @@ fn selected_product_remainder_output_expr<F: JoltField>(
     use crate::stages::stage2::product_remainder::ProductRemainder;
     let relation = SymbolicOf::<F, ProductRemainder<F>>::new(SpartanProductDimensions::new(0));
     bake_product_weights(
-        map_expr(relation.output_expression()),
+        map_output_expr(relation.output_expression()),
         weights,
         ProductCoefficient::TauKernel(tau_kernel),
     )

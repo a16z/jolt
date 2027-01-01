@@ -12,6 +12,8 @@ use jolt_witness::witnesses::{RamReadValue, RamWriteValue, RemappedRamAddress};
 use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 
 use super::ram_trace::val_init_from_first_accesses;
+#[cfg(test)]
+use super::ram_trace::{RamAccessColumns, NO_ACCESS};
 use super::streaming::{exact_task_fill, task_ranges, TaskSlots, VISIT_ROWS};
 use super::support::BundleStore;
 use crate::{KernelError, ProofSession};
@@ -130,6 +132,32 @@ impl RamEventLog {
 
     pub fn events(&self) -> &[RamEvent] {
         &self.events
+    }
+
+    /// The log of already collected access columns: one event per cycle that
+    /// accesses RAM or changes the increment, in cycle order. The columns'
+    /// addresses must have been checked against `ram_k`.
+    #[cfg(test)]
+    pub(crate) fn from_columns(columns: &RamAccessColumns, log_t: usize, ram_k: usize) -> Self {
+        let addresses = columns.addresses.prefix();
+        let cycles = columns.value_prefix_len().max(addresses.len());
+        let events = (0..cycles)
+            .filter_map(|cycle| {
+                let address = addresses.get(cycle).copied().filter(|a| *a != NO_ACCESS);
+                let (pre_value, post_value) = (columns.pre_value(cycle), columns.post_value(cycle));
+                (address.is_some() || pre_value != post_value).then_some(RamEvent {
+                    cycle: cycle as u32,
+                    address,
+                    pre_value,
+                    post_value,
+                })
+            })
+            .collect();
+        Self {
+            log_t,
+            ram_k,
+            events: Arc::new(events),
+        }
     }
 
     /// One serial visit per [`task_ranges`] task counts its events and a

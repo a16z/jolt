@@ -4,13 +4,13 @@
 //! verifier challenges.
 
 use arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
-use jolt_field::{CanonicalBytes, CanonicalEncoding, Fr as JFr};
+use jolt_field::{CanonicalBytes, CanonicalEncoding, Prime128Offset6A23801F as Fp128, Ring};
 use spongefish::instantiations::Keccak;
 use spongefish::{DuplexSpongeInit, VerificationError};
 
 use jolt_transcript::{
-    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, PoseidonSponge,
-    ProverTranscript, TAG_BYTES,
+    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, ProverTranscript,
+    TAG_BYTES,
 };
 
 use crate::invariant::{CheckError, Invariant, InvariantViolation};
@@ -23,12 +23,12 @@ const INSTANCE_DIGEST: [u8; 32] = [0u8; 32];
 pub enum Op {
     /// Both sides absorb the same public bytes.
     PublicBytes(Vec<u8>),
-    /// Both sides absorb the same public BN254 `Fr` scalar.
-    PublicScalar(#[schemars(with = "[u8; 32]")] JFr),
+    /// Both sides absorb the same public `Fp128` scalar.
+    PublicScalar(#[schemars(with = "[u8; 16]")] Fp128),
     /// Prover absorbs + emits bytes; verifier reads them back from the NARG.
     ProverBytes(Vec<u8>),
-    /// Prover absorbs + emits a BN254 `Fr` scalar; verifier reads it back.
-    ProverScalar(#[schemars(with = "[u8; 32]")] JFr),
+    /// Prover absorbs + emits an `Fp128` scalar; verifier reads it back.
+    ProverScalar(#[schemars(with = "[u8; 16]")] Fp128),
     /// Both sides squeeze a verifier challenge.
     Challenge,
 }
@@ -63,9 +63,9 @@ fn arb_bytes(u: &mut Unstructured<'_>) -> ArbitraryResult<Vec<u8>> {
     (0..len).map(|_| u.arbitrary()).collect()
 }
 
-fn arb_scalar(u: &mut Unstructured<'_>) -> ArbitraryResult<JFr> {
-    let bytes: [u8; 32] = u.arbitrary()?;
-    Ok(JFr::from_bytes_le_reduced(&bytes))
+fn arb_scalar(u: &mut Unstructured<'_>) -> ArbitraryResult<Fp128> {
+    let bytes: [u8; 16] = u.arbitrary()?;
+    Ok(Fp128::from_bytes_le_reduced(&bytes))
 }
 
 fn run_check<H>(input: &Input) -> Result<(), CheckError>
@@ -109,9 +109,9 @@ where
                 }
             }
             Op::ProverScalar(expected) => {
-                let got: [u8; 32] = verifier
+                let got: [u8; 16] = verifier
                     .prover_message()
-                    .map_err(|e| violation("prover_message<[u8; 32]>", op_idx, e))?;
+                    .map_err(|e| violation("prover_message<[u8; 16]>", op_idx, e))?;
                 if got != scalar_bytes(*expected) {
                     return Err(mismatch("ProverScalar round-trip", op_idx));
                 }
@@ -132,8 +132,8 @@ where
     Ok(())
 }
 
-fn scalar_bytes(value: JFr) -> [u8; 32] {
-    let mut out = [0u8; 32];
+fn scalar_bytes(value: Fp128) -> [u8; 16] {
+    let mut out = [0u8; 16];
     value.to_bytes_le(&mut out);
     out
 }
@@ -153,14 +153,14 @@ fn mismatch(what: &str, op_idx: usize) -> CheckError {
 }
 
 fn seed_corpus_shared() -> Vec<Input> {
-    let scalar = JFr::from_bytes_le_reduced(&[0xABu8; 32]);
+    let scalar = Fp128::from_bytes_le_reduced(&[0xABu8; 16]);
     let mut mixed_1k = Vec::with_capacity(1000);
     for i in 0..1000u64 {
         mixed_1k.push(match i % 5 {
             0 => Op::PublicBytes(vec![i as u8; (i % 13) as usize]),
-            1 => Op::PublicScalar(JFr::from(i)),
+            1 => Op::PublicScalar(Fp128::from_u64(i)),
             2 => Op::ProverBytes(vec![(i ^ 0x5A) as u8; (i % 11) as usize]),
-            3 => Op::ProverScalar(JFr::from(i.wrapping_mul(2_654_435_761))),
+            3 => Op::ProverScalar(Fp128::from_u64(i.wrapping_mul(2_654_435_761))),
             _ => Op::Challenge,
         });
     }
@@ -191,7 +191,7 @@ fn seed_corpus_shared() -> Vec<Input> {
                 Op::Challenge,
                 Op::PublicScalar(scalar),
                 Op::Challenge,
-                Op::ProverScalar(JFr::from(42u64)),
+                Op::ProverScalar(Fp128::from_u64(42)),
                 Op::Challenge,
                 Op::PublicBytes(vec![]),
             ],
@@ -210,13 +210,12 @@ fn description_for(label: &str) -> String {
 
 /// Sponge selector for the merged fuzz target. Blake2b512 and Keccak are
 /// upstream spongefish instantiations over the same generic layer, so per-
-/// sponge fuzz targets duplicated coverage; one target fuzzes all three with
-/// the fuzzer choosing the sponge.
+/// sponge fuzz targets duplicated coverage; one target fuzzes both with the
+/// fuzzer choosing the sponge.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum SpongeKind {
     Blake2b,
     Keccak,
-    Poseidon,
 }
 
 /// Input for the merged fuzz target: a sponge choice plus the op sequence.
@@ -228,17 +227,16 @@ pub struct SpongeInput {
 
 impl<'a> Arbitrary<'a> for SpongeInput {
     fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
-        let sponge = match u.int_in_range(0u8..=2)? {
+        let sponge = match u.int_in_range(0u8..=1)? {
             0 => SpongeKind::Blake2b,
-            1 => SpongeKind::Keccak,
-            _ => SpongeKind::Poseidon,
+            _ => SpongeKind::Keccak,
         };
         let Input { ops } = Input::arbitrary(u)?;
         Ok(Self { sponge, ops })
     }
 }
 
-/// Merged fuzz-facing symmetry invariant over all three sponges.
+/// Merged fuzz-facing symmetry invariant over both sponges.
 ///
 /// The per-sponge invariants below keep their deterministic Test/RedTeam
 /// coverage; this is the only one synthesized into a fuzz target.
@@ -265,26 +263,21 @@ impl Invariant for TranscriptConsistencyInvariant {
         match input.sponge {
             SpongeKind::Blake2b => run_check::<Blake2b512>(&ops),
             SpongeKind::Keccak => run_check::<Keccak>(&ops),
-            SpongeKind::Poseidon => run_check::<PoseidonSponge>(&ops),
         }
     }
 
     fn seed_corpus(&self) -> Vec<SpongeInput> {
-        [
-            SpongeKind::Blake2b,
-            SpongeKind::Keccak,
-            SpongeKind::Poseidon,
-        ]
-        .into_iter()
-        .flat_map(|sponge| {
-            seed_corpus_shared()
-                .into_iter()
-                .map(move |input| SpongeInput {
-                    sponge,
-                    ops: input.ops,
-                })
-        })
-        .collect()
+        [SpongeKind::Blake2b, SpongeKind::Keccak]
+            .into_iter()
+            .flat_map(|sponge| {
+                seed_corpus_shared()
+                    .into_iter()
+                    .map(move |input| SpongeInput {
+                        sponge,
+                        ops: input.ops,
+                    })
+            })
+            .collect()
     }
 }
 
@@ -335,33 +328,6 @@ impl Invariant for TranscriptConsistencyKeccakInvariant {
 
     fn check(&self, _setup: &(), input: Input) -> Result<(), CheckError> {
         run_check::<Keccak>(&input)
-    }
-
-    fn seed_corpus(&self) -> Vec<Input> {
-        seed_corpus_shared()
-    }
-}
-
-#[jolt_eval_macros::invariant(Test, RedTeam)]
-#[derive(Default)]
-pub struct TranscriptConsistencyPoseidonInvariant;
-
-impl Invariant for TranscriptConsistencyPoseidonInvariant {
-    type Setup = ();
-    type Input = Input;
-
-    fn name(&self) -> &str {
-        "transcript_prover_verifier_consistency_poseidon"
-    }
-
-    fn description(&self) -> String {
-        description_for("Poseidon")
-    }
-
-    fn setup(&self) {}
-
-    fn check(&self, _setup: &(), input: Input) -> Result<(), CheckError> {
-        run_check::<PoseidonSponge>(&input)
     }
 
     fn seed_corpus(&self) -> Vec<Input> {

@@ -151,9 +151,11 @@ unsatisfiable), never dropped.
   (v̂ − p_v) − Σ_j (ĉ_j − p_j) r₀ʲ = 0 (the clear check of `uniskip.rs`).
 - **Claims:** the batched input claim is affine; v_n = Σ_k β_k · output_k is
   one row per stage.
-- **Products:** `jolt-claims` expressions become factored: Σ coeff · ∏ affine
-  factors. `output_expression` is derived from it by expansion, so each
-  relation has one formula and clear bytes are unchanged. Spartan outer,
+- **Products:** `jolt-claims` output expressions are factored (`FactoredExpr`:
+  Σ coeff · ∏ affine factors; #2341 initially kept a separate flat
+  `output_expression` derived by expansion before #2552 unified
+  `output_expression` onto `FactoredExpr` directly), so each relation has one
+  formula and clear bytes are unchanged. Spartan outer,
   instruction read-RAF and the Spartan product remainder are ported; monomial
   relations factor trivially. A term with h ≥ 2 hidden factors f₁…f_h becomes
   a chain. Under the `MaskedSlot` operand rule, a defining auxiliary slot and
@@ -334,9 +336,10 @@ this order.
 **1. Merged products (jolt-claims).** The bytecode read-RAF cycle output is
 Σ_t c_t · ra₀ra₁ra₂, where each c_t is public (the γ-weighted stage values,
 the two RAFs and the entry). Its factored form becomes
-`product([Σ_t c_t, ra₀, ra₁, ra₂])`, and `output_expression` is defined as the
-expansion of that form, following the `outer_remainder` pattern. One formula
-keeps one owner. Clear proofs are unchanged, because the expansion has the
+`product([Σ_t c_t, ra₀, ra₁, ra₂])` (#2341 originally defined flat
+`output_expression` by expanding that form before #2552 unified
+`output_expression` onto `FactoredExpr` directly). One formula keeps one owner.
+Clear proofs are unchanged, because direct evaluation and expansion have the
 same value. The lowering takes 2 slots for this output instead of 16.
 
 **2. Multi-pair rows.** A product row becomes
@@ -459,9 +462,14 @@ term (2).
 
 - Pinning L independently of the setup: `MAX_BLINDFOLD_GENERATORS`' uni-skip
   rationale disappears, since rounds no longer occupy witness rows.
-- Deferred: `ZkError::FoldOverflow` (Akita's one-shot fold responses);
-  extension-to-base row expansion (Akita's masked levels; `CommittedPadsView::take_ext`
-  computes the per-coordinate pad span while the channel reads base-field slices,
-  so callers decompose extension elements into base coordinates);
-  `operand_pads` (`specs/whiteout-sigma.md`, from the same shape routine, with
-  a release check that every `ProductRow.x.pad ∈ operand_pads`).
+- Deferred: the Akita producer for `ZkError::Whiteout`, `ZkError::FoldOverflow`,
+  and `ZkError::AttemptsExhausted` (the variants and `ZkError::is_rerunnable`
+  now live in `jolt-zk`, while Akita's one-shot fold and Σ-protocol producers
+  remain staged); extension-to-base row expansion (Akita's masked levels;
+  `CommittedPadsView::take_ext` computes the per-coordinate pad span while the
+  channel reads base-field slices, so callers decompose extension elements into
+  base coordinates); Akita-side consumption and release checking of
+  `PadLayout::operand_pads` (already derived in first-use order by
+  `OperandShapeDomain`; remaining work checks every masked `ProductPair`'s
+  operand pad against `PadLayout::operand_pads` in the staged Akita backend,
+  tracked in `LayerZero-Labs/akita#120`).

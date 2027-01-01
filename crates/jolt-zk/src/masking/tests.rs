@@ -14,8 +14,8 @@ use jolt_sumcheck::{
     PadSlots, RoundWire, SumcheckDomain, SumcheckDomainSpec, SumcheckError, SumcheckRecorder,
 };
 use jolt_transcript::{
-    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, ClaimDomain,
-    FieldTranscript, Transcript, TAG_BYTES,
+    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, CheckedTranscript,
+    ClaimDomain, FieldTranscript, Transcript, TAG_BYTES,
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -336,7 +336,7 @@ impl ZkBackend<Fr> for TestBackend {
         ))
     }
 
-    fn verify_residual<T: FieldTranscript<Fr>>(
+    fn verify_residual<T: FieldTranscript<Fr> + CheckedTranscript>(
         called: &Self::Setup,
         _: &ResidualRelation<Fr>,
         _: &FinishedMaskedSession<Self::PadCommitment>,
@@ -816,14 +816,14 @@ fn lowers_the_committed_lattice_cycle_output() {
     let relation =
         LatticeReadRafCyclePhaseCommitted::new(BytecodeReadRafDimensions::new(10, 12, 3));
     let expr = relation.output_expression::<Fr>();
-    let openings: BTreeMap<_, _> = referenced_openings([expr.clone()])
+    let openings: BTreeMap<_, _> = referenced_openings([expr.clone().expand()])
         .into_iter()
         .zip((2..).map(fr))
         .collect();
     let expected = expr.evaluate(|id| openings[id], |_| fr(3), |_| fr(7));
     let mut values = ValuesDomain::default();
     let lowered = lower_factored(
-        &relation.output_factored(),
+        &expr,
         &mut values,
         &mut ProductMemo::default(),
         &mut |id| Ok(openings[id]),
@@ -2097,5 +2097,58 @@ mod bounded_serde {
             assert!(err.0.contains("values length exceeds maximum"));
             assert_eq!(DECODED.load(Ordering::Relaxed), limit);
         }
+    }
+}
+
+#[test]
+fn zk_error_is_rerunnable_only_for_fold_overflow_and_attempts_exhausted() {
+    use std::error::Error as StdError;
+
+    use jolt_transcript::ClaimMismatch;
+
+    assert!(ZkError::FoldOverflow { level: 0 }.is_rerunnable());
+    assert!(ZkError::AttemptsExhausted.is_rerunnable());
+
+    let whiteout = ZkError::Whiteout(Box::new(ZkError::AttemptsExhausted));
+    assert!(matches!(
+        whiteout
+            .source()
+            .and_then(|source| source.downcast_ref::<ZkError>()),
+        Some(ZkError::AttemptsExhausted)
+    ));
+
+    let final_errors = [
+        ZkError::TranscriptRejected,
+        ZkError::ChallengeRejected,
+        ZkError::MaskedTapeExhausted,
+        ZkError::MaskedTapeTrailing,
+        ZkError::PadsExhausted {
+            requested: 2,
+            remaining: 1,
+        },
+        ZkError::PadCountMismatch {
+            scheduled: 2,
+            used: 1,
+        },
+        ZkError::InvalidLayout { reason: "bad" },
+        ZkError::OperandPadsMismatch,
+        ZkError::InvalidRelation { reason: "bad" },
+        ZkError::ClaimMismatch(ClaimMismatch),
+        ZkError::RoundWidthMismatch {
+            round: 0,
+            expected: 3,
+            got: 2,
+        },
+        ZkError::RoundCountMismatch {
+            expected: 3,
+            got: 2,
+        },
+        ZkError::Sumcheck(Box::new(SumcheckError::<Fr>::ProofOfWorkRejected {
+            round: 0,
+        })),
+        whiteout,
+    ];
+    for error in &final_errors {
+        assert!(!error.is_rerunnable(), "unexpectedly rerunnable: {error}");
     }
 }

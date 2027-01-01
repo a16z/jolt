@@ -3,6 +3,7 @@ use jolt_field::{Accumulator, JoltField};
 use rayon::prelude::*;
 
 use super::rows::CollectRegisterEntries;
+use super::RegisterGroup;
 use crate::optimized::prefix_product::PrefixColumn;
 use crate::optimized::support::{bound_pair, map_indices, mul_0_optimized, pool_workers};
 
@@ -234,6 +235,36 @@ impl<F: JoltField> CycleState<F> {
             wa_lut,
             rd_inc,
         })
+    }
+
+    pub(super) fn from_groups(groups: Vec<RegisterGroup<F>>, gamma: F) -> (Self, Vec<[F; 2]>) {
+        let mut values = Vec::with_capacity(groups.len());
+        let mut operands = Vec::new();
+        let mut entries = Vec::new();
+        for (row, group) in groups.into_iter().enumerate() {
+            values.push(group.inc);
+            for (col, cell) in group.registers.into_iter().enumerate() {
+                let Some(cell) = cell else {
+                    operands.push([F::zero(); 2]);
+                    continue;
+                };
+                operands.push([cell.rs1, cell.rs2]);
+                entries.push(SparseEntry {
+                    row,
+                    col: col as u8,
+                    prev_val: cell.before,
+                    next_val: cell.after,
+                    val: cell.value,
+                    ra: gamma * (cell.rs1 + gamma * cell.rs2),
+                    wa: cell.wa,
+                });
+            }
+        }
+        let inc = PrefixColumn {
+            values,
+            tail: [F::zero(); 2],
+        };
+        (Self(CyclePhase::Direct { entries, inc }), operands)
     }
 
     /// The level-0 `[ra, wa]` coefficient tables, one value per seed code.

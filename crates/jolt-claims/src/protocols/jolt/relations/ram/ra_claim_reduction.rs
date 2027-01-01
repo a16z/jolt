@@ -89,11 +89,7 @@ impl SymbolicSumcheck for RaClaimReduction {
             + gamma.clone().pow(2) * opening(ram_ra_val_check())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let gamma = challenge(RamRaClaimReductionChallenge::Gamma);
         FactoredExpr::product(vec![
             derived(RamRaClaimReductionPublic::EqCycleRaf)

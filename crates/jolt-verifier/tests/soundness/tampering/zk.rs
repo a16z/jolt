@@ -14,6 +14,8 @@ use crate::support::tamper_manifest;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_field::Ring as _;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
+use jolt_prover::dory::DoryField;
+#[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_verifier::JoltProofClaims;
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
@@ -280,7 +282,7 @@ fn tampered_blindfold_proof_rejects_now() {
         let JoltProofClaims::Zk { blindfold_proof } = &mut case.proof.claims else {
             panic!("ZK fixture must carry a BlindFold proof");
         };
-        blindfold_proof.random_u += jolt_field::Fr::from_u64(1);
+        blindfold_proof.random_u += DoryField::from_u64(1);
 
         support::assert_zk_rejects(case.verify());
     });

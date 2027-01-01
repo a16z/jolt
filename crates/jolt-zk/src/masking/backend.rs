@@ -7,7 +7,9 @@ use jolt_field::Field;
 use jolt_sumcheck::SumcheckError;
 #[cfg(feature = "masking-prover")]
 use jolt_transcript::ProverTranscript;
-use jolt_transcript::{ClaimMismatch, Encoding, FieldTranscript, Transcript, VerificationError};
+use jolt_transcript::{
+    CheckedTranscript, ClaimMismatch, Encoding, FieldTranscript, Transcript, VerificationError,
+};
 #[cfg(feature = "masking-prover")]
 use rand_core::{CryptoRng, RngCore};
 use thiserror::Error as ThisError;
@@ -24,13 +26,17 @@ pub type CommittedPadsWith<F, B> = (
     <B as ZkBackend<F>>::PadCommitment,
 );
 
-/// A field-generic source error (a sumcheck error), erased so
-/// that [`ZkError`] stays field-independent like the verifier's error type.
-/// Callers recover the typed error with `downcast_ref`.
+/// A field-generic or backend source error (such as a sumcheck or Whiteout
+/// error), erased so that [`ZkError`] stays field- and backend-independent
+/// like the verifier's error type. Callers recover the typed error with
+/// `downcast_ref`.
 pub type ErasedSource = Box<dyn Error + Send + Sync + 'static>;
 
-/// Why masking or a back end failed: an invariant violation or a rejected
-/// proof.
+/// Why masking or a back end failed. Every variant is an invariant violation,
+/// a rejected proof, or a final operational failure (such as worker-pool
+/// startup), except [`ZkError::FoldOverflow`] and
+/// [`ZkError::AttemptsExhausted`], after which the caller may rerun the whole
+/// proof with fresh randomness.
 #[derive(Debug, ThisError)]
 pub enum ZkError {
     #[error("the ZK transcript rejected a read, a challenge or a proof of work")]
@@ -69,6 +75,57 @@ pub enum ZkError {
     /// A `SumcheckError<F>`.
     #[error("masked sumcheck: {0}")]
     Sumcheck(#[source] ErasedSource),
+    /// An opaque backend error, erased so that [`ZkError`] stays independent
+    /// of external backend crates. Backend adapters must translate retryable
+    /// failures to [`ZkError::FoldOverflow`] or [`ZkError::AttemptsExhausted`]
+    /// before boxing remaining errors here;
+    /// [`is_rerunnable`](Self::is_rerunnable) always returns `false` for this
+    /// variant.
+    #[error("Whiteout: {0}")]
+    Whiteout(#[source] ErasedSource),
+    /// A masked opening's one-shot fold response at masked level `level` fell
+    /// outside its digit range. The proof is aborted; a rerun draws all of
+    /// its randomness fresh.
+    #[error("fold response overflowed its digit range at masked level {level}")]
+    FoldOverflow { level: u32 },
+    /// The Σ-protocol exhausted its retry budget on attempt-dependent
+    /// rejections; a fresh rerun of the whole proof may succeed.
+    #[error("sigma protocol attempts exhausted")]
+    AttemptsExhausted,
+}
+
+impl ZkError {
+    /// Whether a fresh rerun of the whole proof may succeed: [`FoldOverflow`]
+    /// and [`AttemptsExhausted`] each have bounded failure probability per
+    /// witness and warrant restarting the whole proof with fresh randomness.
+    ///
+    /// Every other error is final. Backend adapters must translate retryable
+    /// errors to [`FoldOverflow`] or [`AttemptsExhausted`] before boxing any
+    /// remaining error in [`Whiteout`], because this method never inspects
+    /// boxed sources.
+    ///
+    /// [`FoldOverflow`]: Self::FoldOverflow
+    /// [`AttemptsExhausted`]: Self::AttemptsExhausted
+    /// [`Whiteout`]: Self::Whiteout
+    pub fn is_rerunnable(&self) -> bool {
+        match self {
+            Self::FoldOverflow { .. } | Self::AttemptsExhausted => true,
+            Self::TranscriptRejected
+            | Self::ChallengeRejected
+            | Self::MaskedTapeExhausted
+            | Self::MaskedTapeTrailing
+            | Self::PadsExhausted { .. }
+            | Self::PadCountMismatch { .. }
+            | Self::InvalidLayout { .. }
+            | Self::OperandPadsMismatch
+            | Self::InvalidRelation { .. }
+            | Self::ClaimMismatch(_)
+            | Self::RoundWidthMismatch { .. }
+            | Self::RoundCountMismatch { .. }
+            | Self::Sumcheck(_)
+            | Self::Whiteout(_) => false,
+        }
+    }
 }
 
 impl From<VerificationError> for ZkError {
@@ -128,11 +185,12 @@ pub trait ZkBackend<F> {
 
     /// Verifies `proof` of the residual relation over the pad commitment.
     /// Callers use [`verify`](Self::verify) to also check layout equality.
+    /// Requires a [`CheckedTranscript`].
     ///
     /// # Errors
     ///
     /// A rejected proof.
-    fn verify_residual<T: FieldTranscript<F>>(
+    fn verify_residual<T: FieldTranscript<F> + CheckedTranscript>(
         setup: &Self::Setup,
         relation: &ResidualRelation<F>,
         session: &FinishedMaskedSession<Self::PadCommitment>,
@@ -142,12 +200,37 @@ pub trait ZkBackend<F> {
     ) -> Result<(), ZkError>;
 
     /// Checks the layout and finishes `session` before verifying the residual proof.
+    /// Requires a [`CheckedTranscript`], so
+    /// [`ShapeTranscript`](jolt_transcript::ShapeTranscript) is rejected:
+    ///
+    /// ```compile_fail,E0277
+    /// use jolt_field::Field;
+    /// use jolt_transcript::{
+    ///     ChallengeCodec, DuplexSpongeInit, ShapeTranscript, UniformBytes,
+    /// };
+    /// use jolt_zk::masking::{MaskedSession, ResidualRelation, ZkBackend};
+    ///
+    /// fn reject<F, B, H>(
+    ///     setup: &B::Setup,
+    ///     relation: &ResidualRelation<F>,
+    ///     session: MaskedSession<'_, F, B::PadCommitment>,
+    ///     residual: &B::ResidualCommitment,
+    ///     proof: &B::Proof,
+    ///     transcript: &mut ShapeTranscript<H>,
+    /// ) where
+    ///     F: Field + ChallengeCodec,
+    ///     B: ZkBackend<F>,
+    ///     H: DuplexSpongeInit<U = u8> + UniformBytes,
+    /// {
+    ///     let _ = B::verify(setup, relation, session, residual, proof, transcript);
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
     /// [`ZkError::InvalidLayout`] if the layouts differ. Propagates errors from
     /// [`MaskedSession::finish`] and [`verify_residual`](Self::verify_residual).
-    fn verify<T: FieldTranscript<F>>(
+    fn verify<T: FieldTranscript<F> + CheckedTranscript>(
         setup: &Self::Setup,
         relation: &ResidualRelation<F>,
         session: MaskedSession<'_, F, Self::PadCommitment>,

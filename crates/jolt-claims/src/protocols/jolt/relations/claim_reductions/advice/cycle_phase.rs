@@ -17,7 +17,7 @@ use crate::protocols::jolt::geometry::claim_reductions::advice::{
 use crate::protocols::jolt::geometry::claim_reductions::precommitted::TWO_PHASE_DEGREE_BOUND;
 use crate::protocols::jolt::{
     AdviceClaimReductionPublic, JoltAdviceKind, JoltChallengeId, JoltDerivedId, JoltExpr,
-    JoltOpeningId, JoltRelationId, PrecommittedReductionDimensions,
+    JoltFactoredExpr, JoltOpeningId, JoltRelationId, PrecommittedReductionDimensions,
 };
 use crate::{derived, opening, InputClaims, OutputClaims, SymbolicSumcheck};
 
@@ -103,14 +103,15 @@ impl SymbolicSumcheck for TrustedCyclePhase {
         opening(ram_val_check_advice_opening(JoltAdviceKind::Trusted))
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        if self.dimensions.has_address_phase() {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        let output = if self.dimensions.has_address_phase() {
             opening(cycle_phase_advice_opening(JoltAdviceKind::Trusted))
         } else {
             derived(JoltDerivedId::from(AdviceClaimReductionPublic::FinalScale(
                 JoltAdviceKind::Trusted,
             ))) * opening(final_advice_opening(JoltAdviceKind::Trusted))
-        }
+        };
+        output.into()
     }
 }
 
@@ -156,13 +157,14 @@ impl SymbolicSumcheck for UntrustedCyclePhase {
         opening(ram_val_check_advice_opening(JoltAdviceKind::Untrusted))
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        if self.dimensions.has_address_phase() {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        let output = if self.dimensions.has_address_phase() {
             opening(cycle_phase_advice_opening(JoltAdviceKind::Untrusted))
         } else {
             derived(JoltDerivedId::from(AdviceClaimReductionPublic::FinalScale(
                 JoltAdviceKind::Untrusted,
             ))) * opening(final_advice_opening(JoltAdviceKind::Untrusted))
-        }
+        };
+        output.into()
     }
 }

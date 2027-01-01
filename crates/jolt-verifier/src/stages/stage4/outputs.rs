@@ -32,7 +32,7 @@ use super::registers_read_write_checking::{
 /// `#[sumcheck_batch(no_opening_values)]` and supplies the exact interleaved
 /// order below.
 ///
-/// The RAM value-check member's wire set extends its output `Expr`
+/// The RAM value-check member's wire set extends its output expression
 /// (`ram_ra`/`ram_inc`) with the present staged advice / program-image openings
 /// (see its `wire_output_openings` override), so the generated output-shape
 /// count/validator cover their presence and count.

@@ -58,7 +58,7 @@ def comment(login, body, edited=False, kind="User", actor_id=None):
             "lastEditedAt": "2026-10-30T12:00:00Z" if edited else None, "fullDatabaseId": "11"}
 
 
-def attestation(sha=HEAD, number=7, skill="ci-code-review", model="GPT-6.2 Astra", effort="max"):
+def attestation(sha=HEAD, number=7, skill="ci-code-review", model="GPT-6.3 Astra", effort="max"):
     return (f"This pull request #{number} has been reviewed at commit {sha} using skill {skill} "
             f"and model {model} with {effort} reasoning effort, and no issues were found.")
 
@@ -165,7 +165,7 @@ class FakeApis:
     def __init__(self, author="core-a", comments=(), reviews=(), labels=(), draft=False,
                  records=(), heads=(HEAD,), diff=PLAIN_DIFF, files=("crates/jolt-prover/src/lib.rs",),
                  counts=(1, 1, 1), risk=2, risks=None, answer_text=None,
-                 served_model="gpt-6.1-sol", trees=None,
+                 served_model="gpt-6.2-sol", trees=None,
                  reviewers=(), teams=(), assignees=(), state="open", base="main", merged_at=None,
                  mergeability=(True,)) -> None:
         # The pull request's file list, which follows its branch; the commits' trees do not move.
@@ -695,12 +695,13 @@ class AiMergeGateTests(unittest.TestCase):
             (valid, "success"),
             (f"Review complete.\r\n{valid}\r\n", "success"),
             *((attestation(skill="Independent security review", model=model, effort=effort), "success")
-              for model, effort in [("GPT-6.2 Astra", "max"), ("GPT-6.2 Astra", "xhigh"),
+              for model, effort in [("GPT-6.3 Astra", "max"), ("GPT-6.3 Astra", "xhigh"),
                                     ("Claude Opus 5.5", "max"), ("Claude Opus 5.5", "xhigh"),
                                     ("Claude Fable 5.2", "max"), ("Claude Fable 5.2", "xhigh")]),
             # Only those exact model and effort spellings count: no aliases, API IDs or case variants.
             (attestation(model="Astra"), "neutral"),
-            (attestation(model="gpt-6.2-astra"), "neutral"),
+            (attestation(model="gpt-6.3-astra"), "neutral"),
+            (attestation(model="GPT-6.2 Astra"), "neutral"),
             (attestation(model="GPT-6 Astra"), "neutral"),
             (attestation(model="GPT-6.1 Sol"), "neutral"),
             (attestation(model="claude opus 5.5"), "neutral"),
@@ -982,7 +983,7 @@ class AiMergeGateTests(unittest.TestCase):
             "<details>\n<summary>Per-path ratings (2 files)</summary>\n\n"
             "- docs/&lt;/details&gt;\\.md: risk-1 — Docs &lt;/details&gt;\\.\n"
             "- src/a\\.rs: risk-2 — Prover only\\.\n\n</details>\n\n"
-            "_gpt-6.1-sol, reasoning effort xhigh_"
+            "_gpt-6.2-sol, reasoning effort xhigh_"
         )
         [classification] = [run for run in apis.created if run["name"] == GATE.CLASSIFIER]
         self.assertEqual(classification["output"]["summary"], expected)
@@ -1002,7 +1003,7 @@ class AiMergeGateTests(unittest.TestCase):
             self.assertIn("[display clipped:", body)
             self.assertEqual(body.count("<details>"), 1)
             self.assertEqual(body.count("</details>"), 1)
-            self.assertIn("\n\n</details>\n\n_gpt-6.1-sol, reasoning effort xhigh_", body)
+            self.assertIn("\n\n</details>\n\n_gpt-6.2-sol, reasoning effort xhigh_", body)
         self.assertEqual(json.loads(GATE.LEDGER.fullmatch(apis.posted[-1].splitlines()[-1]).group(1)),
                          {HEAD: 1})
 

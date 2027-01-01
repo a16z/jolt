@@ -10,6 +10,7 @@
 mod backend;
 mod channels;
 mod lowering;
+pub mod opening;
 mod pads;
 #[cfg(feature = "masking-prover")]
 mod recorder;
@@ -31,6 +32,10 @@ pub use channels::{
 pub use lowering::{
     lower_factored, sumcheck_rows, LoweringDomain, OperandShapeDomain, ProductMemo, ProductSum,
     RoundFormat, RowsDomain, ValuesDomain,
+};
+pub use opening::{
+    DenseSource, MaskedGroupClaim, MaskedGroupOpening, MaskedOpeningShape, PadPayload,
+    PrecommittedShape,
 };
 pub use pads::{
     CommittedPads, CommittedPadsView, MaskedMessages, MaskedMessagesBounds, MaskedMessagesSeed,

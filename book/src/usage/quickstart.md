@@ -12,6 +12,11 @@ Dory supports optional zero-knowledge proofs through the `zk` feature and
 BlindFold. Jolt's Akita integration currently supports non-zero-knowledge
 proofs only; the `akita` and `zk` features are mutually exclusive.
 
+Dory runs over BN254 by default. The `bls12-381` feature of `jolt-sdk` runs
+it over BLS12-381 instead, with or without `zk`. It cannot be combined with
+`akita` or `field-inline`, and keys and proofs made over one curve do not
+verify over the other.
+
 ## AI Coding Skill
 
 Install the Jolt [agent skill](https://vercel.com/docs/agent-resources/skills) to let AI coding agents (Claude Code, Cursor, Codex, etc.) wrap Rust functions in Jolt proofs for you:
@@ -78,7 +83,7 @@ use tracing::info;
 pub fn main() {
     tracing_subscriber::fmt::init();
 
-    let target_dir = std::env::temp_dir().join("jolt-guest-targets");
+    let target_dir = jolt_sdk::host::default_target_dir();
     let mut program = guest::compile_fib(&target_dir.to_string_lossy());
 
     let shared_preprocessing = guest::preprocess_shared_fib(&mut program).unwrap();

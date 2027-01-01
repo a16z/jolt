@@ -5,15 +5,15 @@ use std::fmt::{Error as FmtError, Formatter};
 use std::marker::PhantomData;
 use std::ops::Range;
 
-use jolt_field::Field;
+use jolt_field::{CanonicalEncoding, Field};
 use jolt_sumcheck::PadSlots;
-use jolt_transcript::{Encoding, PrivateChannel, Transcript};
+use jolt_transcript::{Encoding, PrivateChannel, ProverTranscript, Transcript, VerifierTranscript};
 use serde::de::{
     DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Unexpected, Visitor,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{MaskedProver, MaskedReader, MaskedVerifier, ZkError};
+use super::{MaskedProver, MaskedReader, MaskedVerifier, PadPayload, ZkError};
 use crate::secret::SecretVec;
 
 /// The position of one pad (one base-field coordinate) in the schedule.
@@ -438,10 +438,12 @@ impl<'de, F: Deserialize<'de>> DeserializeSeed<'de> for MaskedMessagesSeed<F> {
 }
 
 /// Pads committed before the first challenge, with the back end's opening
-/// data `O`. A back end builds one with [`commit`](Self::commit), which
-/// absorbs the commitment, so masking cannot run before the commitment is in
-/// the transcript. The pads are zeroed when it is dropped; `O` wipes its own
-/// secrets.
+/// data `O`. A back end builds one with [`commit`](Self::commit) (which
+/// absorbs a public commitment) or [`commit_payload`](Self::commit_payload)
+/// (which sends a [`PadPayload`] as one prover message). Both absorb the
+/// commitment once themselves, so masking cannot run before the commitment is
+/// in the transcript. The pads are zeroed when it is dropped; `O` wipes its
+/// own secrets.
 pub struct CommittedPads<F, O> {
     pads: SecretVec<F>,
     cursor: Cursor,
@@ -474,17 +476,16 @@ impl<F: Field, O> CommittedPads<F, O> {
     /// `pads` under `layout`, with nothing absorbed. The pads are wiped on
     /// every path, the length mismatch included.
     pub(crate) fn new(layout: PadLayout, pads: Vec<F>, opening: O) -> Result<Self, ZkError> {
-        let pads = SecretVec::from(pads);
-        if pads.len() != layout.num_pads {
-            return Err(ZkError::InvalidLayout {
-                reason: "pad vector length differs from the layout",
-            });
-        }
-        Ok(Self {
+        let pads = checked_pads(&layout, pads)?;
+        Ok(Self::from_secret(layout, pads, opening))
+    }
+
+    fn from_secret(layout: PadLayout, pads: SecretVec<F>, opening: O) -> Self {
+        Self {
             pads,
             cursor: Cursor { layout, next: 0 },
             opening,
-        })
+        }
     }
 
     pub fn layout(&self) -> &PadLayout {
@@ -574,6 +575,39 @@ impl<F: Field, O> CommittedPads<F, O> {
     }
 }
 
+impl<F: Field + CanonicalEncoding, O> CommittedPads<F, O> {
+    /// The pads of `layout`, committed by `commit` and sent as one prover
+    /// message, the single absorb [`CommittedPadsView::receive_payload`]
+    /// mirrors. `commit` sees the pads only, never the transcript.
+    ///
+    /// # Errors
+    ///
+    /// [`ZkError::InvalidLayout`] if `pads` does not fill `layout`, before
+    /// `commit` runs, or the error `commit` returns. On every error the
+    /// transcript is untouched and the pads are wiped.
+    pub fn commit_payload<T: ProverTranscript + ?Sized>(
+        layout: PadLayout,
+        pads: Vec<F>,
+        transcript: &mut T,
+        commit: impl FnOnce(&[F]) -> Result<(PadPayload<F>, O), ZkError>,
+    ) -> Result<(Self, PadPayload<F>), ZkError> {
+        let pads = checked_pads(&layout, pads)?;
+        let (payload, opening) = commit(&pads)?;
+        transcript.send_values(&payload.payload);
+        Ok((Self::from_secret(layout, pads, opening), payload))
+    }
+}
+
+fn checked_pads<F: Field>(layout: &PadLayout, pads: Vec<F>) -> Result<SecretVec<F>, ZkError> {
+    let pads = SecretVec::from(pads);
+    if pads.len() != layout.num_pads {
+        return Err(ZkError::InvalidLayout {
+            reason: "pad vector length differs from the layout",
+        });
+    }
+    Ok(pads)
+}
+
 impl<F: Field> CommittedPads<F, ()> {
     /// `pads` under `layout` with no commitment, for tests of protocols
     /// written over the masked channel (Akita's masked levels). It hides
@@ -590,7 +624,10 @@ impl<F: Field> CommittedPads<F, ()> {
 
 /// The verifier's view of the pad commitment `C`: the commitment and a
 /// cursor, no opening data. A back end builds one with
-/// [`receive`](Self::receive), at the transcript position of the commitment.
+/// [`receive`](Self::receive) (which absorbs a public commitment) or
+/// [`receive_payload`](CommittedPadsView::receive_payload) (which reads a
+/// [`PadPayload`] from the NARG string and absorbs it once). Both absorb the
+/// commitment the view holds.
 pub struct CommittedPadsView<C> {
     commitment: C,
     cursor: Cursor,
@@ -669,6 +706,26 @@ impl<C> CommittedPadsView<C> {
     /// The number of pads the masked messages read so far took.
     pub fn used(&self) -> usize {
         self.cursor.next
+    }
+}
+
+impl<F: Field + CanonicalEncoding> CommittedPadsView<PadPayload<F>> {
+    /// The view of a pad payload of `len` elements read and absorbed once
+    /// where [`CommittedPads::commit_payload`] sent it. `len` comes from the
+    /// back end's shape.
+    ///
+    /// # Errors
+    ///
+    /// [`ZkError::TranscriptRejected`] on a truncated or non-canonical
+    /// payload, a `len * F::NUM_BYTES` overflow, or a poisoned transcript;
+    /// the transcript is poisoned then.
+    pub fn receive_payload<T: VerifierTranscript>(
+        layout: PadLayout,
+        len: usize,
+        transcript: &mut T,
+    ) -> Result<Self, ZkError> {
+        let payload = transcript.receive_values(len)?;
+        Ok(Self::new(layout, PadPayload { payload }))
     }
 }
 

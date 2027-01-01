@@ -37,13 +37,8 @@ pub fn value_reduction_input<F: Ring, S: ValueReductionIds>(
     opening(c0) + gamma.clone() * opening(c1) + gamma.clone().pow(2) * opening(c2)
 }
 
-/// `EqSpartan · (r₀ + γ·r₁ + γ²·r₂)`, expanded.
+/// `EqSpartan · (r₀ + γ·r₁ + γ²·r₂)`.
 pub fn value_reduction_output<F: Ring, S: ValueReductionIds>(
-) -> Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
-    value_reduction_output_factored::<F, S>().expand()
-}
-
-pub(crate) fn value_reduction_output_factored<F: Ring, S: ValueReductionIds>(
 ) -> FactoredExpr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
     let gamma: Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> = challenge(S::gamma());
     let eq_spartan = derived(S::eq_spartan());
@@ -104,13 +99,8 @@ pub fn increment_reduction_input<F: Ring, S: IncrementReductionIds>(
     expr
 }
 
-/// `Σ_g γ^(2g) · (Eq_rw + γ·Eq_val) · reduced_g`, expanded.
+/// `Σ_g γ^(2g) · (Eq_rw + γ·Eq_val) · reduced_g`.
 pub fn increment_reduction_output<F: Ring, S: IncrementReductionIds>(
-) -> Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
-    increment_reduction_output_factored::<F, S>().expand()
-}
-
-pub(crate) fn increment_reduction_output_factored<F: Ring, S: IncrementReductionIds>(
 ) -> FactoredExpr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
     let gamma: Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> = challenge(S::gamma());
     let mut expr = FactoredExpr::zero();
@@ -200,14 +190,8 @@ macro_rules! instantiate_value_reduction {
             }
             fn output_expression<F: ::jolt_field::Ring>(
                 &self,
-            ) -> $crate::Expr<F, $opening_id, $derived_id, $challenge_id> {
-                $crate::twist::claim_reductions::value_reduction_output::<F, Self>()
-            }
-
-            fn output_factored<F: ::jolt_field::Ring>(
-                &self,
             ) -> $crate::FactoredExpr<F, $opening_id, $derived_id, $challenge_id> {
-                $crate::twist::claim_reductions::value_reduction_output_factored::<F, Self>()
+                $crate::twist::claim_reductions::value_reduction_output::<F, Self>()
             }
         }
     };
@@ -275,14 +259,8 @@ macro_rules! instantiate_increment_reduction {
             }
             fn output_expression<F: ::jolt_field::Ring>(
                 &self,
-            ) -> $crate::Expr<F, $opening_id, $derived_id, $challenge_id> {
-                $crate::twist::claim_reductions::increment_reduction_output::<F, Self>()
-            }
-
-            fn output_factored<F: ::jolt_field::Ring>(
-                &self,
             ) -> $crate::FactoredExpr<F, $opening_id, $derived_id, $challenge_id> {
-                $crate::twist::claim_reductions::increment_reduction_output_factored::<F, Self>()
+                $crate::twist::claim_reductions::increment_reduction_output::<F, Self>()
             }
         }
     };

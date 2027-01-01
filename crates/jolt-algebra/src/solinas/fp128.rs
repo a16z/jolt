@@ -1320,9 +1320,9 @@ impl<const P: u128> Fp128<P> {
     }
 }
 
-// Byte views for device buffers (`jolt-metal`). Upload is a byte copy;
-// read-back goes through `CheckedBitPattern`, which admits only canonical
-// limbs.
+// Byte views for device buffers (`jolt-metal`, `jolt-cuda`). Upload is a
+// byte copy; read-back goes through `CheckedBitPattern`, which admits only
+// canonical limbs.
 
 // SAFETY: `Fp128<P>` is `repr(transparent)` over `[u64; 2]`, and all-zero
 // limbs are the canonical zero.

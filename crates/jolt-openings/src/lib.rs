@@ -15,20 +15,27 @@
 //!   logical claims to one physical opening. Protocol crates own semantic
 //!   column order and any zero-prefix embeddings.
 //!
-//! # Trait Hierarchy
+//! # Trait hierarchy
+//!
+//! Each arrow points from a trait to its required supertraits.
 //!
 //! ```text
-//!                 Commitment              (jolt-crypto: Output type)
-//!                     │
-//!             CommitmentScheme            (+ Field, Proof, commit/open/verify)
-//!        ╱          │          ╲
-//! Additively   Streaming       ZkOpeningScheme
-//! Homomorphic  Commitment            │
-//!       │                       ZkStreamingCommitment
-//!       │
-//! HomomorphicBatch<PCS>: BatchOpeningScheme
-//!   Statement = Vec<VerifierOpeningClaim<...>>
+//! VerifierCommitmentScheme      → Commitment
+//! VerifierAdditivelyHomomorphic → VerifierCommitmentScheme
+//! VerifierGroupBatchOpening     → VerifierCommitmentScheme
+//! VerifierZkOpeningScheme       → VerifierCommitmentScheme
+//!
+//! CommitmentScheme              → VerifierCommitmentScheme
+//! AdditivelyHomomorphic         → CommitmentScheme + VerifierAdditivelyHomomorphic
+//! GroupBatchOpening             → CommitmentScheme + VerifierGroupBatchOpening
+//! ZkOpeningScheme               → CommitmentScheme + VerifierZkOpeningScheme
+//! StreamingCommitment           → CommitmentScheme
+//! TransparentObjectSetup        → CommitmentScheme
+//! ZkStreamingCommitment         → StreamingCommitment + ZkOpeningScheme
 //! ```
+//!
+//! [`HomomorphicBatch`] implements [`BatchOpeningScheme`] for
+//! [`AdditivelyHomomorphic`] schemes.
 //!
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).
@@ -60,6 +67,7 @@ pub use schemes::{
     AdditivelyHomomorphic, BatchOpeningScheme, CommitmentGroupRole, CommitmentScheme,
     GroupBatchOpening, GroupCommitmentMetadata, GroupOpeningClaim, GroupOpeningWithHint,
     GroupSetupMetadata, HomomorphicBatch, StreamingCommitment, TaggedGroupOpeningClaim,
-    TransparentObjectSetup, ZkBatchOpening, ZkBatchOpeningScheme, ZkOpeningScheme,
-    ZkStreamingCommitment,
+    TransparentObjectSetup, VerifierAdditivelyHomomorphic, VerifierCommitmentScheme,
+    VerifierGroupBatchOpening, VerifierZkOpeningScheme, ZkBatchOpening, ZkBatchOpeningScheme,
+    ZkOpeningScheme, ZkStreamingCommitment,
 };

@@ -569,11 +569,11 @@ mod field_inc {
     use akita_planner::emit::{bounded_parallel_filter_map, offline_planning_worker_count};
     use jolt_akita::configs::AkitaChunkProfile;
     use jolt_akita::configs::JoltOneHotK16;
-    use jolt_akita::schedule_registry::GroupedScheduleParams;
     use jolt_akita::schedule_registry::{
         dense_group_profile, extend_catalog, provision_groups_for_k, FIXTURE_K16_FINAL_NUM_VARS,
         FIXTURE_TRUSTED_ADVICE_GROUP,
     };
+    use jolt_akita::schedule_registry::{GroupedScheduleParams, GroupedSchedulePlanner};
     use jolt_akita::schedules::emit::one_hot_keys;
     use jolt_akita::{DenseGroupLayout, AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256};
     use jolt_claims::protocols::field_inline::lattice::FieldIncLayout;

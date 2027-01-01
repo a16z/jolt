@@ -171,7 +171,7 @@ pub(super) fn gather_pairs_by_index<F: JoltField, S: ChunkIndexSource>(
 
 /// How [`LazyFoldedRa::bind`] proceeds from `width` branches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LazyBind {
+pub enum LazyBind {
     /// Double the branch tables and stay lazy.
     Double,
     /// Double the branch tables, then materialize at twice the width.
@@ -183,6 +183,18 @@ pub(super) enum LazyBind {
 }
 
 impl LazyBind {
+    /// With one table of equal size per selector, both alternatives scale
+    /// by the same number of columns, so one column determines the step.
+    pub fn uniform(width: usize, cycles: usize, addresses: usize) -> Self {
+        Self::new(
+            width,
+            DEFAULT_MAX_WIDTH,
+            1,
+            cycles,
+            std::iter::once(width * addresses),
+        )
+    }
+
     /// The step for branch tables of `table_lens` entries, in polynomial
     /// order with `factors` tables per polynomial (only each polynomial's
     /// first table doubles), over `cycles` cycles at `width` of at most
@@ -519,12 +531,18 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
             }
             Self::Prefix { mut values, tail } => {
                 #[cfg(feature = "parallel")]
-                values
-                    .par_iter_mut()
-                    .zip(&tail)
-                    .for_each(|(values, &tail)| {
+                if values.first().is_some_and(|v| v.len() >= 1 << 10) {
+                    values
+                        .par_iter_mut()
+                        .zip(&tail)
+                        .for_each(|(values, &tail)| {
+                            let _ = bind_prefix_in_place(values, challenge, tail);
+                        });
+                } else {
+                    for (values, &tail) in values.iter_mut().zip(&tail) {
                         let _ = bind_prefix_in_place(values, challenge, tail);
-                    });
+                    }
+                }
                 #[cfg(not(feature = "parallel"))]
                 for (values, &tail) in values.iter_mut().zip(&tail) {
                     let _ = bind_prefix_in_place(values, challenge, tail);
@@ -618,25 +636,29 @@ fn gather_product<F: JoltField, S: ChunkIndexSource>(
     sum.reduce()
 }
 
-/// Doubles every polynomial's branch set for the next bound bit: the first
-/// half keeps the existing branches scaled by `1 − challenge` (bit 0), the
-/// second half by `challenge` (bit 1) — offset layout
-/// `b0 + 2·b1 + 4·b2`, matching the low bits of the original cycle index.
-/// Only lead columns carry branches; trailing columns pass through.
+/// Extends the low-to-high branch index by one bit. The low half holds the
+/// old branches scaled by `1 − challenge` and the high half by `challenge`.
+pub(super) fn double_branch_table<F: JoltField>(table: &mut Vec<F>, challenge: F) {
+    let len = table.len();
+    table.reserve_exact(len);
+    for index in 0..len {
+        let high = challenge * table[index];
+        table[index] -= high;
+        table.push(high);
+    }
+}
+
+/// Only the lead column of each `factors`-column polynomial carries its branches.
 pub(super) fn double_branches<F: JoltField>(
     tables: Vec<Vec<F>>,
     factors: usize,
     challenge: F,
 ) -> Vec<Vec<F>> {
-    let one_minus = F::one() - challenge;
-    let double = |(column, table): (usize, Vec<F>)| -> Vec<F> {
-        if !column.is_multiple_of(factors) {
-            return table;
+    let double = |(column, mut table): (usize, Vec<F>)| -> Vec<F> {
+        if column.is_multiple_of(factors) {
+            double_branch_table(&mut table, challenge);
         }
-        let mut next = Vec::with_capacity(table.len() * 2);
-        next.extend(table.iter().map(|value| one_minus * *value));
-        next.extend(table.iter().map(|value| challenge * *value));
-        next
+        table
     };
     #[cfg(feature = "parallel")]
     {

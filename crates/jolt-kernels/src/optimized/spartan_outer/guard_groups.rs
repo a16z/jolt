@@ -1,17 +1,23 @@
 use jolt_field::{Accumulator, JoltField};
 
-use super::{extend, fold_guards, DOMAIN, EXTENDED_NODE_COUNT, SECOND_GROUP_LEN};
+#[cfg(any(test, feature = "field-inline"))]
+use super::{extend, EXTENDED_NODE_COUNT};
+use super::{fold_guards, DOMAIN, SECOND_GROUP_LEN};
 use crate::optimized::support::RepeatCache;
 
+#[cfg(any(test, feature = "field-inline"))]
 const MAX_GROUPS: usize = 32;
+#[cfg(any(test, feature = "field-inline"))]
 const MAP_BITS: usize = 7;
 
+#[cfg(any(test, feature = "field-inline"))]
 struct GuardGroup<F: JoltField, const M: usize, const LIMBS: usize> {
     key: u64,
     guards: [i64; M],
     sums: [[F::SignedProductAccumulator; M]; LIMBS],
 }
 
+#[cfg(any(test, feature = "field-inline"))]
 /// Rows with the same A interpolant share a linear B accumulation. The cap
 /// bounds scratch space and lets unusual guard distributions use the ordinary
 /// per-row calculation instead of growing a table with the trace.
@@ -20,6 +26,7 @@ pub(super) struct GuardGroups<F: JoltField, const M: usize, const LIMBS: usize> 
     groups: Vec<GuardGroup<F, M, LIMBS>>,
 }
 
+#[cfg(any(test, feature = "field-inline"))]
 impl<F: JoltField, const M: usize, const LIMBS: usize> GuardGroups<F, M, LIMBS> {
     pub(super) fn new() -> Self {
         Self {
@@ -93,7 +100,7 @@ impl<F: JoltField, const M: usize, const LIMBS: usize> GuardGroups<F, M, LIMBS> 
 }
 
 #[inline]
-fn guard_key<const M: usize>(guards: &[i64; M]) -> Option<u64> {
+pub(super) fn guard_key<const M: usize>(guards: &[i64; M]) -> Option<u64> {
     if M > 21 {
         return None;
     }
@@ -145,6 +152,7 @@ impl<'a, F: JoltField> GuardEndpoints<'a, F> {
         }
     }
 
+    #[cfg(any(test, feature = "field-inline"))]
     #[inline]
     pub(super) fn add(
         &mut self,
@@ -154,16 +162,47 @@ impl<'a, F: JoltField> GuardEndpoints<'a, F> {
         weight: F,
     ) -> [F; 2] {
         let weights = self.weights;
+        let key = guard_key(first)
+            .zip(guard_key(second))
+            .map(|(first, second)| [first, second]);
         let evaluate = || [fold_guards(weights, first), fold_guards(weights, second)];
-        let (Some(first_key), Some(second_key)) = (guard_key(first), guard_key(second)) else {
+        self.add_keyed(key, evaluate, b, weight)
+    }
+
+    /// Equal `source` values must produce equal guards: a cache hit skips evaluating `guards`.
+    #[cfg(not(feature = "field-inline"))]
+    #[inline]
+    pub(super) fn add_from(
+        &mut self,
+        source: u64,
+        guards: impl FnOnce() -> ([i64; DOMAIN], [i64; SECOND_GROUP_LEN]),
+        b: [F; 2],
+        weight: F,
+    ) -> [F; 2] {
+        let weights = self.weights;
+        let evaluate = || {
+            let (first, second) = guards();
+            [fold_guards(weights, &first), fold_guards(weights, &second)]
+        };
+        self.add_keyed(Some([source, 0]), evaluate, b, weight)
+    }
+
+    #[inline]
+    fn add_keyed(
+        &mut self,
+        key: Option<[u64; 2]>,
+        evaluate: impl FnOnce() -> [F; 2],
+        b: [F; 2],
+        weight: F,
+    ) -> [F; 2] {
+        let Some(key) = key else {
             let values = evaluate();
             self.add_direct(values, b, weight);
             return values;
         };
-        let key = [first_key, second_key];
         // One multiply instead of `repeat_hash`'s three: `RepeatCache` masks
         // the low bits, and the byte swap moves the product's mixed high bits there.
-        let hash = (first_key ^ second_key.rotate_left(27))
+        let hash = (key[0] ^ key[1].rotate_left(27))
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             .swap_bytes();
         let cached = self.groups.entry(hash);

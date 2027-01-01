@@ -208,13 +208,8 @@ pub fn read_write_checking_input<F: Ring, S: ReadWriteCheckingIds>(
         + gamma.clone().pow(2) * opening(S::rs2_value())
 }
 
-/// `EqCycle · (RdWa·Inc + RdWa·Val + γ·Rs1Ra·Val + γ²·Rs2Ra·Val)`, expanded.
+/// `EqCycle · (RdWa·Inc + RdWa·Val + γ·Rs1Ra·Val + γ²·Rs2Ra·Val)`.
 pub fn read_write_checking_output<F: Ring, S: ReadWriteCheckingIds>(
-) -> Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
-    read_write_checking_output_factored::<F, S>().expand()
-}
-
-pub(crate) fn read_write_checking_output_factored<F: Ring, S: ReadWriteCheckingIds>(
 ) -> FactoredExpr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
     let gamma = challenge(S::gamma());
     let eq_cycle = derived(S::eq_cycle());
@@ -259,8 +254,12 @@ pub fn val_evaluation_input<F: Ring, S: ValEvaluationIds>(
 
 /// `LtCycle · Inc · Wa`.
 pub fn val_evaluation_output<F: Ring, S: ValEvaluationIds>(
-) -> Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
-    derived(S::lt_cycle()) * opening(S::rd_inc()) * opening(S::rd_wa())
+) -> FactoredExpr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
+    FactoredExpr::product(vec![
+        derived(S::lt_cycle()),
+        opening(S::rd_inc()),
+        opening(S::rd_wa()),
+    ])
 }
 
 /// Binds the read/write-checking identity to one memory instance from a
@@ -359,14 +358,8 @@ macro_rules! instantiate_read_write_checking {
             }
             fn output_expression<F: ::jolt_field::Ring>(
                 &self,
-            ) -> $crate::Expr<F, $opening_id, $derived_id, $challenge_id> {
-                $crate::twist::memory_checking::read_write_checking_output::<F, Self>()
-            }
-
-            fn output_factored<F: ::jolt_field::Ring>(
-                &self,
             ) -> $crate::FactoredExpr<F, $opening_id, $derived_id, $challenge_id> {
-                $crate::twist::memory_checking::read_write_checking_output_factored::<F, Self>()
+                $crate::twist::memory_checking::read_write_checking_output::<F, Self>()
             }
         }
     };
@@ -439,7 +432,7 @@ macro_rules! instantiate_val_evaluation {
             }
             fn output_expression<F: ::jolt_field::Ring>(
                 &self,
-            ) -> $crate::Expr<F, $opening_id, $derived_id, $challenge_id> {
+            ) -> $crate::FactoredExpr<F, $opening_id, $derived_id, $challenge_id> {
                 $crate::twist::memory_checking::val_evaluation_output::<F, Self>()
             }
         }

@@ -9,7 +9,8 @@ use jolt_verifier::proof::JoltProofClaims;
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
 use {
     jolt_crypto::VectorCommitmentOpening,
-    jolt_field::{Fr, Ring},
+    jolt_field::Ring,
+    jolt_prover::dory::{DoryField, DoryG1},
     jolt_sumcheck::CompressedSumcheckProof,
     jolt_zk::BlindFoldProof,
 };
@@ -67,8 +68,8 @@ fn clear_stage_in_zk_proof_rejects_now() {
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn empty_blindfold_proof() -> BlindFoldProof<Fr, jolt_crypto::Bn254G1> {
-    let zero = Fr::from_u64(0);
+fn empty_blindfold_proof() -> BlindFoldProof<DoryField, DoryG1> {
+    let zero = DoryField::from_u64(0);
     let opening = VectorCommitmentOpening {
         combined_vector: Vec::new(),
         combined_blinding: zero,

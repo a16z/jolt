@@ -40,6 +40,8 @@
 //! column: the pushforward slot and the committed one-hot hot index are the
 //! same value on every row.
 
+pub(crate) mod address;
+pub(crate) mod cycle;
 mod streaming;
 
 #[cfg(feature = "field-inline")]
@@ -49,21 +51,24 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::bytecode::{
-    self, read_raf_stage_values, BytecodeReadRafStageValueInputs,
+    self, read_raf_stage_values, BytecodeReadRafStageValueInputs, BYTECODE_STAGE_GAMMA_COUNTS,
+    LATTICE_FUSED_INC_STAGES,
 };
 use jolt_claims::protocols::jolt::geometry::claim_reductions::bytecode::NUM_BYTECODE_VAL_STAGES;
 use jolt_claims::protocols::jolt::geometry::dimensions::{
     committed_address_chunks, REGISTER_ADDRESS_BITS,
 };
+
 use jolt_claims::protocols::jolt::JoltOpeningId;
 use jolt_claims::OutputClaims;
 use jolt_field::{Accumulator, JoltField};
 #[cfg(feature = "akita")]
 use jolt_poly::bind_prefix_in_place;
 use jolt_poly::{
-    EqPolynomial, IdentityPolynomial, MultilinearEvaluation, Polynomial, UnivariatePoly,
+    eq_index_msb, EqPolynomial, IdentityPolynomial, MultilinearEvaluation, Polynomial,
+    UnivariatePoly,
 };
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
 };
@@ -79,6 +84,8 @@ use rayon::prelude::*;
 use super::constant_suffix::ConstantSuffix;
 use super::eq_prefix::EqPrefix;
 use super::instruction_read_raf::InstructionCycleRow;
+#[cfg(feature = "akita")]
+use super::lazy_ra::double_branch_table;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
@@ -145,13 +152,6 @@ fn stage_pushforwards<F: JoltField, R>(
         .chain(weighted_cycle_points)
         .map(|point| eq_table(&point[hi_bits..]))
         .collect::<Vec<_>>();
-
-    // Routing and every worker accumulator are bounded independently of the bytecode
-    // domain. Splitting a high-eq block is valid: its multiplier distributes over
-    // the low-eq sums from each batch and fragment.
-    const TILE_ADDRESSES: usize = 1024;
-    const BATCH_ROWS: usize = 1 << 18;
-    const FRAGMENT_ROWS: usize = 4096;
 
     // Small domains avoid routing overhead. Their direct accumulators share a
     // fixed per-call budget, so adding Rayon workers cannot multiply scratch
@@ -254,6 +254,13 @@ fn stage_pushforwards<F: JoltField, R>(
                 .partial,
         );
     }
+
+    // Routing and every worker accumulator are bounded independently of the bytecode
+    // domain. Splitting a high-eq block is valid: its multiplier distributes over
+    // the low-eq sums from each batch and fragment.
+    const TILE_ADDRESSES: usize = 1024;
+    const BATCH_ROWS: usize = 1 << 18;
+    const FRAGMENT_ROWS: usize = 4096;
 
     struct RoutedRow<F> {
         cycle: usize,
@@ -404,7 +411,14 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafAddressPhase<F>>
         let rows = InstructionCycleRow::shared_for_next_consumer(session, witness, cycles)?;
         let representatives = rows.representatives();
         let push_pc = InstructionCycleRow::bytecode_pc;
-        if representatives.iter().any(|row| push_pc(row) >= addresses) {
+
+        #[cfg(feature = "parallel")]
+        let out_of_domain = representatives
+            .par_iter()
+            .any(|row| push_pc(row) >= addresses);
+        #[cfg(not(feature = "parallel"))]
+        let out_of_domain = representatives.iter().any(|row| push_pc(row) >= addresses);
+        if out_of_domain {
             return Err(KernelError::InvariantViolation {
                 reason: "bytecode index outside the padded bytecode domain",
             });
@@ -424,17 +438,22 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafAddressPhase<F>>
     }
 }
 
-impl<F: JoltField> AddressKernel<F> {
-    /// `row_at` serves the cycles up to `prefix_len`, whose row every later
-    /// cycle of the domain repeats. `pc` is a row's bytecode index, below the
-    /// relation's address count, and `row_weight` its fused increment.
-    fn new<R>(
+struct AddressGeometry<'a, F: JoltField> {
+    addresses: usize,
+    stage_cycle_points: &'a [Vec<F>],
+    fused_cycle_points: &'a [Vec<F>],
+    values: Vec<Polynomial<F>>,
+    stage_values: Vec<StageVal>,
+    gamma_powers: Vec<F>,
+    raf_weights: Vec<F>,
+    #[cfg(feature = "field-inline")]
+    active_legs: Vec<(usize, Polynomial<F>, Vec<F>)>,
+}
+
+impl<'a, F: JoltField> AddressGeometry<'a, F> {
+    fn new(
         witness: &dyn JoltWitnessPlane<F>,
-        inputs: &ProverInputs<'_, F, BytecodeReadRafAddressPhase<F>>,
-        row_at: impl Fn(usize) -> Result<R, WitnessError> + Sync,
-        prefix_len: usize,
-        pc: impl Fn(&R) -> usize + Sync,
-        row_weight: impl Fn(&R) -> F + Sync,
+        inputs: &ProverInputs<'a, F, BytecodeReadRafAddressPhase<F>>,
     ) -> Result<Self, KernelError<F>> {
         let relation = inputs.relation;
         let dimensions = relation.dimensions();
@@ -446,6 +465,13 @@ impl<F: JoltField> AddressKernel<F> {
                 table: "bytecode stage values".to_owned(),
                 expected: addresses,
                 got: program.bytecode.bytecode.len(),
+            });
+        }
+        if relation.register_read_write_point().len() < REGISTER_ADDRESS_BITS
+            || relation.register_val_evaluation_point().len() < REGISTER_ADDRESS_BITS
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "bytecode register opening point is too short",
             });
         }
         let stage_gammas = inputs.challenges.stage_gamma_powers();
@@ -534,6 +560,71 @@ impl<F: JoltField> AddressKernel<F> {
                 })
                 .collect::<Vec<_>>()
         };
+        let values = (0..NUM_BYTECODE_VAL_STAGES)
+            .map(|stage| Polynomial::new(stage_values.iter().map(|row| row[stage]).collect()))
+            .collect::<Vec<_>>();
+        let mut stage_values = (0..base_stages).map(StageVal::Table).collect::<Vec<_>>();
+        if !fused_cycle_points.is_empty() {
+            if fused_cycle_points.len() != LATTICE_FUSED_INC_STAGES
+                || NUM_BYTECODE_VAL_STAGES != base_stages + 1
+            {
+                return Err(KernelError::InvariantViolation {
+                    reason: "packed bytecode read-raf stage shape is inconsistent",
+                });
+            }
+            stage_values.extend([
+                StageVal::Table(base_stages),
+                StageVal::Table(base_stages),
+                StageVal::Complement(base_stages),
+                StageVal::Complement(base_stages),
+            ]);
+        }
+        let mut raf_weights = vec![F::zero(); num_stages];
+        raf_weights[0] = gamma_powers[num_stages];
+        raf_weights[2] = gamma_powers[num_stages - 1];
+        Ok(Self {
+            addresses,
+            stage_cycle_points,
+            fused_cycle_points,
+            values,
+            stage_values,
+            gamma_powers,
+            raf_weights,
+            #[cfg(feature = "field-inline")]
+            active_legs,
+        })
+    }
+}
+
+impl<F: JoltField> AddressKernel<F> {
+    /// `row_at` serves the cycles up to `prefix_len`, whose row every later
+    /// cycle of the domain repeats. `pc` is a row's bytecode index, below the
+    /// relation's address count, and `row_weight` its fused increment.
+    fn new<R>(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, BytecodeReadRafAddressPhase<F>>,
+        row_at: impl Fn(usize) -> Result<R, WitnessError> + Sync,
+        prefix_len: usize,
+        pc: impl Fn(&R) -> usize + Sync,
+        row_weight: impl Fn(&R) -> F + Sync,
+    ) -> Result<Self, KernelError<F>> {
+        let AddressGeometry {
+            addresses,
+            stage_cycle_points,
+            fused_cycle_points,
+            values,
+            stage_values,
+            gamma_powers,
+            raf_weights,
+            #[cfg(feature = "field-inline")]
+            active_legs,
+        } = AddressGeometry::new(witness, inputs)?;
+        let relation = inputs.relation;
+        let entry_bytecode_index = relation.entry_bytecode_index();
+        #[cfg(feature = "field-inline")]
+        let base_stages = stage_cycle_points.len();
+        let num_stages = stage_values.len();
+
         #[cfg(feature = "field-inline")]
         let composed_points: Vec<Vec<F>> = stage_cycle_points
             .iter()
@@ -572,28 +663,6 @@ impl<F: JoltField> AddressKernel<F> {
             .into_iter()
             .map(Polynomial::new)
             .collect::<Vec<_>>();
-        let values = (0..NUM_BYTECODE_VAL_STAGES)
-            .map(|stage| Polynomial::new(stage_values.iter().map(|row| row[stage]).collect()))
-            .collect::<Vec<_>>();
-        let mut stage_values = (0..base_stages).map(StageVal::Table).collect::<Vec<_>>();
-        if !fused_cycle_points.is_empty() {
-            if fused_cycle_points.len() != bytecode::LATTICE_FUSED_INC_STAGES
-                || NUM_BYTECODE_VAL_STAGES != base_stages + 1
-            {
-                return Err(KernelError::InvariantViolation {
-                    reason: "packed bytecode read-raf stage shape is inconsistent",
-                });
-            }
-            stage_values.extend([
-                StageVal::Table(base_stages),
-                StageVal::Table(base_stages),
-                StageVal::Complement(base_stages),
-                StageVal::Complement(base_stages),
-            ]);
-        }
-        let mut raf_weights = vec![F::zero(); num_stages];
-        raf_weights[0] = gamma_powers[num_stages];
-        raf_weights[2] = gamma_powers[num_stages - 1];
         let int_table = Polynomial::new((0..addresses).map(|k| F::from_u64(k as u64)).collect());
         let one_hot = |index: usize| {
             let mut table = vec![F::zero(); addresses];
@@ -765,7 +834,7 @@ impl<F: JoltField> AddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for AddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -775,7 +844,7 @@ impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -790,7 +859,7 @@ impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -908,33 +977,19 @@ impl<F: JoltField> LazyFusedInc<F> {
         match self {
             Self::Lazy {
                 branch_weights,
-                rows,
                 prefix_len,
                 tail,
+                ..
             } => {
-                let one_minus = F::one() - challenge;
-                let mut next = Vec::with_capacity(2 * branch_weights.len());
-                next.extend(branch_weights.iter().map(|weight| one_minus * *weight));
-                next.extend(branch_weights.iter().map(|weight| challenge * *weight));
-                if next.len() < 16 {
-                    *branch_weights = next;
-                } else {
-                    let len = prefix_len.div_ceil(next.len());
-                    let evaluate = |index: usize| {
-                        next.iter()
-                            .enumerate()
-                            .fold(F::zero(), |acc, (offset, weight)| {
-                                acc + *weight * rows[index * next.len() + offset].fused_inc::<F>()
-                            })
-                    };
+                double_branch_table(branch_weights, challenge);
+                let width = branch_weights.len();
+                if width >= 16 {
+                    let indices = 0..prefix_len.div_ceil(width);
+                    let tail = *tail;
                     #[cfg(feature = "parallel")]
-                    let evals = (0..len).into_par_iter().map(evaluate).collect();
-                    #[cfg(not(feature = "parallel"))]
-                    let evals = (0..len).map(evaluate).collect();
-                    *self = Self::Prefix {
-                        values: evals,
-                        tail: *tail,
-                    };
+                    let indices = indices.into_par_iter();
+                    let values = indices.map(|index| self.value(index)).collect();
+                    *self = Self::Prefix { values, tail };
                 }
             }
             Self::Prefix { values, tail } => {
@@ -1030,19 +1085,30 @@ impl<F: JoltField> CycleRows<F> {
     }
 }
 
-impl<F: JoltField> CycleKernel<F> {
-    /// `rows` receives the eq table and the selector of each committed
-    /// chunk of the address, in polynomial order.
-    fn new(
-        inputs: &ProverInputs<'_, F, BytecodeReadRafCycle<F>>,
-        rows: impl FnOnce(Vec<Vec<F>>, Vec<RaChunkSelector>) -> Result<CycleRows<F>, KernelError<F>>,
-    ) -> Result<Self, KernelError<F>> {
+#[doc(hidden)]
+pub struct BytecodeCycleInput<F> {
+    pub chunk_eqs: Vec<Vec<F>>,
+    selectors: Vec<RaChunkSelector>,
+    pub terms: Vec<(Vec<F>, F)>,
+    pub entry: F,
+    #[cfg(feature = "akita")]
+    pub fused_terms: Vec<(Vec<F>, F)>,
+    output_openings: Vec<JoltOpeningId>,
+}
+
+impl<F: JoltField> BytecodeCycleInput<F> {
+    fn new(inputs: &ProverInputs<'_, F, BytecodeReadRafCycle<F>>) -> Result<Self, KernelError<F>> {
         let relation = inputs.relation;
         let dimensions = relation.dimensions();
         let r_address = relation.r_address();
         let stage_cycle_points = relation.stage_cycle_points();
         let num_ra = dimensions.num_committed_ra_polys();
 
+        if r_address.len() != dimensions.log_k() {
+            return Err(KernelError::InvariantViolation {
+                reason: "bytecode address point has the wrong variable count",
+            });
+        }
         let chunks = committed_address_chunks(r_address, relation.committed_chunk_bits());
         if chunks.len() != num_ra {
             return Err(KernelError::InvariantViolation {
@@ -1060,8 +1126,6 @@ impl<F: JoltField> CycleKernel<F> {
                     .map_err(KernelError::from)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let rows = rows(chunk_eqs, selectors)?;
-        let explicit_cycles = rows.explicit_cycles();
 
         // The combined coefficient table: every non-RA factor of the summand is linear
         // in one cycle table, so   C(j) = Σ_s (γ^s·val_s + raf_s·int_r)·eq_s(j) +
@@ -1072,7 +1136,7 @@ impl<F: JoltField> CycleKernel<F> {
         // reference kernel's composed pre-fold, term for term).
         let stage_values = relation.stage_values_at_r_address()?;
         let num_stages = stage_cycle_points.len();
-        let base_stages = bytecode::BYTECODE_STAGE_GAMMA_COUNTS.len();
+        let base_stages = BYTECODE_STAGE_GAMMA_COUNTS.len();
         let gamma_powers = gamma_powers(inputs.challenges.gamma, num_stages + 3);
         let int_at_r_address = IdentityPolynomial::new(r_address.len()).evaluate(r_address);
         let mut stage_weights = (0..base_stages)
@@ -1081,7 +1145,6 @@ impl<F: JoltField> CycleKernel<F> {
         stage_weights[0] += gamma_powers[num_stages] * int_at_r_address;
         stage_weights[2] += gamma_powers[num_stages + 1] * int_at_r_address;
 
-        let eq_address: Vec<F> = eq_table(r_address);
         #[cfg(feature = "field-inline")]
         let (field_folds, field_read_write_cycle, field_val_evaluation_cycle) = {
             use jolt_claims::protocols::field_inline::FIELD_REGISTERS_LOG_K;
@@ -1112,6 +1175,10 @@ impl<F: JoltField> CycleKernel<F> {
             }
         }
 
+        #[cfg_attr(
+            not(feature = "field-inline"),
+            expect(unused_mut, reason = "field legs append extra terms")
+        )]
         let mut terms: Vec<_> = stage_cycle_points[..base_stages]
             .iter()
             .cloned()
@@ -1126,18 +1193,18 @@ impl<F: JoltField> CycleKernel<F> {
                 terms.push((point.clone(), weight));
             }
         }
-        let mut combined = EqPrefix::new(
-            dimensions.log_t(),
-            explicit_cycles,
-            std::mem::take(&mut terms),
-        );
-        let entry_scalar = eq_address[relation.entry_bytecode_index()];
-        combined.add_to_first(gamma_powers[num_stages + 2] * entry_scalar);
+        let index = relation.entry_bytecode_index();
+        if r_address.len() < usize::BITS as usize && index >= 1usize << r_address.len() {
+            return Err(KernelError::InvariantViolation {
+                reason: "bytecode entry outside the address domain",
+            });
+        }
+        let entry = gamma_powers[num_stages + 2] * eq_index_msb(r_address, index as u128);
 
         #[cfg(feature = "akita")]
-        let fused_combined = {
+        let fused_terms = {
             let store = stage_values[base_stages];
-            let terms = (base_stages..num_stages)
+            (base_stages..num_stages)
                 .map(|stage| {
                     let value = if stage < base_stages + 2 {
                         store
@@ -1149,8 +1216,7 @@ impl<F: JoltField> CycleKernel<F> {
                         gamma_powers[stage] * value,
                     )
                 })
-                .collect();
-            EqPrefix::new(dimensions.log_t(), explicit_cycles, terms)
+                .collect()
         };
 
         let output_openings = bytecode::read_raf_output_openings(dimensions).bytecode_ra;
@@ -1160,6 +1226,42 @@ impl<F: JoltField> CycleKernel<F> {
             });
         }
 
+        Ok(Self {
+            chunk_eqs,
+            selectors,
+            terms,
+            entry,
+            #[cfg(feature = "akita")]
+            fused_terms,
+            output_openings,
+        })
+    }
+}
+
+impl<F: JoltField> CycleKernel<F> {
+    /// `rows` receives the eq table and the selector of each committed
+    /// chunk of the address, in polynomial order.
+    fn new(
+        inputs: &ProverInputs<'_, F, BytecodeReadRafCycle<F>>,
+        rows: impl FnOnce(Vec<Vec<F>>, Vec<RaChunkSelector>) -> Result<CycleRows<F>, KernelError<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let relation = inputs.relation;
+        let BytecodeCycleInput {
+            chunk_eqs,
+            selectors,
+            terms,
+            entry,
+            #[cfg(feature = "akita")]
+            fused_terms,
+            output_openings,
+        } = BytecodeCycleInput::new(inputs)?;
+        let rows = rows(chunk_eqs, selectors)?;
+        let explicit_cycles = rows.explicit_cycles();
+        let log_t = relation.dimensions().log_t();
+        let mut combined = EqPrefix::new(log_t, explicit_cycles, terms);
+        combined.add_to_first(entry);
+        #[cfg(feature = "akita")]
+        let fused_combined = EqPrefix::new(log_t, explicit_cycles, fused_terms);
         Ok(Self {
             progress: RoundProgress::new(relation.rounds()),
             degree: relation.degree(),
@@ -1299,6 +1401,18 @@ struct CycleKernel<F: JoltField> {
     output_openings: Vec<JoltOpeningId>,
 }
 impl<F: JoltField> CycleKernel<F> {
+    fn suffix_endpoints(&self, first_pair: usize, ra_tail: &[F]) -> (F, F) {
+        let (lo, hi) = self.combined.suffix_pair_sums(first_pair);
+        #[cfg(feature = "akita")]
+        let (lo, hi) = {
+            let (fused_lo, fused_hi) = self.fused_combined.suffix_pair_sums(first_pair);
+            let inc = self.rows.fused_inc_tail();
+            (lo + inc * fused_lo, hi + inc * fused_hi)
+        };
+        let ra = ra_tail.iter().copied().product::<F>();
+        (lo * ra, hi * ra)
+    }
+
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
         self.combined.bind(challenge);
         #[cfg(feature = "akita")]
@@ -1533,7 +1647,7 @@ impl<F: JoltField> CycleKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for CycleKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -1543,7 +1657,7 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge).map_err(rows_unavailable)?;
         }
@@ -1574,16 +1688,8 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
             ),
         };
 
-        let (tail_lo, tail_hi) = self.combined.suffix_pair_sums(half);
-        #[cfg(feature = "akita")]
-        let (tail_lo, tail_hi) = {
-            let (fused_lo, fused_hi) = self.fused_combined.suffix_pair_sums(half);
-            let inc = self.rows.fused_inc_tail();
-            (tail_lo + inc * fused_lo, tail_hi + inc * fused_hi)
-        };
-        let ra_tail: F = ra_tail.iter().copied().product();
-        let tail_lo = tail_lo * ra_tail;
-        let tail_step = (tail_hi * ra_tail) - tail_lo;
+        let (tail_lo, tail_hi) = self.suffix_endpoints(half, ra_tail);
+        let tail_step = tail_hi - tail_lo;
         for (slot, value) in evals.iter_mut().enumerate() {
             let t = if slot == 0 { 0 } else { slot + 1 };
             *value += tail_lo + F::from_u64(t as u64) * tail_step;
@@ -1591,8 +1697,8 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind).map_err(rows_unavailable)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind).map_err(rows_unavailable)?)
     }
 }
 

@@ -108,11 +108,11 @@ mod test {
     use super::*;
     use crate::util::{arb_field_elem, Environment};
 
-    use jolt_field::{Fr, JoltField};
+    use jolt_field::{JoltField, Prime128Offset6A23801F};
 
     use proptest::{collection::vec, prelude::*};
 
-    type RefField = Fr;
+    type RefField = Prime128Offset6A23801F;
     type TestField = crate::mle_ast::DefaultMleAst;
 
     const XLEN: usize = 32;

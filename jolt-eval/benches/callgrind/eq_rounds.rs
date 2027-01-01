@@ -16,37 +16,41 @@
 use std::hint::black_box;
 
 use iai_callgrind::{library_benchmark, library_benchmark_group, main, LibraryBenchmarkConfig};
-use jolt_field::{Fr, Ring, Zero};
+use jolt_field::{Prime128Offset6A23801F as Fp128, Ring, Zero};
 use jolt_poly::{
     BindingOrder, EqPolynomial, GruenRound, GruenSplitEqPolynomial, PointRef, TensorEqTable,
     UnivariatePoly,
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
-fn setup_point(vars: usize) -> Vec<Fr> {
-    (0..vars).map(|i| Fr::from_u64(2 * i as u64 + 1)).collect()
+fn setup_point(vars: usize) -> Vec<Fp128> {
+    (0..vars)
+        .map(|i| Fp128::from_u64(2 * i as u64 + 1))
+        .collect()
 }
 
 #[library_benchmark]
 #[bench::vars_16_le(setup_point(16))]
-fn bench_eq_evals_le(point: Vec<Fr>) -> Vec<Fr> {
-    black_box(EqPolynomial::<Fr>::evals(
+fn bench_eq_evals_le(point: Vec<Fp128>) -> Vec<Fp128> {
+    black_box(EqPolynomial::<Fp128>::evals(
         &PointRef::low_to_high(&point),
         None,
     ))
 }
 
-fn setup_gruen(order: BindingOrder) -> (GruenSplitEqPolynomial<Fr>, Vec<Fr>) {
+fn setup_gruen(order: BindingOrder) -> (GruenSplitEqPolynomial<Fp128>, Vec<Fp128>) {
     (
         GruenSplitEqPolynomial::new(&setup_point(16), order),
-        (0..16).map(|i| Fr::from_u64(2 * i + 37)).collect(),
+        (0..16).map(|i| Fp128::from_u64(2 * i + 37)).collect(),
     )
 }
 
 #[library_benchmark]
 #[bench::vars_16_low_to_high(setup_gruen(BindingOrder::LowToHigh))]
 #[bench::vars_16_high_to_low(setup_gruen(BindingOrder::HighToLow))]
-fn bench_gruen_bind(input: (GruenSplitEqPolynomial<Fr>, Vec<Fr>)) -> GruenSplitEqPolynomial<Fr> {
+fn bench_gruen_bind(
+    input: (GruenSplitEqPolynomial<Fp128>, Vec<Fp128>),
+) -> GruenSplitEqPolynomial<Fp128> {
     let (mut eq, challenges) = input;
     for challenge in challenges {
         let Some(round) = eq.round_mut() else {
@@ -60,10 +64,12 @@ fn bench_gruen_bind(input: (GruenSplitEqPolynomial<Fr>, Vec<Fr>)) -> GruenSplitE
 #[library_benchmark]
 #[bench::vars_16_low_to_high(setup_gruen(BindingOrder::LowToHigh))]
 #[bench::vars_16_high_to_low(setup_gruen(BindingOrder::HighToLow))]
-fn bench_gruen_deg_2(input: (GruenSplitEqPolynomial<Fr>, Vec<Fr>)) -> GruenSplitEqPolynomial<Fr> {
+fn bench_gruen_deg_2(
+    input: (GruenSplitEqPolynomial<Fp128>, Vec<Fp128>),
+) -> GruenSplitEqPolynomial<Fp128> {
     let (mut eq, challenges) = input;
-    let q_zero = Fr::from_u64(2);
-    let q_one = Fr::from_u64(5);
+    let q_zero = Fp128::from_u64(2);
+    let q_one = Fp128::from_u64(5);
     for challenge in challenges {
         let Some(round) = eq.round_mut() else {
             return black_box(eq);
@@ -78,11 +84,11 @@ fn bench_gruen_deg_2(input: (GruenSplitEqPolynomial<Fr>, Vec<Fr>)) -> GruenSplit
 }
 
 fn gruen_deg_2_round(
-    view: &GruenRound<'_, Fr>,
-    q_one: Fr,
-    hint: Fr,
-    q_zero: Fr,
-) -> UnivariatePoly<Fr> {
+    view: &GruenRound<'_, Fp128>,
+    q_one: Fp128,
+    hint: Fp128,
+    q_zero: Fp128,
+) -> UnivariatePoly<Fp128> {
     view.gruen_poly_deg_2(q_one, hint, || q_zero)
         .expect("consistent round hint")
 }
@@ -90,10 +96,12 @@ fn gruen_deg_2_round(
 #[library_benchmark]
 #[bench::vars_16_low_to_high(setup_gruen(BindingOrder::LowToHigh))]
 #[bench::vars_16_high_to_low(setup_gruen(BindingOrder::HighToLow))]
-fn bench_gruen_deg_3(input: (GruenSplitEqPolynomial<Fr>, Vec<Fr>)) -> GruenSplitEqPolynomial<Fr> {
+fn bench_gruen_deg_3(
+    input: (GruenSplitEqPolynomial<Fp128>, Vec<Fp128>),
+) -> GruenSplitEqPolynomial<Fp128> {
     let (mut eq, challenges) = input;
-    let q_zero = Fr::from_u64(2);
-    let q_one = Fr::from_u64(10);
+    let q_zero = Fp128::from_u64(2);
+    let q_one = Fp128::from_u64(10);
     for challenge in challenges {
         let Some(round) = eq.round_mut() else {
             return black_box(eq);
@@ -108,22 +116,24 @@ fn bench_gruen_deg_3(input: (GruenSplitEqPolynomial<Fr>, Vec<Fr>)) -> GruenSplit
 }
 
 fn gruen_deg_3_round(
-    view: &GruenRound<'_, Fr>,
-    q_zero: Fr,
-    hint: Fr,
-    q_one: Fr,
-) -> UnivariatePoly<Fr> {
-    view.gruen_poly_deg_3(q_zero, Fr::from_u64(5), hint, || q_one)
+    view: &GruenRound<'_, Fp128>,
+    q_zero: Fp128,
+    hint: Fp128,
+    q_one: Fp128,
+) -> UnivariatePoly<Fp128> {
+    view.gruen_poly_deg_3(q_zero, Fp128::from_u64(5), hint, || q_one)
         .expect("consistent round hint")
 }
 
 #[library_benchmark]
 #[bench::vars_16_low_to_high(setup_gruen(BindingOrder::LowToHigh))]
 #[bench::vars_16_high_to_low(setup_gruen(BindingOrder::HighToLow))]
-fn bench_gruen_toom(input: (GruenSplitEqPolynomial<Fr>, Vec<Fr>)) -> GruenSplitEqPolynomial<Fr> {
+fn bench_gruen_toom(
+    input: (GruenSplitEqPolynomial<Fp128>, Vec<Fp128>),
+) -> GruenSplitEqPolynomial<Fp128> {
     let (mut eq, challenges) = input;
-    let q_zero = Fr::from_u64(2);
-    let q_one = Fr::from_u64(10);
+    let q_zero = Fp128::from_u64(2);
+    let q_one = Fp128::from_u64(10);
     for challenge in challenges {
         let Some(round) = eq.round_mut() else {
             return black_box(eq);
@@ -138,16 +148,16 @@ fn bench_gruen_toom(input: (GruenSplitEqPolynomial<Fr>, Vec<Fr>)) -> GruenSplitE
 }
 
 fn gruen_toom_round(
-    view: &GruenRound<'_, Fr>,
-    q_one: Fr,
-    hint: Fr,
-    q_zero: Fr,
-) -> UnivariatePoly<Fr> {
-    view.gruen_poly_from_evals(&[q_one, Fr::from_u64(5)], hint, || q_zero)
+    view: &GruenRound<'_, Fp128>,
+    q_one: Fp128,
+    hint: Fp128,
+    q_zero: Fp128,
+) -> UnivariatePoly<Fp128> {
+    view.gruen_poly_from_evals(&[q_one, Fp128::from_u64(5)], hint, || q_zero)
         .expect("consistent round hint")
 }
 
-fn setup_tensor() -> (TensorEqTable<Fr>, Vec<Fr>, ThreadPool) {
+fn setup_tensor() -> (TensorEqTable<Fp128>, Vec<Fp128>, ThreadPool) {
     let pool = ThreadPoolBuilder::new()
         .num_threads(1)
         .use_current_thread()
@@ -162,15 +172,15 @@ fn setup_tensor() -> (TensorEqTable<Fr>, Vec<Fr>, ThreadPool) {
 
 #[library_benchmark]
 #[bench::vars_16(setup_tensor())]
-fn bench_tensor_fold(input: (TensorEqTable<Fr>, Vec<Fr>, ThreadPool)) -> Fr {
+fn bench_tensor_fold(input: (TensorEqTable<Fp128>, Vec<Fp128>, ThreadPool)) -> Fp128 {
     let (eq, values, pool) = input;
     black_box(tensor_fold(&eq, &values, &pool))
 }
 
-fn tensor_fold(eq: &TensorEqTable<Fr>, values: &[Fr], pool: &ThreadPool) -> Fr {
+fn tensor_fold(eq: &TensorEqTable<Fp128>, values: &[Fp128], pool: &ThreadPool) -> Fp128 {
     pool.install(|| {
         eq.par_fold_out_in(
-            Fr::zero,
+            Fp128::zero,
             |acc, row, _, weight| *acc += weight * values[row],
             |_, weight, inner| weight * inner,
             |left, right| left + right,

@@ -2,9 +2,9 @@
 
 use akita_types::setup_claims::{SetupBatchStatement, SetupQuery};
 use common::jolt_device::JoltDevice;
-use jolt_akita::deferred::{SetupClaimAccumulator, SetupClaimAdvice, SetupMode};
-use jolt_akita::{
-    AkitaError, AkitaField, AkitaScheme, AkitaVerificationContext, AkitaVerifierTranscript,
+use jolt_akita_verifier::deferred::{SetupClaimAccumulator, SetupClaimAdvice, SetupMode};
+use jolt_akita_verifier::{
+    AkitaError, AkitaField, AkitaVerificationContext, AkitaVerifierScheme, AkitaVerifierTranscript,
 };
 use jolt_crypto::NoVectorCommitment;
 use jolt_verifier::verifier::verify_with_context;
@@ -13,8 +13,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::slice::Iter;
 
 pub type Vc = NoVectorCommitment<AkitaField>;
-pub type Proof = JoltProof<AkitaScheme, Vc>;
-pub type Preprocessing = JoltVerifierPreprocessing<AkitaScheme, Vc>;
+pub type Proof = JoltProof<AkitaVerifierScheme, Vc>;
+pub type Preprocessing = JoltVerifierPreprocessing<AkitaVerifierScheme, Vc>;
 
 #[derive(Serialize, Deserialize)]
 pub struct InnerProof {
@@ -72,14 +72,18 @@ impl ProofPair {
             } else {
                 "inner1_akita"
             });
-            let verified =
-                verify_with_context::<AkitaField, AkitaScheme, Vc, AkitaVerifierTranscript<'_>>(
-                    &self.preprocessing,
-                    &inner.io,
-                    &inner.proof,
-                    None,
-                    &mut context,
-                );
+            let verified = verify_with_context::<
+                AkitaField,
+                AkitaVerifierScheme,
+                Vc,
+                AkitaVerifierTranscript<'_>,
+            >(
+                &self.preprocessing,
+                &inner.io,
+                &inner.proof,
+                None,
+                &mut context,
+            );
             observe(ReplayEvent::InnerEnd(index));
             verified.map_err(|e| e.to_string())?;
         }

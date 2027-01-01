@@ -2,23 +2,47 @@
 //! kernel step holds.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+#[cfg(feature = "parallel")]
+use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
-/// Live and peak heap bytes across every thread of this test process,
-/// with a reallocation counted as its new buffer beside the old one.
+#[cfg(feature = "parallel")]
+use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
+
+/// Live and peak heap delta for the single active [`peak_above_start`] scope
+/// (its calling thread and, under `parallel`, its dedicated Rayon pool), with
+/// a reallocation counted as its new buffer beside the old one.
 struct CountingAllocator;
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+static MEASURING: AtomicBool = AtomicBool::new(false);
+static DELTA: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+static SCOPE_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static TRACKED: Cell<bool> = const { Cell::new(false) };
+}
 
 impl CountingAllocator {
+    fn is_tracked() -> bool {
+        MEASURING.load(Ordering::Relaxed) && TRACKED.try_with(Cell::get).unwrap_or(false)
+    }
+
     fn add(bytes: usize) {
-        let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        let _ = PEAK.fetch_max(live, Ordering::Relaxed);
+        if !Self::is_tracked() {
+            return;
+        }
+        let delta = DELTA.fetch_add(bytes as isize, Ordering::Relaxed) + bytes as isize;
+        let _ = PEAK.fetch_max(delta, Ordering::Relaxed);
     }
 
     fn sub(bytes: usize) {
-        let _ = LIVE.fetch_sub(bytes, Ordering::Relaxed);
+        if !Self::is_tracked() {
+            return;
+        }
+        let _ = DELTA.fetch_sub(bytes as isize, Ordering::Relaxed);
     }
 }
 
@@ -59,16 +83,56 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+struct TrackGuard;
+
+impl TrackGuard {
+    fn enter() -> Self {
+        DELTA.store(0, Ordering::Relaxed);
+        PEAK.store(0, Ordering::Relaxed);
+        TRACKED.with(|flag| flag.set(true));
+        MEASURING.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for TrackGuard {
+    fn drop(&mut self) {
+        MEASURING.store(false, Ordering::Release);
+        TRACKED.with(|flag| flag.set(false));
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn measured_pool() -> Result<&'static ThreadPool, String> {
+    static POOL: OnceLock<Result<ThreadPool, ThreadPoolBuildError>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        ThreadPoolBuilder::new()
+            .start_handler(|_| TRACKED.with(|flag| flag.set(true)))
+            .build()
+            .inspect(|pool| {
+                let _ = pool.broadcast(|_| ());
+            })
+    })
+    .as_ref()
+    .map_err(ToString::to_string)
+}
+
 /// `run`'s result and the most bytes it held at once beyond those live
-/// when it started. Every thread of the Rayon pool runs once first: a pool
-/// thread allocates as it starts, which a busy machine can delay past an
-/// earlier call. The caller still runs its operation once before, so that
-/// only `run`'s own requests move the counters.
-pub(crate) fn peak_above_start<R>(run: impl FnOnce() -> R) -> (R, usize) {
+/// when it started. Accounting is scoped to the calling thread and (under
+/// `parallel`) a dedicated tracked Rayon pool, serialized only across callers
+/// of [`peak_above_start`], so sibling tests running concurrently under
+/// `cargo test` cannot skew the peak.
+pub(crate) fn peak_above_start<R: Send>(
+    run: impl FnOnce() -> R + Send,
+) -> Result<(R, usize), String> {
+    let _scope = SCOPE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     #[cfg(feature = "parallel")]
-    let _ = rayon::broadcast(|_| ());
-    let start = LIVE.load(Ordering::Relaxed);
-    PEAK.store(start, Ordering::Relaxed);
+    let pool = measured_pool()?;
+    let guard = TrackGuard::enter();
+    #[cfg(feature = "parallel")]
+    let result = pool.install(run);
+    #[cfg(not(feature = "parallel"))]
     let result = run();
-    (result, PEAK.load(Ordering::Relaxed) - start)
+    drop(guard);
+    Ok((result, PEAK.load(Ordering::Acquire).max(0) as usize))
 }

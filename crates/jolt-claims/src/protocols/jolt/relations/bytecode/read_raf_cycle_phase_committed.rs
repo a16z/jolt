@@ -55,11 +55,7 @@ impl SymbolicSumcheck for ReadRafCyclePhaseCommitted {
         opening(bytecode_read_raf_address_phase_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output_committed(self.shape.0, self.shape.1)
     }
 }

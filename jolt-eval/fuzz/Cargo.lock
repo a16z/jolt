@@ -479,7 +479,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -493,7 +493,6 @@ name = "common"
 version = "0.2.0"
 dependencies = [
  "allocative 0.4.0",
- "ark-serialize",
  "serde",
  "syn 3.0.10",
 ]
@@ -744,9 +743,9 @@ dependencies = [
 
 [[package]]
 name = "dory-pcs"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b5d5f7616b5c004760187ebfd126cabe14ec311b7b57f6ae6c9dac71284eb7f"
+checksum = "5000015c337323c27819f7aabe6683850d6c0d2465340a142500924577e04fb2"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -760,7 +759,7 @@ dependencies = [
  "rand_core",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1168,7 +1167,7 @@ dependencies = [
  "rayon",
  "serde",
  "spongefish",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1177,7 +1176,7 @@ version = "0.1.0"
 dependencies = [
  "jolt-algebra",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1197,7 +1196,7 @@ dependencies = [
  "jolt-utils",
  "serde",
  "sha3",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1243,6 +1242,7 @@ dependencies = [
  "jolt-optimizations",
  "jolt-poly",
  "jolt-transcript",
+ "rand_core",
  "rayon",
  "serde",
  "tracing",
@@ -1258,8 +1258,6 @@ dependencies = [
  "enumset",
  "eyre",
  "hex",
- "jolt-crypto",
- "jolt-dory",
  "jolt-eval-macros",
  "jolt-field",
  "jolt-host",
@@ -1323,7 +1321,8 @@ dependencies = [
  "jolt-program",
  "jolt-riscv",
  "serde",
- "thiserror 2.0.18",
+ "serde_json",
+ "thiserror",
  "tracer",
  "tracing",
 ]
@@ -1385,7 +1384,7 @@ dependencies = [
  "jolt-witness",
  "libc",
  "rayon",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1418,7 +1417,7 @@ dependencies = [
  "jolt-transcript",
  "serde",
  "spongefish",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1460,7 +1459,7 @@ dependencies = [
  "rand_core",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1468,13 +1467,12 @@ dependencies = [
 name = "jolt-program"
 version = "0.1.0"
 dependencies = [
- "ark-serialize",
  "common",
  "jolt-riscv",
  "object 0.41.0",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1499,7 +1497,7 @@ dependencies = [
  "jolt-zk",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1509,17 +1507,16 @@ version = "0.1.0"
 dependencies = [
  "jolt-field",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
 name = "jolt-riscv"
 version = "0.1.0"
 dependencies = [
- "ark-serialize",
  "serde",
  "strum",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1570,7 +1567,7 @@ dependencies = [
  "jolt-transcript",
  "rand_core",
  "serde",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1592,12 +1589,9 @@ dependencies = [
 name = "jolt-transcript"
 version = "0.1.0"
 dependencies = [
- "ark-bn254",
- "ark-ff",
  "blake2 0.11.0-rc.6",
  "getrandom 0.4.2",
  "jolt-field",
- "light-poseidon",
  "rand_core",
  "sha3",
  "shake",
@@ -1636,7 +1630,7 @@ dependencies = [
  "num-traits",
  "serde",
  "sha3",
- "thiserror 2.0.18",
+ "thiserror",
 ]
 
 [[package]]
@@ -1661,7 +1655,7 @@ dependencies = [
  "jolt-utils",
  "jolt-witness-derive",
  "rayon",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
 ]
 
@@ -1690,7 +1684,8 @@ dependencies = [
  "rand_core",
  "rayon",
  "serde",
- "thiserror 2.0.18",
+ "spongefish",
+ "thiserror",
  "zeroize",
 ]
 
@@ -1740,18 +1735,6 @@ checksum = "f12a681b7dd8ce12bff52488013ba614b869148d54dd79836ab85aafdd53f08d"
 dependencies = [
  "arbitrary",
  "cc",
-]
-
-[[package]]
-name = "light-poseidon"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47a1ccadd0bb5a32c196da536fd72c59183de24a055f6bf0513bf845fefab862"
-dependencies = [
- "ark-bn254",
- "ark-ff",
- "num-bigint",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2339,9 +2322,9 @@ checksum = "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2"
 
 [[package]]
 name = "serde"
-version = "1.0.228"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2349,22 +2332,22 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.228"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.228"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2380,9 +2363,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2577,31 +2560,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4288b5bcbc7920c07a1149a35cf9590a2aa808e0bc1eafaade0b80947865fbc4"
 dependencies = [
- "thiserror-impl 2.0.18",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
+ "thiserror-impl",
 ]
 
 [[package]]
@@ -2629,7 +2592,6 @@ name = "tracer"
 version = "0.2.0"
 dependencies = [
  "addr2line",
- "ark-serialize",
  "clap",
  "common",
  "derive_more",
@@ -2644,10 +2606,9 @@ dependencies = [
  "postcard",
  "rayon",
  "serde",
- "serde_json",
  "strum",
  "strum_macros",
- "thiserror 2.0.18",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
 ]

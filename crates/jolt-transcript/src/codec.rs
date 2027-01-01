@@ -8,6 +8,7 @@
 //! little-endian. [`protocol_tag`] pads a protocol name to the 32-byte tag
 //! that opens a sub-protocol.
 
+use jolt_field::{CanonicalBytes, CanonicalEncoding};
 use spongefish::{Encoding, FromNarg, FromUniform, NargReader, VerificationError};
 
 /// Bytes in one absorbed word.
@@ -78,28 +79,17 @@ impl From<Vec<u8>> for BytesMsg {
 impl<B: AsRef<[u8]>> Encoding for BytesMsg<B> {
     fn encode(&self) -> impl AsRef<[u8]> {
         let body = self.0.as_ref();
-        let len = WORD_BYTES + body.len() + word_padding(body.len());
-        // `out` is zeroed, so the padding is already in place.
-        let frame = |out: &mut [u8]| {
-            let (length, rest) = out.split_at_mut(WORD_BYTES);
-            length.copy_from_slice(&(body.len() as u64).to_le_bytes());
-            rest.split_at_mut(body.len()).0.copy_from_slice(body);
-        };
-        let mut inline = AlignedBytes::<INLINE_BYTES>::default();
-        if let Some(out) = inline.0.get_mut(..len) {
-            frame(out);
-            FramedBytes::Inline(inline, len)
-        } else {
-            let mut out = vec![0; len];
-            frame(&mut out);
-            FramedBytes::Heap(out)
-        }
+        let mut buf = PaddedBuffer::with_capacity(WORD_BYTES + body.len());
+        buf.extend(&(body.len() as u64).to_le_bytes());
+        buf.extend(body);
+        buf.finish()
     }
 }
 
-/// [`BytesMsg`]'s absorbed form: its first `len` bytes on the stack, or a
-/// heap buffer when it exceeds [`INLINE_BYTES`].
-enum FramedBytes {
+/// Absorbed form of a word-padded message ([`BytesMsg`], [`FieldValues`], or
+/// [`encode_values`]): its first `len` bytes on the stack, or a heap buffer
+/// when it exceeds [`INLINE_BYTES`].
+pub(crate) enum FramedBytes {
     Inline(AlignedBytes<INLINE_BYTES>, usize),
     Heap(Vec<u8>),
 }
@@ -111,6 +101,78 @@ impl AsRef<[u8]> for FramedBytes {
             Self::Heap(bytes) => bytes,
         }
     }
+}
+
+impl Encoding for FramedBytes {
+    fn encode(&self) -> impl AsRef<[u8]> {
+        self
+    }
+}
+
+/// Single owner of word-padded concatenation: writes unpadded bytes into an
+/// inline stack buffer up to [`INLINE_BYTES`] (spilling to the heap if needed)
+/// and zero-pads once at the end to [`WORD_BYTES`].
+struct PaddedBuffer {
+    inline: AlignedBytes<INLINE_BYTES>,
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+
+impl PaddedBuffer {
+    fn with_capacity(body_len: usize) -> Self {
+        let padded_len = body_len + word_padding(body_len);
+        let heap = (padded_len > INLINE_BYTES).then(|| Vec::with_capacity(padded_len));
+        Self {
+            inline: AlignedBytes::default(),
+            len: 0,
+            heap,
+        }
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.write_slice(bytes.len(), |dst| dst.copy_from_slice(bytes));
+    }
+
+    fn write_slice(&mut self, len: usize, write: impl FnOnce(&mut [u8])) {
+        if let Some(heap) = &mut self.heap {
+            let start = heap.len();
+            heap.resize(start + len, 0);
+            write(heap.split_at_mut(start).1);
+            return;
+        }
+        let end = self.len + len;
+        if let Some(dst) = self.inline.0.get_mut(self.len..end) {
+            write(dst);
+            self.len = end;
+        } else {
+            let mut heap = Vec::with_capacity(end + word_padding(end));
+            heap.extend_from_slice(self.inline.0.split_at(self.len).0);
+            let start = heap.len();
+            heap.resize(start + len, 0);
+            write(heap.split_at_mut(start).1);
+            self.heap = Some(heap);
+        }
+    }
+
+    fn finish(self) -> FramedBytes {
+        match self.heap {
+            Some(mut heap) => {
+                heap.resize(heap.len() + word_padding(heap.len()), 0);
+                FramedBytes::Heap(heap)
+            }
+            None => FramedBytes::Inline(self.inline, self.len + word_padding(self.len)),
+        }
+    }
+}
+
+/// Concatenates the [`Encoding`] of each element in `values` and zero-pads once
+/// at the end to [`WORD_BYTES`].
+pub(crate) fn encode_values<M: Encoding>(values: &[M]) -> FramedBytes {
+    let mut buf = PaddedBuffer::with_capacity(0);
+    for value in values {
+        buf.extend(value.encode().as_ref());
+    }
+    buf.finish()
 }
 
 #[repr(align(8))]
@@ -179,6 +241,69 @@ impl<const N: usize> NargMessage for [u8; N] {
     }
 }
 
+/// A run of canonical field elements whose count bound data fixes, as one
+/// prover message: absorbed as their canonical little-endian bytes concatenated
+/// and zero-padded once at the end to a word (matching
+/// [`Transcript::append_values`](crate::Transcript::append_values)), and
+/// written to the NARG string without padding.
+pub(crate) struct FieldValues<'a, F>(pub(crate) &'a [F]);
+
+impl<F: CanonicalBytes> FieldValues<'_, F> {
+    const WIDTH: usize = {
+        assert!(
+            F::NUM_BYTES > 0,
+            "CanonicalBytes::NUM_BYTES must be positive"
+        );
+        F::NUM_BYTES
+    };
+}
+
+impl<F: CanonicalBytes> Encoding for FieldValues<'_, F> {
+    fn encode(&self) -> impl AsRef<[u8]> {
+        let width = Self::WIDTH;
+        let body_len = self.0.len() * width;
+        let mut buf = PaddedBuffer::with_capacity(body_len);
+        buf.write_slice(body_len, |out| {
+            for (value, dst) in self.0.iter().zip(out.chunks_exact_mut(width)) {
+                value.to_bytes_le(dst);
+            }
+        });
+        buf.finish()
+    }
+}
+
+impl<F: CanonicalBytes> NargMessage for FieldValues<'_, F> {
+    fn write_narg(&self, narg: &mut Vec<u8>) {
+        let width = Self::WIDTH;
+        if self.0.is_empty() {
+            return;
+        }
+        let start = narg.len();
+        let extra = self.0.len() * width;
+        narg.resize(start + extra, 0);
+        let (_, dst) = narg.split_at_mut(start);
+        for (value, chunk) in self.0.iter().zip(dst.chunks_exact_mut(width)) {
+            value.to_bytes_le(chunk);
+        }
+    }
+}
+
+/// Parses `len` canonical field elements from `reader`.
+///
+/// Takes all `len * F::NUM_BYTES` bytes before allocating so a malformed `len`
+/// cannot force an unbounded allocation.
+pub(crate) fn read_values<F: CanonicalEncoding>(
+    reader: &mut NargReader<'_>,
+    len: usize,
+) -> Result<Vec<F>, VerificationError> {
+    let width = FieldValues::<F>::WIDTH;
+    let bytes = len.checked_mul(width).ok_or(VerificationError)?;
+    let wire = reader.take(bytes)?;
+    wire.chunks_exact(width)
+        .map(|chunk| F::from_bytes_le_checked(chunk).ok_or(VerificationError))
+        .collect()
+}
+
 #[cfg(test)]
 #[expect(
     clippy::indexing_slicing,
@@ -187,6 +312,12 @@ impl<const N: usize> NargMessage for [u8; N] {
 )]
 mod tests {
     use super::*;
+    use crate::transcript::sealed::Sealed;
+    use crate::{
+        verifier_transcript, ProverInit, ProverState, ProverTranscript, Shake128, Transcript,
+        VerifierTranscript,
+    };
+    use jolt_field::{Prime31Offset19, Ring};
 
     #[test]
     fn bytes_msg_is_length_prefixed_and_word_padded() {
@@ -303,5 +434,112 @@ mod tests {
         assert!(BytesMsg::from_narg(&mut reader).is_err());
         assert!(reader.is_poisoned());
         assert!(reader.read::<u8>().is_err());
+    }
+
+    const SEED: [u8; 32] = [0x5Au8; 32];
+
+    #[test]
+    fn send_and_receive_values_round_trip_fp32_odd_length_and_heap() {
+        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/field-values");
+        let statement = 42u64;
+
+        let inline_cap = INLINE_BYTES / Prime31Offset19::NUM_BYTES;
+        for count in [inline_cap - 1, inline_cap + 1] {
+            let values: Vec<Prime31Offset19> = (0..count)
+                .map(|i| Prime31Offset19::from_u64(0x1234_5000 + i as u64 * 17))
+                .collect();
+            let expected_narg: Vec<u8> = values
+                .iter()
+                .flat_map(CanonicalBytes::to_bytes_le_vec)
+                .collect();
+            let mut expected_absorbed = expected_narg.clone();
+            expected_absorbed.resize(
+                expected_absorbed.len() + word_padding(expected_absorbed.len()),
+                0,
+            );
+            assert_eq!(FieldValues(&values).encode().as_ref(), expected_absorbed);
+
+            let mut prover = ProverState::<Shake128>::init_seeded(&SESSION, &statement, SEED);
+            prover.send_values(&values);
+            assert_eq!(prover.narg_string(), expected_narg.as_slice());
+            let prover_out = prover.squeeze_array::<32>();
+
+            let mut reference = ProverState::<Shake128>::init_seeded(&SESSION, &statement, SEED);
+            reference.append_values(&values);
+            assert_eq!(prover_out, reference.squeeze_array::<32>());
+
+            let mut verifier =
+                verifier_transcript::<Shake128>(&SESSION, &statement, prover.narg_string());
+            let received: Vec<Prime31Offset19> = verifier.receive_values(values.len()).unwrap();
+            assert_eq!(received, values);
+            assert_eq!(verifier.squeeze_array::<32>(), prover_out);
+            verifier.check_eof().unwrap();
+        }
+    }
+
+    #[test]
+    fn send_and_receive_values_empty_slice_is_noop() {
+        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/field-values-empty");
+        let statement = 7u64;
+
+        let mut prover = ProverState::<Shake128>::init_seeded(&SESSION, &statement, SEED);
+        let mut untouched = ProverState::<Shake128>::init_seeded(&SESSION, &statement, SEED);
+        prover.send_values::<Prime31Offset19>(&[]);
+        assert_eq!(prover.narg_string(), []);
+        assert_eq!(
+            prover.squeeze_array::<32>(),
+            untouched.squeeze_array::<32>()
+        );
+
+        let mut verifier = verifier_transcript::<Shake128>(&SESSION, &statement, &[]);
+        let mut untouched_v = verifier_transcript::<Shake128>(&SESSION, &statement, &[]);
+        assert_eq!(
+            verifier.receive_values::<Prime31Offset19>(0).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            verifier.squeeze_array::<32>(),
+            untouched_v.squeeze_array::<32>()
+        );
+        verifier.check_eof().unwrap();
+    }
+
+    #[test]
+    fn receive_values_rejects_and_poisons_on_malformed_inputs() {
+        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/field-values-err");
+        let statement = 9u64;
+        let values = [
+            Prime31Offset19::from_u64(1),
+            Prime31Offset19::from_u64(2),
+            Prime31Offset19::from_u64(3),
+        ];
+
+        let mut prover = ProverState::<Shake128>::init_seeded(&SESSION, &statement, SEED);
+        prover.send_values(&values);
+        let valid_narg = prover.narg_string().to_vec();
+
+        let mut truncated = verifier_transcript::<Shake128>(
+            &SESSION,
+            &statement,
+            &valid_narg[..valid_narg.len() - 1],
+        );
+        assert!(truncated.receive_values::<Prime31Offset19>(3).is_err());
+        assert!(truncated.receive_values::<Prime31Offset19>(0).is_err());
+        assert!(truncated.check_eof().is_err());
+
+        let mut non_canonical_narg = valid_narg.clone();
+        non_canonical_narg[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut non_canonical =
+            verifier_transcript::<Shake128>(&SESSION, &statement, &non_canonical_narg);
+        assert!(non_canonical.receive_values::<Prime31Offset19>(3).is_err());
+        assert!(non_canonical.receive_values::<Prime31Offset19>(0).is_err());
+        assert!(non_canonical.check_eof().is_err());
+
+        let mut overflow = verifier_transcript::<Shake128>(&SESSION, &statement, &valid_narg);
+        assert!(overflow
+            .receive_values::<Prime31Offset19>(usize::MAX)
+            .is_err());
+        assert!(overflow.receive_values::<Prime31Offset19>(0).is_err());
+        assert!(overflow.check_eof().is_err());
     }
 }

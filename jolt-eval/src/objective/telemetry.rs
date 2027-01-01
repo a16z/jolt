@@ -7,6 +7,7 @@
 //! telemetry:<workload>:<metric>
 //! <workload> ::= [a-z0-9-]+            (case-sensitive; must be in WORKLOAD_SCALES)
 //! <metric>   ::= prover_time_s         (root-span duration, seconds)
+//!              | cuda_prover_time_s    (Strict CUDA root-span duration, seconds)
 //!              | peak_rss_gib          (process-lifetime getrusage high-water mark)
 //!              | peak_memory_gib       (max over memory samples in the root span)
 //!              | instructions          (hardware instructions retired in the root span)
@@ -73,6 +74,8 @@ pub enum TelemetryMetric {
         snapshot: &'static str,
         root: Option<&'static str>,
     },
+    /// Root-span duration on the Strict CUDA backend, seconds.
+    CudaProverTimeS,
 }
 
 /// One parsed `telemetry:<workload>:<metric>` objective.
@@ -176,6 +179,7 @@ impl TelemetryObjective {
         }
         let metric = match metric_str {
             "prover_time_s" => TelemetryMetric::ProverTimeS,
+            "cuda_prover_time_s" => TelemetryMetric::CudaProverTimeS,
             "peak_rss_gib" => TelemetryMetric::PeakRssGib,
             "peak_memory_gib" => TelemetryMetric::PeakMemoryGib,
             "instructions" => TelemetryMetric::Instructions,
@@ -229,6 +233,7 @@ impl TelemetryObjective {
     pub fn units(&self) -> Option<&str> {
         match self.metric {
             TelemetryMetric::ProverTimeS
+            | TelemetryMetric::CudaProverTimeS
             | TelemetryMetric::Total(_)
             | TelemetryMetric::SelfTime(_) => Some("s"),
             TelemetryMetric::PeakRssGib | TelemetryMetric::PeakMemoryGib => Some("GiB"),
@@ -257,9 +262,14 @@ impl TelemetryObjective {
     /// its per-run directories and `latest_` link).
     fn trace_name(&self) -> String {
         format!(
-            "modular_{}_{}",
+            "modular_{}_{}{}",
             self.workload.replace('-', "_"),
-            self.scale()
+            self.scale(),
+            if self.metric == TelemetryMetric::CudaProverTimeS {
+                "_cuda"
+            } else {
+                ""
+            }
         )
     }
 
@@ -277,7 +287,7 @@ impl TelemetryObjective {
     /// Runs the profile bin as a subprocess in `work_dir` (never in-process:
     /// the measurement must compile against the *modified* worktree, and the
     /// artifact path is cwd-relative by design). One run serves every
-    /// objective sharing this workload — see [`Self::extract_from_dir`].
+    /// objective sharing this summary path — see [`Self::extract_from_dir`].
     ///
     /// Any `latest_` link a previous run left is removed first, so a failed
     /// run can never expose a previous candidate's artifacts to a later
@@ -289,7 +299,7 @@ impl TelemetryObjective {
 
     /// [`run_profile_in`](Self::run_profile_in) with the allocative lane
     /// explicitly on or off. `optimize` shares one profile run across every
-    /// objective of a workload, so it ORs their
+    /// objective sharing a summary path, so it ORs their
     /// [`needs_allocative`](Self::needs_allocative) — a time metric's value
     /// is unaffected by the lane beyond its (noise-level) snapshot cost.
     pub fn run_profile_in_with(
@@ -307,31 +317,37 @@ impl TelemetryObjective {
             }
         }
         let scale = self.scale().to_string();
-        let features = if allocative {
-            "profiling,allocative"
-        } else {
-            "profiling"
-        };
-        let status = Command::new("cargo")
-            .current_dir(work_dir)
-            .args([
-                "run",
-                "--release",
-                "-p",
-                "jolt-prover",
-                "--features",
-                features,
-                "--bin",
-                "jolt-prover",
-                "--",
-                "profile",
-                "--name",
-                self.workload,
-                "--scale",
-                &scale,
-                "--format",
-                "chrome",
-            ])
+        let mut features = String::from("profiling");
+        if allocative {
+            features.push_str(",allocative");
+        }
+        let cuda = self.metric == TelemetryMetric::CudaProverTimeS;
+        if cuda {
+            features.push_str(",cuda");
+        }
+        let mut command = Command::new("cargo");
+        command.current_dir(work_dir).args([
+            "run",
+            "--release",
+            "-p",
+            "jolt-prover",
+            "--features",
+            &features,
+            "--bin",
+            "jolt-prover",
+            "--",
+            "profile",
+            "--name",
+            self.workload,
+            "--scale",
+            &scale,
+            "--format",
+            "chrome",
+        ]);
+        if cuda {
+            command.args(["--backend", "cuda", "--cuda-strict"]);
+        }
+        let status = command
             .status()
             .map_err(|e| MeasurementError::new(format!("spawning profile bin: {e}")))?;
         if !status.success() {
@@ -372,9 +388,23 @@ impl TelemetryObjective {
                 "unsupported summary schema_version {schema_version} (expected {SUPPORTED_SCHEMA_VERSION})"
             )));
         }
+        if self.metric == TelemetryMetric::CudaProverTimeS {
+            if summary.pointer("/run/backend").and_then(Value::as_str) != Some("cuda") {
+                return Err(MeasurementError::new("expected a CUDA profile summary"));
+            }
+            if summary
+                .get("kernels")
+                .and_then(Value::as_array)
+                .is_some_and(|kernels| kernels.iter().any(|kernel| !kernel["declined"].is_null()))
+            {
+                return Err(MeasurementError::new(
+                    "CUDA profile contains a declined kernel",
+                ));
+            }
+        }
         let ns_to_s = |ns: f64| ns / 1e9;
         match self.metric {
-            TelemetryMetric::ProverTimeS => summary
+            TelemetryMetric::ProverTimeS | TelemetryMetric::CudaProverTimeS => summary
                 .pointer("/root/wall_time_ns")
                 .and_then(Value::as_f64)
                 .map(ns_to_s)
@@ -492,6 +522,26 @@ mod tests {
         assert_eq!(obj.metric, TelemetryMetric::ProverTimeS);
         assert_eq!(obj.scale(), 16);
         assert_eq!(obj.name(), "telemetry:fibonacci:prover_time_s");
+    }
+
+    #[test]
+    fn cuda_time_uses_a_separate_profile_and_rejects_cpu_results() {
+        let cuda = TelemetryObjective::parse("telemetry:sha2-chain:cuda_prover_time_s").unwrap();
+        assert_eq!(
+            cuda.summary_path(Path::new("/work")),
+            Path::new("/work/benchmark-runs/latest_modular_sha2_chain_22_cuda/summary.json")
+        );
+        let mut summary = serde_json::json!({
+            "schema_version": 1,
+            "run": { "backend": "reference" },
+            "root": { "wall_time_ns": 1_500_000_000u64 }
+        });
+        assert!(cuda.extract(&summary).is_err());
+        summary["run"]["backend"] = serde_json::json!("cuda");
+        assert_eq!(cuda.extract(&summary).unwrap(), 1.5);
+        assert_eq!(cuda.units(), Some("s"));
+        summary["kernels"] = serde_json::json!([{}, { "declined": "Capacity" }]);
+        assert!(cuda.extract(&summary).is_err());
     }
 
     #[test]

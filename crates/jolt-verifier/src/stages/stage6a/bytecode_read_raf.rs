@@ -364,7 +364,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRafAddressPhase<F> {
         &self,
     ) -> BTreeSet<<AddressPhaseSymbolic as SymbolicSumcheck>::OpeningId> {
         // Committed-program mode absorbs the staged `BytecodeValClaim` columns
-        // beyond the output-`Expr` set (the address-phase intermediate); their
+        // beyond the output-expression set (the address-phase intermediate); their
         // constraining fold happens in stage 6b's bytecode claim reduction.
         let mut openings = self.symbolic().expected_output_openings::<F>();
         openings.extend((0..self.num_val_stages()).map(|i| {

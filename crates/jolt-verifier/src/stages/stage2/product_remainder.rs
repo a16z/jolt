@@ -116,7 +116,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for ProductRemainder<F> {
         )
     )]
     fn wire_output_openings(&self) -> BTreeSet<<SelectedSymbolic as SymbolicSumcheck>::OpeningId> {
-        // Two wire openings beyond the output-`Expr`-referenced set:
+        // Two wire openings beyond the output-expression-referenced set:
         // `write_lookup_output_to_rd` and `virtual_instruction` are absorbed here
         // but their constraining fold happens downstream, in stage 6a's bytecode
         // read-RAF input claim.

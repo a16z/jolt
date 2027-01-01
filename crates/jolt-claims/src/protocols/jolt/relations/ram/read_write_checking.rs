@@ -144,12 +144,8 @@ impl SymbolicSumcheck for ReadWriteChecking {
         Self::unbatched_relation().folded_input()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         Self::unbatched_relation().folded_output()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
-        Self::unbatched_relation().folded_output_factored()
     }
 }
 
@@ -162,7 +158,7 @@ mod tests {
     #[test]
     fn ram_write_identity_shares_ra_across_val_and_inc() {
         let relation = ReadWriteChecking::new(ReadWriteDimensions::new(2, 2, 0, 0));
-        let output = relation.output_factored::<Fr>();
+        let output = relation.output_expression::<Fr>();
         assert_eq!(output.terms.len(), 4);
         assert!(output.terms[1]
             .factors

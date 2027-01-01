@@ -14,7 +14,7 @@ use jolt_akita::{
     AkitaChunkProfile, AkitaOneHotScheduleArtifact, AkitaScheduleArtifacts, AkitaScheme,
     AkitaSetupParams, AkitaVerifierSetup,
 };
-use jolt_openings::CommitmentScheme;
+use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 use jolt_transcript::{prover_transcript, Blake2b512};
 use serde_json::Value;
 use std::{fs, sync::Arc};

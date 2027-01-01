@@ -99,12 +99,13 @@ pub enum ProverError<F: JoltField> {
     BlindFold(#[from] BlindFoldProverError<F>),
 }
 
-/// Route the typed kernel seam's extraction/self-check failures through
-/// [`ProverError::Kernel`] — [`KernelError`] already wraps
-/// [`SumcheckKernelError`] transparently, so a dedicated variant would surface
-/// the same failure under two names depending on path.
+/// A sumcheck failure keeps its [`ProverError::Sumcheck`] variant whether
+/// the engine or a kernel produced it. Other failures keep their kernel error.
 impl<F: JoltField> From<SumcheckKernelError<F>> for ProverError<F> {
     fn from(error: SumcheckKernelError<F>) -> Self {
-        Self::Kernel(error.into())
+        match error {
+            SumcheckKernelError::Sumcheck(error) => Self::Sumcheck(error),
+            other => Self::Kernel(other.into()),
+        }
     }
 }

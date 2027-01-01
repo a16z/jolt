@@ -5,9 +5,16 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 
 use jolt_field::CanonicalBytes;
+#[cfg(any(
+    feature = "solinas",
+    all(feature = "bn254", feature = "transcript-blake2b")
+))]
+use jolt_transcript::Transcript;
+#[cfg(any(feature = "bn254", feature = "binary"))]
+use jolt_transcript::MAX_CHALLENGE_BYTES;
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, BytesMsg, ChallengeCodec,
-    FieldTranscript, ProverTranscript, Transcript, MAX_CHALLENGE_BYTES,
+    FieldTranscript, ProverTranscript,
 };
 use spongefish::instantiations::Keccak;
 #[cfg(feature = "solinas")]

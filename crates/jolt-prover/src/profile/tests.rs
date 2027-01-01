@@ -128,7 +128,7 @@ fn streaming_rejects_a_memory_budget_or_reference_backend() {
     assert!(run(&args)
         .unwrap_err()
         .to_string()
-        .contains("requires --backend optimized"));
+        .contains("cannot be combined with --backend reference"));
 }
 
 /// A program, its preprocessing and a trace output whose buffers reserve more
@@ -375,6 +375,8 @@ fn chunk_profiles_have_distinct_artifact_and_csv_names() {
             scale: Some(20),
             format: OutputFormat::None,
             backend: BackendKind::Optimized,
+            #[cfg(feature = "cuda")]
+            cuda: Default::default(),
             streaming: None,
             guest_elf: None,
             input_file: None,

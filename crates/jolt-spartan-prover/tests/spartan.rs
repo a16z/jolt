@@ -4,64 +4,162 @@
     reason = "test fixtures fail loudly"
 )]
 
-use jolt_crypto::{Bn254, JoltGroup};
-use jolt_dory::DoryScheme;
-use jolt_field::{Fr, One, Ring, Zero};
-use jolt_hyperkzg::{HyperKZGScheme, HyperKZGSetupParams};
-use jolt_openings::CommitmentScheme;
-use jolt_poly::CompressedPoly;
+use bincode::config::standard;
+use bincode::serde::{decode_from_slice, encode_to_vec};
+use jolt_crypto::Commitment;
+use jolt_field::{One, Prime128Offset6A23801F, Ring, Zero};
+use jolt_openings::{CommitmentScheme, OpeningsError, VerifierCommitmentScheme};
+use jolt_poly::{CompressedPoly, MultilinearPoly, Polynomial};
 use jolt_r1cs::ConstraintMatrices;
 use jolt_spartan_prover::prove;
 use jolt_spartan_verifier::{SpartanError, SpartanKey};
 use jolt_sumcheck::SumcheckError;
-use jolt_transcript::{prover_transcript, Blake2b512, Encoding, FieldTranscript, ProverState};
+use jolt_transcript::{
+    protocol_tag, prover_transcript, Blake2b512, Encoding, FieldTranscript, ProverState,
+};
+use serde::{Deserialize, Serialize};
 
-fn matrices() -> ConstraintMatrices<Fr> {
-    let one = Fr::one();
+type Fp = Prime128Offset6A23801F;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MockPcs<const TAG: u8>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct MockCommitment {
+    evaluations: Vec<Fp>,
+}
+
+impl Encoding for MockCommitment {
+    fn encode(&self) -> impl AsRef<[u8]> {
+        self.evaluations
+            .iter()
+            .flat_map(|evaluation| evaluation.encode().as_ref().to_vec())
+            .collect::<Vec<u8>>()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MockProof {
+    evaluations: Vec<Fp>,
+    binding: Fp,
+}
+
+impl<const TAG: u8> Commitment for MockPcs<TAG> {
+    type Output = MockCommitment;
+}
+
+impl<const TAG: u8> VerifierCommitmentScheme for MockPcs<TAG> {
+    type Field = Fp;
+    type Proof = MockProof;
+    type VerifierSetup = ();
+    type VerificationContext<'a> = ();
+
+    const INSTANCE_TAG: &'static [u8] = b"mock-fp128";
+
+    fn verify(
+        commitment: &Self::Output,
+        point: &[Self::Field],
+        eval: Self::Field,
+        proof: &Self::Proof,
+        _setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<(), OpeningsError> {
+        let expected_len = 1usize
+            .checked_shl(point.len() as u32)
+            .ok_or(OpeningsError::VerificationFailed)?;
+        if commitment.evaluations.len() != expected_len
+            || commitment.evaluations != proof.evaluations
+        {
+            return Err(OpeningsError::VerificationFailed);
+        }
+        transcript.append(&u64::from(TAG));
+        transcript.append(commitment);
+        transcript.append(&eval);
+        let binding = transcript.challenge()?;
+        if proof.binding != binding {
+            return Err(OpeningsError::VerificationFailed);
+        }
+        let poly = Polynomial::new(proof.evaluations.clone());
+        if poly.evaluate(point) != eval {
+            return Err(OpeningsError::VerificationFailed);
+        }
+        Ok(())
+    }
+}
+
+impl<const TAG: u8> CommitmentScheme for MockPcs<TAG> {
+    type ProverSetup = ();
+    type OpeningHint = MockCommitment;
+    type SetupParams = ();
+
+    fn setup(_params: Self::SetupParams) -> Result<((), ()), OpeningsError> {
+        Ok(((), ()))
+    }
+
+    fn verifier_setup(_prover_setup: &()) {}
+
+    fn commit<P: MultilinearPoly<Self::Field> + ?Sized>(
+        poly: &P,
+        _setup: &Self::ProverSetup,
+    ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError> {
+        let commitment = MockCommitment {
+            evaluations: poly.to_dense().into_owned(),
+        };
+        Ok((commitment.clone(), commitment))
+    }
+
+    fn open<P: MultilinearPoly<Self::Field> + ?Sized>(
+        poly: &P,
+        _point: &[Self::Field],
+        eval: Self::Field,
+        _setup: &Self::ProverSetup,
+        hint: Option<Self::OpeningHint>,
+        transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<Self::Proof, OpeningsError> {
+        let evaluations = poly.to_dense().into_owned();
+        let commitment = hint.unwrap_or_else(|| MockCommitment {
+            evaluations: evaluations.clone(),
+        });
+        transcript.append(&u64::from(TAG));
+        transcript.append(&commitment);
+        transcript.append(&eval);
+        let binding = transcript.challenge()?;
+        Ok(MockProof {
+            evaluations,
+            binding,
+        })
+    }
+}
+
+fn matrices() -> ConstraintMatrices<Fp> {
+    let one = Fp::one();
     ConstraintMatrices::new(
         3,
         5,
         vec![
             vec![(2, one)],
             vec![(3, one)],
-            vec![(4, one), (0, Fr::from_u64(5))],
+            vec![(4, one), (0, Fp::from_u64(5))],
         ],
         vec![vec![(2, one)], vec![(2, one)], vec![(0, one)]],
         vec![vec![(3, one)], vec![(4, one)], vec![(1, one)]],
     )
 }
 
-fn key() -> SpartanKey<Fr> {
+fn key() -> SpartanKey<Fp> {
     SpartanKey::new(matrices(), 1, [19; 32]).unwrap()
 }
-fn public() -> [Fr; 1] {
-    [Fr::from_u64(32)]
+fn public() -> [Fp; 1] {
+    [Fp::from_u64(32)]
 }
-fn witness() -> [Fr; 3] {
-    [3, 9, 27].map(Fr::from_u64)
+fn witness() -> [Fp; 3] {
+    [3, 9, 27].map(Fp::from_u64)
 }
 fn transcript() -> ProverState<Blake2b512> {
-    prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(b"spartan-test"), b"")
+    prover_transcript::<Blake2b512>(&protocol_tag(b"spartan-test"), b"")
 }
 
-fn hyperkzg_setup() -> (
-    <HyperKZGScheme as CommitmentScheme>::ProverSetup,
-    <HyperKZGScheme as CommitmentScheme>::VerifierSetup,
-) {
-    let beta = Fr::from_u64(7);
-    HyperKZGScheme::setup(HyperKZGSetupParams {
-        g1_powers: std::iter::successors(Some(Fr::one()), |power| Some(*power * beta))
-            .take(4)
-            .map(|power| Bn254::g1_generator().scalar_mul(&power))
-            .collect(),
-        g2: Bn254::g2_generator(),
-        beta_g2: Bn254::g2_generator().scalar_mul(&beta),
-        setup_id: [9; 32],
-    })
-    .unwrap()
-}
-
-fn check_backend<PCS: CommitmentScheme<Field = Fr>>(pk: &PCS::ProverSetup, vk: &PCS::VerifierSetup)
+fn check_backend<PCS: CommitmentScheme<Field = Fp>>(pk: &PCS::ProverSetup, vk: &PCS::VerifierSetup)
 where
     PCS::Output: Encoding,
 {
@@ -70,71 +168,65 @@ where
     let proof = prove::<PCS>(&key, &public(), &witness(), pk, &mut pt).unwrap();
     let mut vt = transcript();
     key.verify::<PCS>(&public(), &proof, vk, &mut vt).unwrap();
-    let (prover_next, verifier_next): (Fr, Fr) = (pt.challenge().unwrap(), vt.challenge().unwrap());
+    let (prover_next, verifier_next): (Fp, Fp) = (pt.challenge().unwrap(), vt.challenge().unwrap());
     assert_eq!(prover_next, verifier_next);
-    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
-    let (decoded, used) =
-        bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    let bytes = encode_to_vec(&proof, standard()).unwrap();
+    let (decoded, used) = decode_from_slice(&bytes, standard()).unwrap();
     assert_eq!(used, bytes.len());
     key.verify::<PCS>(&public(), &decoded, vk, &mut transcript())
         .unwrap();
     assert!(key
-        .verify::<PCS>(&[Fr::from_u64(33)], &proof, vk, &mut transcript())
+        .verify::<PCS>(&[Fp::from_u64(33)], &proof, vk, &mut transcript())
         .is_err());
 }
 
 #[test]
 fn cube_plus_five_with_non_power_of_two_rows_and_witness() {
-    let (pk, vk) = hyperkzg_setup();
-    check_backend::<HyperKZGScheme>(&pk, &vk);
+    check_backend::<MockPcs<1>>(&(), &());
     let projected = matrices()
         .project_column_range(
-            &[1, 2, 3].map(Fr::from_u64),
+            &[1, 2, 3].map(Fp::from_u64),
             2,
             3,
-            [2, 3, 5].map(Fr::from_u64),
+            [2, 3, 5].map(Fp::from_u64),
         )
         .unwrap();
-    assert_eq!(projected, [11, 9, 16].map(Fr::from_u64));
+    assert_eq!(projected, [11, 9, 16].map(Fp::from_u64));
 }
 
 #[test]
-fn same_relation_works_with_dory() {
-    let (pk, vk) = DoryScheme::setup(2).unwrap();
-    check_backend::<DoryScheme>(&pk, &vk);
+fn same_relation_works_with_alternate_pcs() {
+    check_backend::<MockPcs<2>>(&(), &());
 }
 
 #[test]
 fn one_row_one_witness_and_no_public_input_are_supported() {
-    let one = Fr::one();
+    let one = Fp::one();
     let m = ConstraintMatrices::new(
         1,
         2,
         vec![vec![(1, one)]],
         vec![vec![(1, one)]],
-        vec![vec![(0, Fr::from_u64(9))]],
+        vec![vec![(0, Fp::from_u64(9))]],
     );
     let key = SpartanKey::new(m, 0, [19; 32]).unwrap();
-    let (pk, vk) = hyperkzg_setup();
-    let proof =
-        prove::<HyperKZGScheme>(&key, &[], &[Fr::from_u64(3)], &pk, &mut transcript()).unwrap();
-    key.verify::<HyperKZGScheme>(&[], &proof, &vk, &mut transcript())
+    let proof = prove::<MockPcs<1>>(&key, &[], &[Fp::from_u64(3)], &(), &mut transcript()).unwrap();
+    key.verify::<MockPcs<1>>(&[], &proof, &(), &mut transcript())
         .unwrap();
 }
 
 #[test]
 fn bad_inputs_and_malformed_matrices_reject() {
-    let (pk, _) = hyperkzg_setup();
     assert!(matches!(
-        prove::<HyperKZGScheme>(&key(), &[], &witness(), &pk, &mut transcript()),
+        prove::<MockPcs<1>>(&key(), &[], &witness(), &(), &mut transcript()),
         Err(SpartanError::PublicInputs)
     ));
     assert!(matches!(
-        prove::<HyperKZGScheme>(&key(), &public(), &[], &pk, &mut transcript()),
+        prove::<MockPcs<1>>(&key(), &public(), &[], &(), &mut transcript()),
         Err(SpartanError::WitnessLength)
     ));
     assert!(matches!(
-        prove::<HyperKZGScheme>(&key(), &public(), &[Fr::zero(); 3], &pk, &mut transcript()),
+        prove::<MockPcs<1>>(&key(), &public(), &[Fp::zero(); 3], &(), &mut transcript()),
         Err(SpartanError::Unsatisfied(_))
     ));
     let mut m = matrices();
@@ -150,7 +242,7 @@ fn bad_inputs_and_malformed_matrices_reject() {
     m.num_vars = usize::MAX;
     assert!(SpartanKey::new(m, 0, [0; 32]).is_err());
     assert!(SpartanKey::new(
-        ConstraintMatrices::<Fr>::new(0, 2, vec![], vec![], vec![]),
+        ConstraintMatrices::<Fp>::new(0, 2, vec![], vec![], vec![]),
         0,
         [0; 32]
     )
@@ -159,52 +251,50 @@ fn bad_inputs_and_malformed_matrices_reject() {
 
 #[test]
 fn relation_digest_binds_encoding_of_evaluation_equivalent_matrices() {
-    let (pk, vk) = hyperkzg_setup();
-    let proof =
-        prove::<HyperKZGScheme>(&key(), &public(), &witness(), &pk, &mut transcript()).unwrap();
+    let proof = prove::<MockPcs<1>>(&key(), &public(), &witness(), &(), &mut transcript()).unwrap();
     let mut m = matrices();
-    m.c[0] = vec![(3, Fr::from_u64(2)), (3, -Fr::one())];
-    m.b[0].push((1, Fr::zero()));
+    m.c[0] = vec![(3, Fp::from_u64(2)), (3, -Fp::one())];
+    m.b[0].push((1, Fp::zero()));
     let equivalent = SpartanKey::new(m, 1, [19; 32]).unwrap();
     let equivalent_proof =
-        prove::<HyperKZGScheme>(&equivalent, &public(), &witness(), &pk, &mut transcript())
-            .unwrap();
+        prove::<MockPcs<1>>(&equivalent, &public(), &witness(), &(), &mut transcript()).unwrap();
     equivalent
-        .verify::<HyperKZGScheme>(&public(), &equivalent_proof, &vk, &mut transcript())
+        .verify::<MockPcs<1>>(&public(), &equivalent_proof, &(), &mut transcript())
         .unwrap();
     assert!(equivalent
-        .verify::<HyperKZGScheme>(&public(), &proof, &vk, &mut transcript())
+        .verify::<MockPcs<1>>(&public(), &proof, &(), &mut transcript())
         .is_err());
     let another_policy = SpartanKey::new(matrices(), 1, [20; 32]).unwrap();
     assert!(another_policy
-        .verify::<HyperKZGScheme>(&public(), &proof, &vk, &mut transcript())
+        .verify::<MockPcs<1>>(&public(), &proof, &(), &mut transcript())
         .is_err());
 }
 
 #[test]
 fn proof_claims_commitment_and_opening_are_bound() {
     let key = key();
-    let (pk, vk) = hyperkzg_setup();
-    let proof =
-        prove::<HyperKZGScheme>(&key, &public(), &witness(), &pk, &mut transcript()).unwrap();
+    let proof = prove::<MockPcs<1>>(&key, &public(), &witness(), &(), &mut transcript()).unwrap();
     let reject = |proof: &_| {
         assert!(key
-            .verify::<HyperKZGScheme>(&public(), proof, &vk, &mut transcript())
+            .verify::<MockPcs<1>>(&public(), proof, &(), &mut transcript())
             .is_err());
     };
     for index in 0..3 {
         let mut changed = proof.clone();
-        changed.outer_evaluations[index] += Fr::one();
+        changed.outer_evaluations[index] += Fp::one();
         reject(&changed);
     }
     let mut changed = proof.clone();
-    changed.witness_evaluation += Fr::one();
+    changed.witness_evaluation += Fp::one();
     reject(&changed);
     let mut changed = proof.clone();
-    changed.witness_commitment += Bn254::g1_generator();
+    changed.witness_commitment.evaluations[0] += Fp::one();
     reject(&changed);
     let mut changed = proof.clone();
-    changed.opening.w[0] += Bn254::g1_generator();
+    changed.opening.evaluations[0] += Fp::one();
+    reject(&changed);
+    let mut changed = proof.clone();
+    changed.opening.binding += Fp::one();
     reject(&changed);
     for outer in [true, false] {
         let mut changed = proof.clone();
@@ -214,7 +304,7 @@ fn proof_claims_commitment_and_opening_are_bound() {
             &mut changed.inner.round_polynomials[0]
         };
         let mut coefficients = round.coeffs_except_linear_term().to_vec();
-        coefficients[0] += Fr::one();
+        coefficients[0] += Fp::one();
         *round = CompressedPoly::new(coefficients);
         reject(&changed);
     }
@@ -223,9 +313,7 @@ fn proof_claims_commitment_and_opening_are_bound() {
 #[test]
 fn exact_round_counts_and_degrees_are_enforced() {
     let key = key();
-    let (pk, vk) = hyperkzg_setup();
-    let proof =
-        prove::<HyperKZGScheme>(&key, &public(), &witness(), &pk, &mut transcript()).unwrap();
+    let proof = prove::<MockPcs<1>>(&key, &public(), &witness(), &(), &mut transcript()).unwrap();
     for outer in [true, false] {
         let mut changed = proof.clone();
         let rounds = if outer {
@@ -233,9 +321,9 @@ fn exact_round_counts_and_degrees_are_enforced() {
         } else {
             &mut changed.inner.round_polynomials
         };
-        rounds[0] = CompressedPoly::new(vec![Fr::zero(); if outer { 4 } else { 3 }]);
+        rounds[0] = CompressedPoly::new(vec![Fp::zero(); if outer { 4 } else { 3 }]);
         assert!(matches!(
-            key.verify::<HyperKZGScheme>(&public(), &changed, &vk, &mut transcript()),
+            key.verify::<MockPcs<1>>(&public(), &changed, &(), &mut transcript()),
             Err(SpartanError::Sumcheck(
                 SumcheckError::DegreeBoundExceeded { .. }
             ))
@@ -248,7 +336,7 @@ fn exact_round_counts_and_degrees_are_enforced() {
         };
         let _ = rounds.pop();
         assert!(matches!(
-            key.verify::<HyperKZGScheme>(&public(), &changed, &vk, &mut transcript()),
+            key.verify::<MockPcs<1>>(&public(), &changed, &(), &mut transcript()),
             Err(SpartanError::Sumcheck(
                 SumcheckError::WrongNumberOfRounds { .. }
             ))
@@ -258,24 +346,22 @@ fn exact_round_counts_and_degrees_are_enforced() {
 
 #[test]
 fn unequal_row_and_witness_padding_accepts() {
-    let one = Fr::one();
+    let one = Fp::one();
     let m = ConstraintMatrices::new(
         3,
         2,
         vec![vec![(1, one)], vec![(1, one)], vec![(0, one)]],
         vec![vec![(1, one)], vec![(0, one)], vec![(0, one)]],
         vec![
-            vec![(0, Fr::from_u64(9))],
-            vec![(0, Fr::from_u64(3))],
+            vec![(0, Fp::from_u64(9))],
+            vec![(0, Fp::from_u64(3))],
             vec![(0, one)],
         ],
     );
     let key = SpartanKey::new(m, 0, [19; 32]).unwrap();
-    let (pk, vk) = hyperkzg_setup();
-    let proof =
-        prove::<HyperKZGScheme>(&key, &[], &[Fr::from_u64(3)], &pk, &mut transcript()).unwrap();
+    let proof = prove::<MockPcs<1>>(&key, &[], &[Fp::from_u64(3)], &(), &mut transcript()).unwrap();
     assert_eq!(proof.outer.round_polynomials.len(), 2);
     assert_eq!(proof.inner.round_polynomials.len(), 1);
-    key.verify::<HyperKZGScheme>(&[], &proof, &vk, &mut transcript())
+    key.verify::<MockPcs<1>>(&[], &proof, &(), &mut transcript())
         .unwrap();
 }

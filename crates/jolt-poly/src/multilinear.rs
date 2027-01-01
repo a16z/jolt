@@ -451,7 +451,7 @@ impl<F: PolyField, S: MultilinearPoly<F>> MultilinearPoly<F> for RlcSource<F, S>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jolt_field::{Field, Fr};
+    use jolt_field::{Field, Prime128Offset6A23801F as Fp128};
     use num_traits::Zero;
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn polynomial_for_each_row_matches_chunks() {
         let mut rng = ChaCha20Rng::seed_from_u64(1);
-        let poly = Polynomial::<Fr>::random(4, &mut rng);
+        let poly = Polynomial::<Fp128>::random(4, &mut rng);
         let sigma = 2;
         let num_cols = 1usize << sigma;
 
@@ -484,12 +484,12 @@ mod tests {
         let num_cols = 1usize << sigma;
         let num_rows = 1usize << nu;
 
-        let poly = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let left: Vec<Fr> = (0..num_rows).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let left: Vec<Fp128> = (0..num_rows).map(|_| Fp128::random(&mut rng)).collect();
 
         let result = poly.fold_rows(&left, sigma);
 
-        let mut expected = vec![Fr::zero(); num_cols];
+        let mut expected = vec![Fp128::zero(); num_cols];
         for (row, &l) in left.iter().enumerate() {
             for (col, dest) in expected.iter_mut().enumerate() {
                 *dest += l * poly.evaluations()[row * num_cols + col];
@@ -507,16 +507,16 @@ mod tests {
         let nu = num_vars - sigma;
         let num_rows = 1usize << nu;
 
-        let p1 = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let p2 = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let s1 = Fr::random(&mut rng);
-        let s2 = Fr::random(&mut rng);
-        let left: Vec<Fr> = (0..num_rows).map(|_| Fr::random(&mut rng)).collect();
+        let p1 = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let p2 = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let s1 = Fp128::random(&mut rng);
+        let s2 = Fp128::random(&mut rng);
+        let left: Vec<Fp128> = (0..num_rows).map(|_| Fp128::random(&mut rng)).collect();
 
         let rlc = RlcSource::new(vec![p1.clone(), p2.clone()], vec![s1, s2]);
         let lazy_result = rlc.fold_rows(&left, sigma);
 
-        let combined_evals: Vec<Fr> = p1
+        let combined_evals: Vec<Fp128> = p1
             .evaluations()
             .iter()
             .zip(p2.evaluations().iter())
@@ -534,10 +534,10 @@ mod tests {
         let num_vars = 3;
         let sigma = 1;
 
-        let p1 = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let p2 = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let s1 = Fr::random(&mut rng);
-        let s2 = Fr::random(&mut rng);
+        let p1 = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let p2 = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let s1 = Fp128::random(&mut rng);
+        let s2 = Fp128::random(&mut rng);
 
         let rlc = RlcSource::new(vec![p1.clone(), p2.clone()], vec![s1, s2]);
 
@@ -546,7 +546,7 @@ mod tests {
             lazy_rows.push(row.to_vec());
         });
 
-        let combined_evals: Vec<Fr> = p1
+        let combined_evals: Vec<Fp128> = p1
             .evaluations()
             .iter()
             .zip(p2.evaluations().iter())

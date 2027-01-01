@@ -31,7 +31,13 @@ bn254 = [
   "dep:num-traits",
   "jolt-field/bn254",
 ]
-parallel = ["dep:rayon", "jolt-poly/parallel"]
+parallel = [
+  "dep:rayon",
+  "jolt-poly/parallel",
+  "ark-ec?/parallel",
+  "ark-ff?/parallel",
+  "ark-std?/parallel",
+]
 
 [dependencies]
 jolt-field = { path = "../jolt-field", default-features = false }
@@ -40,7 +46,6 @@ jolt-transcript = { path = "../jolt-transcript", default-features = false }
 serde = { workspace = true, features = ["derive", "alloc"] }
 rand_core = { workspace = true }
 
-# Arkworks — BN254 backend (internal, gated behind `bn254` feature)
 ark-bn254 = { workspace = true, features = ["curve"], optional = true }
 ark-ec = { workspace = true, optional = true }
 ark-ff = { workspace = true, optional = true }
@@ -65,25 +70,24 @@ jolt-transcript = { workspace = true, features = [
 
 [[test]]
 name = "coverage"
-required-features = ["bn254"]
 
 [[test]]
 name = "group_laws"
-required-features = ["bn254"]
 
 [[test]]
 name = "pairing"
-required-features = ["bn254"]
 
 [[test]]
 name = "pedersen"
-required-features = ["bn254"]
 
 [[test]]
 name = "serialization"
-required-features = ["bn254"]
 
 [[bench]]
 name = "crypto"
 harness = false
 required-features = ["bn254"]
+
+[[bench]]
+name = "curves"
+harness = false

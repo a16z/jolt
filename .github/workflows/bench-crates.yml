@@ -56,7 +56,7 @@ jobs:
           # base leg can check out the exact main tip this PR merges against.
           fetch-depth: 2
 
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           cache: false
 
@@ -99,13 +99,21 @@ jobs:
             field=jolt-algebra
             [[ -d crates/jolt-algebra ]] || field=jolt-field
             features=$field/solinas,$field/asm
-            # `--bench '*'` rejects a bench whose required feature is off, and a
-            # base that predates a feature cannot enable it.
+            # `--bench '*'` rejects a bench whose required feature is off, so
+            # enable each optional bench feature only when the checked-out leg's
+            # manifest declares it (covering both older bases that predate a
+            # feature and bases that still declare a feature a PR removes).
             if grep -q '^binary = ' "crates/$field/Cargo.toml"; then
               features+=,$field/binary
             fi
             if grep -q '^transcript-blake2b = ' crates/jolt-transcript/Cargo.toml; then
-              features+=,jolt-transcript/transcript-blake2b,jolt-transcript/transcript-keccak,jolt-transcript/transcript-poseidon
+              features+=,jolt-transcript/transcript-blake2b,jolt-transcript/transcript-keccak
+            fi
+            if grep -q '^transcript-poseidon = ' crates/jolt-transcript/Cargo.toml; then
+              features+=,jolt-transcript/transcript-poseidon
+            fi
+            if grep -q '^bls12-381 = ' crates/jolt-crypto/Cargo.toml; then
+              features+=,jolt-crypto/bls12-381
             fi
             bench=(
               cargo bench

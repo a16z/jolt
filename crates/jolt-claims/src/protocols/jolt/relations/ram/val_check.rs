@@ -5,8 +5,8 @@ use crate::protocols::jolt::geometry::ram::{
     ram_inc_val_check, ram_ra_val_check, ram_val, ram_val_final,
 };
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId, RamValCheckChallenge,
-    RamValCheckPublic, TraceDimensions,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
+    RamValCheckChallenge, RamValCheckPublic, TraceDimensions,
 };
 use crate::SymbolicSumcheck;
 use crate::{challenge, derived, opening, InputClaims, OutputClaims, SumcheckChallenges};
@@ -141,9 +141,10 @@ impl SymbolicSumcheck for RamValCheck {
             - (JoltExpr::one() + gamma) * init
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        derived(JoltDerivedId::from(RamValCheckPublic::LtCyclePlusGamma))
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        (derived(JoltDerivedId::from(RamValCheckPublic::LtCyclePlusGamma))
             * opening(ram_inc_val_check())
-            * opening(ram_ra_val_check())
+            * opening(ram_ra_val_check()))
+        .into()
     }
 }

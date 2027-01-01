@@ -161,7 +161,7 @@ The proof system is split into focused crates under `crates/`. Top-level crates 
 
 Arkworks dependencies use a fork: `a16z/arkworks-algebra` branch `dev/twist-shout`, pinned in the root `Cargo.toml`.
 
-**jolt-prover** — Prover orchestration for the staged Jolt protocol; Dory is the default PCS, `akita` selects the native lattice batching path, and `zk` enables BlindFold.
+**jolt-prover** — Prover orchestration for the staged Jolt protocol; Dory over BN254 is the default PCS, `akita` selects the native lattice batching path, and `zk` enables BlindFold.
 
 **jolt-verifier / jolt-claims** — Verifier staging and the symbolic protocol relations shared with the prover.
 
@@ -184,7 +184,8 @@ The SDK's `host` feature enables native build/prove APIs. On `jolt-prover`, `aki
 ### Key Type Parameters
 
 The staged prover and verifier are generic over the PCS, vector commitment,
-and transcript. Dory uses `Fr`; the `akita` build uses `AkitaField`.
+and transcript. Dory uses BN254's scalar field `Fr`; the `akita` build uses
+`AkitaField`.
 
 ```
 PCS: CommitmentScheme

@@ -1,7 +1,7 @@
 use jolt_claims::protocols::composed::r1cs::rv64::{
     self, RV64_CONSTRAINT_NAMES, RV64_VARIABLE_NAMES, V_CONST,
 };
-use jolt_field::{Fr, Ring};
+use jolt_field::{Prime128Offset6A23801F, Ring};
 use jolt_r1cs::{ConstraintMatrices, SparseRow};
 use jolt_riscv::CircuitFlags;
 
@@ -15,8 +15,8 @@ use crate::{
 /// the halt lane's output (row 21's `C`), which the extracted Lean definition
 /// selects with its `claimed_panic` parameter.
 pub struct ZkLeanR1CSConstraints<J> {
-    success: ConstraintMatrices<Fr>,
-    panic: ConstraintMatrices<Fr>,
+    success: ConstraintMatrices<Prime128Offset6A23801F>,
+    panic: ConstraintMatrices<Prime128Offset6A23801F>,
     phantom: std::marker::PhantomData<J>,
 }
 
@@ -80,7 +80,7 @@ impl<J: JoltParameterSet> ZkLeanR1CSConstraints<J> {
             indent(indent_level)
         )?;
         indent_level += 1;
-        let rows = |matrices: &ConstraintMatrices<Fr>| {
+        let rows = |matrices: &ConstraintMatrices<Prime128Offset6A23801F>| {
             matrices
                 .a
                 .iter()
@@ -139,19 +139,23 @@ pub fn circuit_flag_field_name(flag: CircuitFlags) -> String {
     format!("OpFlags_{flag:?}")
 }
 
-fn signed_coefficient(value: Fr) -> i128 {
+fn signed_coefficient(value: Prime128Offset6A23801F) -> i128 {
     for magnitude in [1_i128, 2, 4, 1_i128 << 64] {
-        if value == Fr::from_i128(magnitude) {
+        if value == Prime128Offset6A23801F::from_i128(magnitude) {
             return magnitude;
         }
-        if value == Fr::from_i128(-magnitude) {
+        if value == Prime128Offset6A23801F::from_i128(-magnitude) {
             return -magnitude;
         }
     }
     panic!("RV64 R1CS introduced an unsupported coefficient: {value}")
 }
 
-fn pretty_print_term(inputs_struct: &str, variable: usize, coefficient: Fr) -> String {
+fn pretty_print_term(
+    inputs_struct: &str,
+    variable: usize,
+    coefficient: Prime128Offset6A23801F,
+) -> String {
     let coefficient = signed_coefficient(coefficient);
     if variable == V_CONST {
         return coefficient.to_string();
@@ -164,7 +168,7 @@ fn pretty_print_term(inputs_struct: &str, variable: usize, coefficient: Fr) -> S
     }
 }
 
-fn pretty_print_lc(inputs_struct: &str, row: &SparseRow<Fr>) -> String {
+fn pretty_print_lc(inputs_struct: &str, row: &SparseRow<Prime128Offset6A23801F>) -> String {
     let terms = row
         .iter()
         .map(|&(variable, coefficient)| pretty_print_term(inputs_struct, variable, coefficient))

@@ -411,51 +411,63 @@ impl<F: Field> MulAssign<F> for UnivariatePoly<F> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
     use jolt_field::Ring;
     use num_traits::{One, Zero};
 
     #[test]
     fn horner_known_polynomial() {
-        let p = UnivariatePoly::new(vec![Fr::from_u64(3), Fr::from_u64(2), Fr::from_u64(1)]);
-        assert_eq!(p.evaluate(Fr::from_u64(0)), Fr::from_u64(3));
-        assert_eq!(p.evaluate(Fr::from_u64(1)), Fr::from_u64(6));
-        assert_eq!(p.evaluate(Fr::from_u64(2)), Fr::from_u64(11));
+        let p = UnivariatePoly::new(vec![
+            Fp128::from_u64(3),
+            Fp128::from_u64(2),
+            Fp128::from_u64(1),
+        ]);
+        assert_eq!(p.evaluate(Fp128::from_u64(0)), Fp128::from_u64(3));
+        assert_eq!(p.evaluate(Fp128::from_u64(1)), Fp128::from_u64(6));
+        assert_eq!(p.evaluate(Fp128::from_u64(2)), Fp128::from_u64(11));
     }
 
     #[test]
     fn degree_is_correct() {
-        let p = UnivariatePoly::<Fr>::zero();
+        let p = UnivariatePoly::<Fp128>::zero();
         assert_eq!(p.degree(), 0);
 
-        let p = UnivariatePoly::new(vec![Fr::from_u64(5)]);
+        let p = UnivariatePoly::new(vec![Fp128::from_u64(5)]);
         assert_eq!(p.degree(), 0);
 
-        let p = UnivariatePoly::new(vec![Fr::from_u64(1), Fr::from_u64(1), Fr::from_u64(1)]);
+        let p = UnivariatePoly::new(vec![
+            Fp128::from_u64(1),
+            Fp128::from_u64(1),
+            Fp128::from_u64(1),
+        ]);
         assert_eq!(p.degree(), 2);
     }
 
     #[test]
     fn zero_polynomial_evaluates_to_zero() {
-        let p = UnivariatePoly::<Fr>::zero();
-        assert!(p.evaluate(Fr::from_u64(42)).is_zero());
+        let p = UnivariatePoly::<Fp128>::zero();
+        assert!(p.evaluate(Fp128::from_u64(42)).is_zero());
     }
 
     #[test]
     fn interpolate_linear() {
         let points = vec![
-            (Fr::from_u64(0), Fr::from_u64(1)),
-            (Fr::from_u64(1), Fr::from_u64(3)),
+            (Fp128::from_u64(0), Fp128::from_u64(1)),
+            (Fp128::from_u64(1), Fp128::from_u64(3)),
         ];
         let p = UnivariatePoly::interpolate(&points);
-        assert_eq!(p.evaluate(Fr::from_u64(5)), Fr::from_u64(11));
+        assert_eq!(p.evaluate(Fp128::from_u64(5)), Fp128::from_u64(11));
     }
 
     #[test]
     fn serde_round_trip() {
-        let p = UnivariatePoly::new(vec![Fr::from_u64(3), Fr::from_u64(2), Fr::from_u64(1)]);
+        let p = UnivariatePoly::new(vec![
+            Fp128::from_u64(3),
+            Fp128::from_u64(2),
+            Fp128::from_u64(1),
+        ]);
         let bytes = bincode::serde::encode_to_vec(&p, bincode::config::standard()).unwrap();
-        let recovered: UnivariatePoly<Fr> =
+        let recovered: UnivariatePoly<Fp128> =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
                 .unwrap()
                 .0;
@@ -466,8 +478,8 @@ mod tests {
     fn basis_is_one_at_own_index() {
         let n = 5;
         for i in 0..n {
-            let val = UnivariatePoly::<Fr>::evaluate_basis(n, i, Fr::from_u64(i as u64));
-            assert_eq!(val, Fr::one(), "L_{i}({i}) should be 1");
+            let val = UnivariatePoly::<Fp128>::evaluate_basis(n, i, Fp128::from_u64(i as u64));
+            assert_eq!(val, Fp128::one(), "L_{i}({i}) should be 1");
         }
     }
 
@@ -479,7 +491,7 @@ mod tests {
                 if i == j {
                     continue;
                 }
-                let val = UnivariatePoly::<Fr>::evaluate_basis(n, i, Fr::from_u64(j as u64));
+                let val = UnivariatePoly::<Fp128>::evaluate_basis(n, i, Fp128::from_u64(j as u64));
                 assert!(val.is_zero(), "L_{i}({j}) should be 0");
             }
         }
@@ -487,65 +499,81 @@ mod tests {
 
     #[test]
     fn interpolate_over_integers_matches_evaluations() {
-        let evals: Vec<Fr> = vec![
-            Fr::from_u64(7),
-            Fr::from_u64(3),
-            Fr::from_u64(11),
-            Fr::from_u64(2),
+        let evals: Vec<Fp128> = vec![
+            Fp128::from_u64(7),
+            Fp128::from_u64(3),
+            Fp128::from_u64(11),
+            Fp128::from_u64(2),
         ];
         let poly = UnivariatePoly::interpolate_over_integers(&evals);
 
         for (i, &expected) in evals.iter().enumerate() {
-            let x = Fr::from_u64(i as u64);
+            let x = Fp128::from_u64(i as u64);
             assert_eq!(poly.evaluate(x), expected, "mismatch at x={i}");
         }
     }
 
     #[test]
     fn interpolate_single_point_constant() {
-        let c = Fr::from_u64(7);
-        let poly = UnivariatePoly::interpolate(&[(Fr::from_u64(0), c)]);
-        assert_eq!(poly.evaluate(Fr::from_u64(0)), c);
-        assert_eq!(poly.evaluate(Fr::from_u64(99)), c);
+        let c = Fp128::from_u64(7);
+        let poly = UnivariatePoly::interpolate(&[(Fp128::from_u64(0), c)]);
+        assert_eq!(poly.evaluate(Fp128::from_u64(0)), c);
+        assert_eq!(poly.evaluate(Fp128::from_u64(99)), c);
         assert_eq!(poly.degree(), 0);
     }
 
     #[test]
     fn add_polynomials() {
-        let a = UnivariatePoly::new(vec![Fr::from_u64(1), Fr::from_u64(2)]);
-        let b = UnivariatePoly::new(vec![Fr::from_u64(3), Fr::from_u64(1), Fr::from_u64(5)]);
+        let a = UnivariatePoly::new(vec![Fp128::from_u64(1), Fp128::from_u64(2)]);
+        let b = UnivariatePoly::new(vec![
+            Fp128::from_u64(3),
+            Fp128::from_u64(1),
+            Fp128::from_u64(5),
+        ]);
         let sum = &a + &b;
         assert_eq!(
             sum,
-            UnivariatePoly::new(vec![Fr::from_u64(4), Fr::from_u64(3), Fr::from_u64(5)])
+            UnivariatePoly::new(vec![
+                Fp128::from_u64(4),
+                Fp128::from_u64(3),
+                Fp128::from_u64(5)
+            ])
         );
     }
 
     #[test]
     fn add_assign_extends_shorter() {
-        let mut a = UnivariatePoly::new(vec![Fr::from_u64(1)]);
-        let b = UnivariatePoly::new(vec![Fr::from_u64(2), Fr::from_u64(3), Fr::from_u64(4)]);
+        let mut a = UnivariatePoly::new(vec![Fp128::from_u64(1)]);
+        let b = UnivariatePoly::new(vec![
+            Fp128::from_u64(2),
+            Fp128::from_u64(3),
+            Fp128::from_u64(4),
+        ]);
         a += &b;
         assert_eq!(
             a,
-            UnivariatePoly::new(vec![Fr::from_u64(3), Fr::from_u64(3), Fr::from_u64(4)])
+            UnivariatePoly::new(vec![
+                Fp128::from_u64(3),
+                Fp128::from_u64(3),
+                Fp128::from_u64(4)
+            ])
         );
     }
 
     #[test]
     fn sub_polynomials() {
-        let a = UnivariatePoly::new(vec![Fr::from_u64(5), Fr::from_u64(3)]);
-        let b = UnivariatePoly::new(vec![Fr::from_u64(2), Fr::from_u64(1)]);
+        let a = UnivariatePoly::new(vec![Fp128::from_u64(5), Fp128::from_u64(3)]);
+        let b = UnivariatePoly::new(vec![Fp128::from_u64(2), Fp128::from_u64(1)]);
         let diff = a - b;
         assert_eq!(
             diff,
-            UnivariatePoly::new(vec![Fr::from_u64(3), Fr::from_u64(2)])
+            UnivariatePoly::new(vec![Fp128::from_u64(3), Fp128::from_u64(2)])
         );
     }
 
     #[test]
     fn neg_polynomial() {
-        let p = UnivariatePoly::new(vec![Fr::from_u64(1), Fr::from_u64(2)]);
+        let p = UnivariatePoly::new(vec![Fp128::from_u64(1), Fp128::from_u64(2)]);
         let neg_p = -p.clone();
         let sum = p + neg_p;
         assert!(sum.is_zero());
@@ -553,52 +581,52 @@ mod tests {
 
     #[test]
     fn scalar_mul() {
-        let p = UnivariatePoly::new(vec![Fr::from_u64(1), Fr::from_u64(2)]);
-        let scaled = &p * Fr::from_u64(3);
+        let p = UnivariatePoly::new(vec![Fp128::from_u64(1), Fp128::from_u64(2)]);
+        let scaled = &p * Fp128::from_u64(3);
         assert_eq!(
             scaled,
-            UnivariatePoly::new(vec![Fr::from_u64(3), Fr::from_u64(6)])
+            UnivariatePoly::new(vec![Fp128::from_u64(3), Fp128::from_u64(6)])
         );
     }
 
     #[test]
     fn scalar_mul_assign() {
-        let mut p = UnivariatePoly::new(vec![Fr::from_u64(2), Fr::from_u64(4)]);
-        p *= Fr::from_u64(5);
+        let mut p = UnivariatePoly::new(vec![Fp128::from_u64(2), Fp128::from_u64(4)]);
+        p *= Fp128::from_u64(5);
         assert_eq!(
             p,
-            UnivariatePoly::new(vec![Fr::from_u64(10), Fr::from_u64(20)])
+            UnivariatePoly::new(vec![Fp128::from_u64(10), Fp128::from_u64(20)])
         );
     }
 
     #[test]
     fn from_evals_cubic() {
         let evals = vec![
-            Fr::from_u64(1),
-            Fr::from_u64(7),
-            Fr::from_u64(23),
-            Fr::from_u64(55),
+            Fp128::from_u64(1),
+            Fp128::from_u64(7),
+            Fp128::from_u64(23),
+            Fp128::from_u64(55),
         ];
         let poly = UnivariatePoly::from_evals(&evals);
-        assert_eq!(poly.coefficients[0], Fr::from_u64(1));
-        assert_eq!(poly.coefficients[1], Fr::from_u64(3));
-        assert_eq!(poly.coefficients[2], Fr::from_u64(2));
-        assert_eq!(poly.coefficients[3], Fr::from_u64(1));
+        assert_eq!(poly.coefficients[0], Fp128::from_u64(1));
+        assert_eq!(poly.coefficients[1], Fp128::from_u64(3));
+        assert_eq!(poly.coefficients[2], Fp128::from_u64(2));
+        assert_eq!(poly.coefficients[3], Fp128::from_u64(1));
     }
 
     #[test]
     fn from_evals_matches_interpolate_over_integers() {
-        let evals: Vec<Fr> = vec![
-            Fr::from_u64(7),
-            Fr::from_u64(3),
-            Fr::from_u64(11),
-            Fr::from_u64(2),
+        let evals: Vec<Fp128> = vec![
+            Fp128::from_u64(7),
+            Fp128::from_u64(3),
+            Fp128::from_u64(11),
+            Fp128::from_u64(2),
         ];
         let via_evals = UnivariatePoly::from_evals(&evals);
         let via_lagrange = UnivariatePoly::interpolate_over_integers(&evals);
 
         for i in 0..10u64 {
-            let x = Fr::from_u64(i);
+            let x = Fp128::from_u64(i);
             assert_eq!(
                 via_evals.evaluate(x),
                 via_lagrange.evaluate(x),
@@ -609,38 +637,38 @@ mod tests {
 
     #[test]
     fn from_evals_and_hint() {
-        let hint = Fr::from_u64(7);
-        let evals = vec![Fr::from_u64(1), Fr::from_u64(15)];
+        let hint = Fp128::from_u64(7);
+        let evals = vec![Fp128::from_u64(1), Fp128::from_u64(15)];
         let poly = UnivariatePoly::from_evals_and_hint(hint, &evals);
 
-        assert_eq!(poly.evaluate(Fr::from_u64(0)), Fr::from_u64(1));
-        assert_eq!(poly.evaluate(Fr::from_u64(1)), Fr::from_u64(6));
-        assert_eq!(poly.evaluate(Fr::from_u64(2)), Fr::from_u64(15));
+        assert_eq!(poly.evaluate(Fp128::from_u64(0)), Fp128::from_u64(1));
+        assert_eq!(poly.evaluate(Fp128::from_u64(1)), Fp128::from_u64(6));
+        assert_eq!(poly.evaluate(Fp128::from_u64(2)), Fp128::from_u64(15));
     }
 
     #[test]
     #[should_panic(expected = "cannot interpolate zero evaluations")]
     fn from_evals_and_hint_rejects_empty() {
-        let _ = UnivariatePoly::<Fr>::from_evals_and_hint(Fr::one(), &[]);
+        let _ = UnivariatePoly::<Fp128>::from_evals_and_hint(Fp128::one(), &[]);
     }
 
     #[test]
     #[should_panic(expected = "cannot interpolate zero evaluations")]
     fn from_evals_toom_rejects_empty() {
-        let _ = UnivariatePoly::<Fr>::from_evals_toom(&[]);
+        let _ = UnivariatePoly::<Fp128>::from_evals_toom(&[]);
     }
 
     #[test]
     fn toom_recovers_coefficients_and_preserves_zero_leading_terms() {
         for degree in [0, 1, 4, 8, 32] {
-            for leading in [Fr::zero(), Fr::from_u64(19)] {
-                let mut coefficients: Vec<Fr> = (0..=degree)
-                    .map(|index| Fr::from_u64(index as u64 + 3))
+            for leading in [Fp128::zero(), Fp128::from_u64(19)] {
+                let mut coefficients: Vec<Fp128> = (0..=degree)
+                    .map(|index| Fp128::from_u64(index as u64 + 3))
                     .collect();
                 coefficients[degree] = leading;
                 let expected = UnivariatePoly::new(coefficients);
-                let mut samples: Vec<Fr> = (0..degree)
-                    .map(|index| expected.evaluate(Fr::from_u64(index as u64)))
+                let mut samples: Vec<Fp128> = (0..degree)
+                    .map(|index| expected.evaluate(Fp128::from_u64(index as u64)))
                     .collect();
                 samples.push(leading);
                 assert_eq!(UnivariatePoly::from_evals_toom(&samples), expected);

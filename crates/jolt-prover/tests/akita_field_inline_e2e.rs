@@ -263,7 +263,9 @@ mod clear {
     #[test]
     fn akita_field_inline_duplicate_inc_group_is_rejected() {
         use jolt_claims::protocols::field_inline::lattice::field_inc_group_role;
-        use jolt_openings::{GroupBatchOpening, GroupOpeningClaim, TaggedGroupOpeningClaim};
+        use jolt_openings::{
+            GroupOpeningClaim, TaggedGroupOpeningClaim, VerifierGroupBatchOpening,
+        };
         use jolt_transcript::{verifier_transcript, Keccak};
 
         let (output, ()) = akita::prove(&field_ops(), None, JoltBackend::optimized(), |_, _, _| ());
@@ -290,7 +292,7 @@ mod clear {
             b"",
             &[],
         );
-        let error = <AkitaScheme as GroupBatchOpening>::verify_batch(
+        let error = <AkitaScheme as VerifierGroupBatchOpening>::verify_batch(
             &output.verifier_preprocessing.pcs_setup,
             &[field_claim.clone(), field_claim],
             &main,

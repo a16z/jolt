@@ -318,8 +318,7 @@ expansion temps and large inline working sets.
 ## Serialization Boundary
 
 `jolt-riscv` and `jolt-program` expose a default `serialization` feature for
-normal workspace builds. `serde` and `ark-serialize` derives are gated behind
-that feature.
+normal workspace builds. `serde` derives are gated behind that feature.
 
 No-default builds keep the provider-free expansion core independent of
 serialization crates:

@@ -150,11 +150,7 @@ impl SymbolicSumcheck for OutputCheck {
         JoltExpr::zero()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         FactoredExpr::product(vec![
             derived(RamOutputCheckPublic::EqAddress) * derived(RamOutputCheckPublic::IoMask),
             opening(ram_val_final()) - derived(RamOutputCheckPublic::ValIo),

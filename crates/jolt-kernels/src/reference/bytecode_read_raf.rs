@@ -1,5 +1,5 @@
 //! The bytecode read+RAF checking (stage 6a) address-phase kernel — a hand
-//! kernel: the relation's output `Expr` is the bare staged
+//! kernel: the relation's output `FactoredExpr` is the bare staged
 //! `BytecodeReadRafAddrClaim` intermediate, hiding the true summand
 //!
 //! `Σ_k Σ_s γ^s · F_s(k) · Val'_s(k) + γ^{S+2} · E_trace(k) · E_expected(k)`
@@ -456,7 +456,7 @@ impl<F: JoltField> BytecodeReadRafAddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for BytecodeReadRafAddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for BytecodeReadRafAddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.rounds
     }
@@ -466,7 +466,7 @@ impl<F: JoltField> ProveRounds<F> for BytecodeReadRafAddressKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -504,12 +504,13 @@ impl<F: JoltField> ProveRounds<F> for BytecodeReadRafAddressKernel<F> {
                 round,
                 expected: previous_claim,
                 actual: round_sum,
-            });
+            }
+            .into());
         }
         Ok(UnivariatePoly::from_evals(&evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -627,19 +628,16 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for ReferenceBacken
             // The packed fused stages carry the `FusedInc` opening as their
             // cycle factor: serve its dense trace column when the relation's
             // expression references it (the base expression never does).
-            for term in &relation.symbolic().output_expression::<F>().terms {
-                for factor in &term.factors {
-                    let Source::Opening(id) = factor else {
-                        continue;
-                    };
-                    if matches!(
-                        id.polynomial_id(),
-                        JoltPolynomialId::Virtual(JoltVirtualPolynomial::FusedInc)
-                    ) && !opening_tables.contains_key(id)
-                    {
-                        let _ =
-                            opening_tables.insert(*id, Polynomial::new(dense_view(witness, *id)?));
-                    }
+            for factor in relation.symbolic().output_expression::<F>().sources() {
+                let Source::Opening(id) = factor else {
+                    continue;
+                };
+                if matches!(
+                    id.polynomial_id(),
+                    JoltPolynomialId::Virtual(JoltVirtualPolynomial::FusedInc)
+                ) && !opening_tables.contains_key(id)
+                {
+                    let _ = opening_tables.insert(*id, Polynomial::new(dense_view(witness, *id)?));
                 }
             }
 
@@ -669,28 +667,26 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for ReferenceBacken
             );
             // The batching-challenge powers the anchor expression folds
             // under: constant tables.
-            for term in &relation.symbolic().output_expression::<F>().terms {
-                for factor in &term.factors {
-                    let Source::Derived(JoltDerivedId::BytecodeReadRaf(
-                        BytecodeReadRafPublic::ChallengePow {
-                            challenge: BytecodeReadRafChallenge::Gamma,
-                            exponent,
-                        },
-                    )) = factor
-                    else {
-                        continue;
-                    };
-                    let _ = derived_tables.insert(
-                        JoltDerivedId::from(BytecodeReadRafPublic::ChallengePow {
-                            challenge: BytecodeReadRafChallenge::Gamma,
-                            exponent: *exponent,
-                        }),
-                        Polynomial::new(vec![
-                            challenge_pow(inputs.challenges.gamma, *exponent);
-                            cycles
-                        ]),
-                    );
-                }
+            for factor in relation.symbolic().output_expression::<F>().sources() {
+                let Source::Derived(JoltDerivedId::BytecodeReadRaf(
+                    BytecodeReadRafPublic::ChallengePow {
+                        challenge: BytecodeReadRafChallenge::Gamma,
+                        exponent,
+                    },
+                )) = factor
+                else {
+                    continue;
+                };
+                let _ = derived_tables.insert(
+                    JoltDerivedId::from(BytecodeReadRafPublic::ChallengePow {
+                        challenge: BytecodeReadRafChallenge::Gamma,
+                        exponent: *exponent,
+                    }),
+                    Polynomial::new(vec![
+                        challenge_pow(inputs.challenges.gamma, *exponent);
+                        cycles
+                    ]),
+                );
             }
 
             Ok(Box::new(NaiveSumcheckProver::new(
@@ -701,7 +697,7 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for ReferenceBacken
             )?))
         }
 
-        // The anchor Expr omits composed publics. Sample the verifier's complete
+        // The anchor output expression omits composed publics. Sample the verifier's complete
         // relation on Boolean cycles instead of reproducing the optimized gamma
         // fold. The result is a multilinear coefficient for the RA product.
         #[cfg(feature = "field-inline")]
@@ -819,7 +815,9 @@ impl<F: JoltField> ComposedBytecodeReadRafCycleKernel<F> {
 }
 
 #[cfg(feature = "field-inline")]
-impl<F: JoltField> ProveRounds<F> for ComposedBytecodeReadRafCycleKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>>
+    for ComposedBytecodeReadRafCycleKernel<F>
+{
     fn num_rounds(&self) -> usize {
         self.rounds
     }
@@ -829,35 +827,39 @@ impl<F: JoltField> ProveRounds<F> for ComposedBytecodeReadRafCycleKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
         let half = self.coefficient.evals().len() / 2;
         let order = BindingOrder::LowToHigh;
-        sample_dense_round(half, self.degree, round, previous_claim, |y, point| {
-            #[cfg_attr(not(feature = "akita"), expect(unused_mut))]
-            let mut coefficient = self
-                .coefficient
-                .sumcheck_round_eval_with_order(y, point, order);
-            #[cfg(feature = "akita")]
-            {
-                coefficient += self
-                    .fused
+        Ok(sample_dense_round(
+            half,
+            self.degree,
+            round,
+            previous_claim,
+            |y, point| {
+                let coefficient = self
                     .coefficient
-                    .sumcheck_round_eval_with_order(y, point, order)
-                    * self
+                    .sumcheck_round_eval_with_order(y, point, order);
+                #[cfg(feature = "akita")]
+                let coefficient = coefficient
+                    + self
                         .fused
-                        .values
-                        .sumcheck_round_eval_with_order(y, point, order);
-            }
-            Ok(self.bytecode_ra.iter().fold(coefficient, |product, table| {
-                product * table.sumcheck_round_eval_with_order(y, point, order)
-            }))
-        })
+                        .coefficient
+                        .sumcheck_round_eval_with_order(y, point, order)
+                        * self
+                            .fused
+                            .values
+                            .sumcheck_round_eval_with_order(y, point, order);
+                Ok(self.bytecode_ra.iter().fold(coefficient, |product, table| {
+                    product * table.sumcheck_round_eval_with_order(y, point, order)
+                }))
+            },
+        )?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
