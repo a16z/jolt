@@ -286,13 +286,13 @@ impl<F: JoltField> R1csBuilder<F> {
 #[expect(clippy::indexing_slicing, reason = "tests index fixture data")]
 mod tests {
     use super::*;
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
 
     #[test]
     fn builder_checks_satisfied_product() {
-        let mut builder = R1csBuilder::<Fr>::new();
-        let x = builder.alloc(Fr::from_u64(3));
-        let y = builder.alloc(Fr::from_u64(9));
+        let mut builder = R1csBuilder::<Fp128>::new();
+        let x = builder.alloc(Fp128::from_u64(3));
+        let y = builder.alloc(Fp128::from_u64(9));
 
         builder.assert_product(x, x, y);
 
@@ -304,9 +304,9 @@ mod tests {
     #[test]
     fn linear_combination_dedupes_sparse_row_terms() {
         let variable = Variable::new(4);
-        let row = (LinearCombination::<Fr>::variable(variable)
-            + LinearCombination::variable(variable).scale(Fr::from_u64(3))
-            - LinearCombination::variable(variable).scale(Fr::from_u64(4)))
+        let row = (LinearCombination::<Fp128>::variable(variable)
+            + LinearCombination::variable(variable).scale(Fp128::from_u64(3))
+            - LinearCombination::variable(variable).scale(Fp128::from_u64(4)))
         .into_sparse_row();
 
         assert_eq!(row, []);
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "R1CS linear combination references variable 99")]
     fn assert_product_rejects_out_of_bounds_variable_before_matrix_conversion() {
-        let mut builder = R1csBuilder::<Fr>::new();
+        let mut builder = R1csBuilder::<Fp128>::new();
         builder.assert_product(
             Variable::new(99),
             LinearCombination::one(),
@@ -325,24 +325,24 @@ mod tests {
 
     #[test]
     fn multiply_allocates_intermediate_witness() {
-        let mut builder = R1csBuilder::<Fr>::new();
-        let x = builder.alloc(Fr::from_u64(4));
-        let y = builder.alloc(Fr::from_u64(5));
+        let mut builder = R1csBuilder::<Fp128>::new();
+        let x = builder.alloc(Fp128::from_u64(4));
+        let y = builder.alloc(Fp128::from_u64(5));
 
         let product = builder.multiply(x, y);
 
         let witness = builder.witness().expect("witness is assigned");
         assert_eq!(
             product.evaluate(&witness.iter().copied().map(Some).collect::<Vec<_>>()),
-            Ok(Fr::from_u64(20))
+            Ok(Fp128::from_u64(20))
         );
         assert!(builder.into_matrices().check_witness(&witness).is_ok());
     }
 
     #[test]
     fn missing_witness_delays_intermediate_assignment() {
-        let mut builder = R1csBuilder::<Fr>::new();
-        let x = builder.alloc(Fr::from_u64(4));
+        let mut builder = R1csBuilder::<Fp128>::new();
+        let x = builder.alloc(Fp128::from_u64(4));
         let y = builder.alloc_unknown();
 
         let product = builder.multiply(x, y);
@@ -361,23 +361,23 @@ mod tests {
 
     #[test]
     fn assign_fills_unknown_witness_value() {
-        let mut builder = R1csBuilder::<Fr>::new();
+        let mut builder = R1csBuilder::<Fp128>::new();
         let variable = builder.alloc_unknown();
 
         builder
-            .assign(variable, Fr::from_u64(17))
+            .assign(variable, Fp128::from_u64(17))
             .expect("assignment succeeds");
 
         let witness = builder.witness().expect("witness is assigned");
-        assert_eq!(witness[variable.index()], Fr::from_u64(17));
+        assert_eq!(witness[variable.index()], Fp128::from_u64(17));
     }
 
     #[test]
     fn assign_rejects_constant_column() {
-        let mut builder = R1csBuilder::<Fr>::new();
+        let mut builder = R1csBuilder::<Fp128>::new();
 
         let error = builder
-            .assign(Variable::ONE, Fr::from_u64(2))
+            .assign(Variable::ONE, Fp128::from_u64(2))
             .expect_err("constant column is not assignable");
 
         assert_eq!(error, R1csBuilderError::CannotAssignOne);
@@ -385,11 +385,11 @@ mod tests {
 
     #[test]
     fn assign_rejects_already_assigned_variable() {
-        let mut builder = R1csBuilder::<Fr>::new();
-        let variable = builder.alloc(Fr::from_u64(9));
+        let mut builder = R1csBuilder::<Fp128>::new();
+        let variable = builder.alloc(Fp128::from_u64(9));
 
         let error = builder
-            .assign(variable, Fr::from_u64(10))
+            .assign(variable, Fp128::from_u64(10))
             .expect_err("assigned variable cannot be overwritten");
 
         assert_eq!(error, R1csBuilderError::WitnessAlreadyAssigned { variable });
@@ -397,11 +397,11 @@ mod tests {
 
     #[test]
     fn assign_rejects_out_of_bounds_variable() {
-        let mut builder = R1csBuilder::<Fr>::new();
+        let mut builder = R1csBuilder::<Fp128>::new();
         let variable = Variable::new(7);
 
         let error = builder
-            .assign(variable, Fr::from_u64(10))
+            .assign(variable, Fp128::from_u64(10))
             .expect_err("variable is out of bounds");
 
         assert_eq!(

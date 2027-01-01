@@ -70,20 +70,20 @@ mod tests {
     use super::*;
     use crate::tables::test_utils::{mle_full_hypercube_test, mle_random_test, prefix_suffix_test};
     use crate::XLEN;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
 
     #[test]
     fn mle_random() {
-        mle_random_test::<XLEN, Fr, SignedLessThanTable<XLEN>>();
+        mle_random_test::<XLEN, Fp128, SignedLessThanTable<XLEN>>();
     }
 
     #[test]
     fn mle_full_hypercube() {
-        mle_full_hypercube_test::<8, Fr, SignedLessThanTable<8>>();
+        mle_full_hypercube_test::<8, Fp128, SignedLessThanTable<8>>();
     }
 
     #[test]
     fn prefix_suffix() {
-        prefix_suffix_test::<XLEN, Fr, SignedLessThanTable<XLEN>>();
+        prefix_suffix_test::<XLEN, Fp128, SignedLessThanTable<XLEN>>();
     }
 }

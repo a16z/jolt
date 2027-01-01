@@ -1,13 +1,14 @@
 use super::GruenSplitEqPolynomial;
 use crate::{BindingOrder, EqPolynomial, PointRef, UnivariatePoly};
-use jolt_field::{Field, FpExt4, Fr, Prime128Offset275, Prime32Offset99, Ring};
+use jolt_field::{
+    Field, FpExt4, Prime128Offset275, Prime128Offset6A23801F as Fp128, Prime32Offset99, Ring,
+};
 use num_traits::{One, Zero};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 
 #[test]
 fn prepared_recovery_obeys_round_products_and_claims() {
-    recovery_identities::<Fr>();
     recovery_identities::<Prime128Offset275>();
     recovery_identities::<FpExt4<Prime32Offset99>>();
 }
@@ -105,7 +106,7 @@ fn recovery_identities<F: Field>() {
 fn little_endian_gruen_tables_reconstruct_full_eq_at_every_round() {
     let mut rng = ChaCha20Rng::seed_from_u64(0xBB);
     for n in 1..=20 {
-        let tau: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let tau: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         let mut full = EqPolynomial::evals(&PointRef::low_to_high(&tau), None);
         let mut split = GruenSplitEqPolynomial::new_with_scaling(
             &PointRef::low_to_high(&tau),
@@ -125,7 +126,7 @@ fn little_endian_gruen_tables_reconstruct_full_eq_at_every_round() {
                     "n={n}, round={round}, j={j}"
                 );
             }
-            let r = Fr::random(&mut rng);
+            let r = Fp128::random(&mut rng);
             for j in 0..full.len() / 2 {
                 full[j] = full[2 * j] + r * (full[2 * j + 1] - full[2 * j]);
             }
@@ -140,7 +141,7 @@ fn little_endian_gruen_tables_reconstruct_full_eq_at_every_round() {
 fn remaining_tables_after_matches_bound_tables_in_both_orders() {
     let mut rng = ChaCha20Rng::seed_from_u64(0xBC);
     for n in 1..=20 {
-        let tau: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let tau: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         for order in [BindingOrder::LowToHigh, BindingOrder::HighToLow] {
             let mut state = GruenSplitEqPolynomial::new(&tau, order);
             for round in 0..n {
@@ -150,11 +151,11 @@ fn remaining_tables_after_matches_bound_tables_in_both_orders() {
                         state.remaining_tables_after(binds),
                         Some((future.e_in_current(), future.e_out_current()))
                     );
-                    future.round_mut().unwrap().bind(Fr::random(&mut rng));
+                    future.round_mut().unwrap().bind(Fp128::random(&mut rng));
                 }
                 assert!(state.remaining_tables_after(n - round).is_none());
                 assert!(state.remaining_tables_after(usize::MAX).is_none());
-                state.round_mut().unwrap().bind(Fr::random(&mut rng));
+                state.round_mut().unwrap().bind(Fp128::random(&mut rng));
             }
         }
     }
@@ -164,24 +165,27 @@ fn remaining_tables_after_matches_bound_tables_in_both_orders() {
 fn finished_states_equal_empty_at_the_final_scalar() {
     for n in 0..=20 {
         for order in [BindingOrder::LowToHigh, BindingOrder::HighToLow] {
-            for scale in [Fr::one(), Fr::zero(), Fr::from_u64(7)] {
-                for coordinate in [Fr::zero(), Fr::from_u64(3)] {
+            for scale in [Fp128::one(), Fp128::zero(), Fp128::from_u64(7)] {
+                for coordinate in [Fp128::zero(), Fp128::from_u64(3)] {
                     let point = vec![coordinate; n];
                     let mut state =
                         GruenSplitEqPolynomial::new_with_scaling(&point, order, Some(scale));
                     for _ in 0..n {
-                        state.round_mut().unwrap().bind(Fr::one());
+                        state.round_mut().unwrap().bind(Fp128::one());
                     }
                     let expected_scalar = (0..n).fold(scale, |product, _| product * coordinate);
                     assert_eq!(state.current_scalar(), expected_scalar);
                     let scalar = state.current_scalar();
-                    let empty =
-                        GruenSplitEqPolynomial::new_with_scaling(&[] as &[Fr], order, Some(scalar));
+                    let empty = GruenSplitEqPolynomial::new_with_scaling(
+                        &[] as &[Fp128],
+                        order,
+                        Some(scalar),
+                    );
                     for finished in [&state, &empty] {
                         assert_eq!(finished.remaining_rounds(), 0);
                         assert_eq!(finished.current_scalar(), scalar);
-                        assert_eq!(finished.e_in_current(), &[Fr::one()]);
-                        assert_eq!(finished.e_out_current(), &[Fr::one()]);
+                        assert_eq!(finished.e_in_current(), &[Fp128::one()]);
+                        assert_eq!(finished.e_out_current(), &[Fp128::one()]);
                         assert_eq!(finished.merge().evaluations(), &[scalar]);
                         for binds in [0, 1, usize::MAX] {
                             assert!(finished.remaining_tables_after(binds).is_none());
@@ -201,12 +205,12 @@ fn finished_states_equal_empty_at_the_final_scalar() {
 fn finished_round_handles_are_absent_in_both_orders() {
     for n in 0..=20 {
         for order in [BindingOrder::LowToHigh, BindingOrder::HighToLow] {
-            let mut state = GruenSplitEqPolynomial::<Fr>::new(&vec![Fr::one(); n], order);
+            let mut state = GruenSplitEqPolynomial::<Fp128>::new(&vec![Fp128::one(); n], order);
             for remaining in (1..=n).rev() {
                 assert_eq!(state.remaining_rounds(), remaining);
                 let handle = state.round_mut().unwrap();
-                assert_eq!(handle.round().coordinate(), Fr::one());
-                handle.bind(Fr::one());
+                assert_eq!(handle.round().coordinate(), Fp128::one());
+                handle.bind(Fp128::one());
             }
             assert!(state.round().is_none());
             assert!(state.round_mut().is_none());
