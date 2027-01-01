@@ -1,4 +1,4 @@
-use jolt_field::{Ext2, Field, Fr, One, Prime64Offset59, Ring, Zero};
+use jolt_field::{Ext2, Field, One, Prime128Offset6A23801F as Fp128, Prime64Offset59, Ring, Zero};
 use jolt_poly::{
     IdentityPolynomial, MultilinearEvaluation, MultilinearPoly, OmittedConstantPoly, Polynomial,
     RlcSource, UnivariatePoly, UnivariatePolynomial,
@@ -10,8 +10,8 @@ use rand_core::SeedableRng;
 fn sequential_bind_equals_evaluate() {
     let mut rng = ChaCha20Rng::seed_from_u64(2000);
     for nv in 1..=5 {
-        let poly = Polynomial::<Fr>::random(nv, &mut rng);
-        let point: Vec<Fr> = (0..nv).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(nv, &mut rng);
+        let point: Vec<Fp128> = (0..nv).map(|_| Fp128::random(&mut rng)).collect();
 
         let expected = poly.evaluate(&point);
 
@@ -43,29 +43,29 @@ fn check_equispaced_interpolation<F: Field>(coefficients: Vec<F>) {
 fn equispaced_interpolation_preserves_coefficient_count() {
     for coefficients in [
         vec![],
-        vec![Fr::from_u64(7)],
-        vec![Fr::from_u64(7), Fr::zero(), Fr::zero()],
+        vec![Fp128::from_u64(7)],
+        vec![Fp128::from_u64(7), Fp128::zero(), Fp128::zero()],
         vec![
-            Fr::from_u64(7),
-            Fr::from_u64(2),
-            Fr::from_u64(3),
-            Fr::zero(),
+            Fp128::from_u64(7),
+            Fp128::from_u64(2),
+            Fp128::from_u64(3),
+            Fp128::zero(),
         ],
     ] {
         check_equispaced_interpolation(coefficients);
     }
 
-    let mut low_degree = UnivariatePoly::from_evals(&[Fr::from_u64(5); 4]);
+    let mut low_degree = UnivariatePoly::from_evals(&[Fp128::from_u64(5); 4]);
     assert_eq!(low_degree.coefficients().len(), 4);
     low_degree.trim_trailing_zeros();
-    assert_eq!(low_degree.coefficients(), &[Fr::from_u64(5)]);
+    assert_eq!(low_degree.coefficients(), &[Fp128::from_u64(5)]);
 
-    let mut zero = UnivariatePoly::from_evals(&[Fr::zero(); 3]);
+    let mut zero = UnivariatePoly::from_evals(&[Fp128::zero(); 3]);
     zero.trim_trailing_zeros();
-    assert_eq!(zero.coefficients(), &[Fr::zero()]);
-    let mut empty = UnivariatePoly::<Fr>::zero();
+    assert_eq!(zero.coefficients(), &[Fp128::zero()]);
+    let mut empty = UnivariatePoly::<Fp128>::zero();
     empty.trim_trailing_zeros();
-    assert_eq!(empty.coefficients(), [] as [Fr; 0]);
+    assert_eq!(empty.coefficients(), [] as [Fp128; 0]);
 }
 
 #[test]
@@ -84,18 +84,18 @@ fn equispaced_interpolation_over_extension_field() {
 fn compression_handles_empty_constant_and_trailing_zeros() {
     for coefficients in [
         vec![],
-        vec![Fr::from_u64(8)],
-        vec![Fr::from_u64(8), Fr::from_u64(2)],
-        vec![Fr::from_u64(8), Fr::from_u64(2), Fr::zero()],
+        vec![Fp128::from_u64(8)],
+        vec![Fp128::from_u64(8), Fp128::from_u64(2)],
+        vec![Fp128::from_u64(8), Fp128::from_u64(2), Fp128::zero()],
     ] {
         let original = UnivariatePoly::new(coefficients);
-        let hint = original.evaluate(Fr::zero()) + original.evaluate(Fr::one());
+        let hint = original.evaluate(Fp128::zero()) + original.evaluate(Fp128::one());
         let compressed = original.compress();
         assert_eq!(compressed.degree(), original.degree().max(1));
         assert!(!compressed.is_empty());
         assert_eq!(compressed.decompress(hint).compress(), compressed);
         for x in 0..7 {
-            let point = Fr::from_u64(x);
+            let point = Fp128::from_u64(x);
             assert_eq!(
                 compressed.evaluate_with_hint(hint, point),
                 original.evaluate(point)
@@ -106,29 +106,32 @@ fn compression_handles_empty_constant_and_trailing_zeros() {
 
 #[test]
 fn omitted_constant_payload_preserves_shape_and_evaluates() {
-    let empty = OmittedConstantPoly::<Fr>::new(vec![]);
+    let empty = OmittedConstantPoly::<Fp128>::new(vec![]);
     assert_eq!(empty.degree(), 0);
-    assert_eq!(empty.evaluate_nonconstant_terms(Fr::one()), Fr::zero());
+    assert_eq!(
+        empty.evaluate_nonconstant_terms(Fp128::one()),
+        Fp128::zero()
+    );
     let normalized = OmittedConstantPoly::from_q_coefficients(vec![
-        Fr::from_u64(11),
-        Fr::from_u64(2),
-        Fr::from_u64(3),
-        Fr::zero(),
+        Fp128::from_u64(11),
+        Fp128::from_u64(2),
+        Fp128::from_u64(3),
+        Fp128::zero(),
     ]);
     assert_eq!(normalized.degree(), 3);
-    assert_eq!(normalized.coefficients()[2], Fr::zero());
-    assert_eq!(normalized.nonconstant_term_sum_at_one(), Fr::from_u64(5));
+    assert_eq!(normalized.coefficients()[2], Fp128::zero());
+    assert_eq!(normalized.nonconstant_term_sum_at_one(), Fp128::from_u64(5));
     assert_eq!(
-        normalized.evaluate_nonconstant_terms(Fr::zero()),
-        Fr::zero()
+        normalized.evaluate_nonconstant_terms(Fp128::zero()),
+        Fp128::zero()
     );
     assert_eq!(
-        normalized.evaluate_nonconstant_terms(Fr::one()),
-        Fr::from_u64(5)
+        normalized.evaluate_nonconstant_terms(Fp128::one()),
+        Fp128::from_u64(5)
     );
     assert_eq!(
-        normalized.evaluate_nonconstant_terms(Fr::from_u64(2)),
-        Fr::from_u64(16)
+        normalized.evaluate_nonconstant_terms(Fp128::from_u64(2)),
+        Fp128::from_u64(16)
     );
 }
 
@@ -136,8 +139,8 @@ fn omitted_constant_payload_preserves_shape_and_evaluates() {
 fn univariate_interpolation_recovers_points() {
     let mut rng = ChaCha20Rng::seed_from_u64(4000);
     let degree = 5;
-    let points: Vec<(Fr, Fr)> = (0..=degree)
-        .map(|i| (Fr::from_u64(i as u64), Fr::random(&mut rng)))
+    let points: Vec<(Fp128, Fp128)> = (0..=degree)
+        .map(|i| (Fp128::from_u64(i as u64), Fp128::random(&mut rng)))
         .collect();
 
     let poly = UnivariatePoly::interpolate(&points);
@@ -153,14 +156,14 @@ fn identity_polynomial_random_point() {
     let mut rng = ChaCha20Rng::seed_from_u64(6000);
     let nv = 5;
     let id = IdentityPolynomial::new(nv);
-    let point: Vec<Fr> = (0..nv).map(|_| Fr::random(&mut rng)).collect();
+    let point: Vec<Fp128> = (0..nv).map(|_| Fp128::random(&mut rng)).collect();
 
     let eval = id.evaluate(&point);
 
-    let expected: Fr = point
+    let expected: Fp128 = point
         .iter()
         .enumerate()
-        .map(|(i, r)| *r * Fr::from_u64(1u64 << (nv - 1 - i)))
+        .map(|(i, r)| *r * Fp128::from_u64(1u64 << (nv - 1 - i)))
         .sum();
 
     assert_eq!(eval, expected);
@@ -172,13 +175,13 @@ fn rlc_source_matches_materialized_combination() {
     let nv = 3;
     let num_polys = 4;
 
-    let polys: Vec<Polynomial<Fr>> = (0..num_polys)
-        .map(|_| Polynomial::<Fr>::random(nv, &mut rng))
+    let polys: Vec<Polynomial<Fp128>> = (0..num_polys)
+        .map(|_| Polynomial::<Fp128>::random(nv, &mut rng))
         .collect();
-    let scalars: Vec<Fr> = (0..num_polys).map(|_| Fr::random(&mut rng)).collect();
-    let point: Vec<Fr> = (0..nv).map(|_| Fr::random(&mut rng)).collect();
+    let scalars: Vec<Fp128> = (0..num_polys).map(|_| Fp128::random(&mut rng)).collect();
+    let point: Vec<Fp128> = (0..nv).map(|_| Fp128::random(&mut rng)).collect();
 
-    let expected: Fr = polys
+    let expected: Fp128 = polys
         .iter()
         .zip(scalars.iter())
         .map(|(p, s)| *s * p.evaluate(&point))

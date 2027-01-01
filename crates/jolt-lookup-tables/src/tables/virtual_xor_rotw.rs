@@ -95,90 +95,90 @@ mod tests {
     use super::*;
     use crate::tables::test_utils::{mle_full_hypercube_test, mle_random_test, prefix_suffix_test};
     use crate::XLEN;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
 
     #[test]
     fn mle_random_rotw16() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 16>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 16>>();
     }
 
     #[test]
     fn prefix_suffix_rotw16() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 16>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 16>>();
     }
 
     #[test]
     fn mle_random_rotw12() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 12>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 12>>();
     }
 
     #[test]
     fn prefix_suffix_rotw12() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 12>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 12>>();
     }
 
     #[test]
     fn mle_random_rotw8() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 8>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 8>>();
     }
 
     #[test]
     fn prefix_suffix_rotw8() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 8>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 8>>();
     }
 
     #[test]
     fn mle_random_rotw7() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 7>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 7>>();
     }
 
     #[test]
     fn prefix_suffix_rotw7() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 7>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 7>>();
     }
 
     #[test]
     fn mle_full_hypercube_rotw7() {
-        mle_full_hypercube_test::<8, Fr, VirtualXORROTWTable<8, 7>>();
+        mle_full_hypercube_test::<8, Fp128, VirtualXORROTWTable<8, 7>>();
     }
 
     #[test]
     fn mle_full_hypercube_rotw16() {
-        mle_full_hypercube_test::<8, Fr, VirtualXORROTWTable<8, 16>>();
+        mle_full_hypercube_test::<8, Fp128, VirtualXORROTWTable<8, 16>>();
     }
 
     #[test]
     fn mle_random_rotw22() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 22>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 22>>();
     }
 
     #[test]
     fn prefix_suffix_rotw22() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 22>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 22>>();
     }
 
     #[test]
     fn mle_full_hypercube_rotw22() {
-        mle_full_hypercube_test::<8, Fr, VirtualXORROTWTable<8, 22>>();
+        mle_full_hypercube_test::<8, Fp128, VirtualXORROTWTable<8, 22>>();
     }
 
     #[test]
     fn mle_random_rotw19() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 19>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 19>>();
     }
 
     #[test]
     fn prefix_suffix_rotw19() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 19>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 19>>();
     }
 
     #[test]
     fn mle_random_rotw6() {
-        mle_random_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 6>>();
+        mle_random_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 6>>();
     }
 
     #[test]
     fn prefix_suffix_rotw6() {
-        prefix_suffix_test::<XLEN, Fr, VirtualXORROTWTable<XLEN, 6>>();
+        prefix_suffix_test::<XLEN, Fp128, VirtualXORROTWTable<XLEN, 6>>();
     }
 }

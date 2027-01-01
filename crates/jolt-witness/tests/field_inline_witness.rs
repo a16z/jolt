@@ -10,7 +10,7 @@ use jolt_claims::protocols::{
     },
     jolt::{JoltCommittedPolynomial, JoltOneHotConfig, JoltPolynomialId, JoltVirtualPolynomial},
 };
-use jolt_field::{Fr, Ring};
+use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
 use jolt_program::{
     execution::{FieldEvent, JoltProgram, TraceData, TraceOutput},
     field_inline::{
@@ -112,8 +112,8 @@ fn enc(value: u64) -> FieldEncodedValue {
     FieldEncodedValue::from_u64(value)
 }
 
-fn fr(value: u64) -> Fr {
-    Fr::from_u64(value)
+fn fr(value: u64) -> Fp128 {
+    Fp128::from_u64(value)
 }
 
 fn row(instruction: JoltInstructionRow, registers: RegisterState) -> JoltTraceRow {
@@ -198,11 +198,11 @@ fn public_fixture() -> (Vec<JoltInstructionRow>, Vec<JoltTraceRow>, Vec<FieldEve
 fn owned_view(
     provider: &TraceBackedFieldInlineWitness,
     id: impl Into<FieldInlinePolynomialId>,
-) -> Vec<Fr> {
-    provider.oracle_table::<Fr>(id.into()).unwrap()
+) -> Vec<Fp128> {
+    provider.oracle_table::<Fp128>(id.into()).unwrap()
 }
 
-fn field_rd_inc_column(provider: &TraceBackedFieldInlineWitness) -> Vec<Fr> {
+fn field_rd_inc_column(provider: &TraceBackedFieldInlineWitness) -> Vec<Fp128> {
     owned_view(
         provider,
         FieldInlinePolynomialId::Committed(FieldInlineCommittedPolynomial::FieldRdInc),
@@ -228,7 +228,7 @@ fn field_inline_public_provider_materializes_views() {
     );
     assert_eq!(&products[..4], &[fr(0), fr(0), fr(221), fr(0)]);
 
-    let mul_flags = JoltWitnessOracle::<Fr>::oracle_table(
+    let mul_flags = JoltWitnessOracle::<Fp128>::oracle_table(
         &witness,
         JoltPolynomialId::Virtual(JoltVirtualPolynomial::OpFlags(CircuitFlags::FieldMul)),
     )
@@ -319,7 +319,7 @@ fn public_bridge_rows_keep_x_register_and_field_register_witnesses_disjoint() {
     );
     let provider = witness.field_inline_witness().unwrap();
 
-    let ordinary = JoltWitnessOracle::<Fr>::oracle_table(
+    let ordinary = JoltWitnessOracle::<Fp128>::oracle_table(
         &witness,
         JoltPolynomialId::Committed(JoltCommittedPolynomial::RdInc),
     )
@@ -347,12 +347,12 @@ fn plane_accessor_serves_the_attached_field_inline_view() {
         field_events.clone(),
         2,
     );
-    assert!(JoltWitnessOracle::<Fr>::field_inline(&detached).is_none());
+    assert!(JoltWitnessOracle::<Fp128>::field_inline(&detached).is_none());
 
     let attached = witness(&program, &preprocessing, rows, field_events, 2)
         .with_field_inline()
         .unwrap();
-    let oracle: &dyn JoltWitnessOracle<Fr> = &attached;
+    let oracle: &dyn JoltWitnessOracle<Fp128> = &attached;
     let provider = oracle.field_inline().unwrap();
     assert_eq!(
         provider
@@ -378,7 +378,7 @@ fn plane_accessor_stays_absent_for_profile_without_field_inline() {
         2,
     );
 
-    assert!(JoltWitnessOracle::<Fr>::field_inline(&backend).is_none());
+    assert!(JoltWitnessOracle::<Fp128>::field_inline(&backend).is_none());
     // The view cannot be attached for a guest without field-inline, so the accessor can
     // never become Some.
     assert!(matches!(
