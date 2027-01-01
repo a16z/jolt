@@ -1023,7 +1023,7 @@ mod matrix {
                 bincode::serde::encode_to_vec(&setup.verifier, bincode::config::standard())
                     .expect("encode committed verifier key")
             };
-            assert!(key(1 << 12) == key(1 << 15));
+            assert_eq!(key(1 << 12), key(1 << 15));
         }
 
         #[test]
