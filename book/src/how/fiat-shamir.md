@@ -36,13 +36,9 @@ The sponge is a build-time choice:
 |--------|-------------|------------------|
 | Keccak-f[1600] | default | yes |
 | Blake2b-512 | `jolt-sdk` feature `transcript-blake2b` | yes |
-| Poseidon (BN254, Circom parameters) | `jolt-transcript` feature `transcript-poseidon` | no |
 
 Field challenges are decoded from squeezed bytes, so the codecs need a sponge
-whose output bytes are uniform. Poseidon squeezes BN254 scalars, whose top
-bits are not uniform. A Poseidon transcript therefore cannot draw field
-challenges: the trait bound fails at compile time. It exists for symmetry
-tests and absorb-only use, and Jolt proofs use Keccak or Blake2b.
+whose output bytes are uniform.
 
 Two other hashes appear around the sponge:
 

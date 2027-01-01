@@ -11,9 +11,7 @@
 //! classic transcript-malleability footgun. The state is observed as the next
 //! 32 squeezed bytes.
 
-use jolt_transcript::{
-    protocol_tag, prover_transcript, Blake2b512, Keccak, PoseidonSponge, Transcript,
-};
+use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512, Keccak, Transcript};
 use libfuzzer_sys::fuzz_target;
 use spongefish::DuplexSpongeInit;
 
@@ -84,10 +82,5 @@ fuzz_target!(|data: &[u8]| {
         framed_state::<Keccak>(&original),
         framed_state::<Keccak>(&morphed),
         "Keccak framed absorption is not boundary-injective"
-    );
-    assert_ne!(
-        framed_state::<PoseidonSponge>(&original),
-        framed_state::<PoseidonSponge>(&morphed),
-        "Poseidon framed absorption is not boundary-injective"
     );
 });

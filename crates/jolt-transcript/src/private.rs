@@ -51,9 +51,7 @@ pub trait PrivateChannel {
 /// encodings are whole words, such as every production field, that message
 /// carries the bytes one [`append`](Transcript::append) per value would. A
 /// sponge that absorbs bytes without framing, such as Keccak or Blake2b,
-/// then reaches the same state either way. The Poseidon sponge prefixes
-/// every absorb with a length element, so for it one merged message and one
-/// absorb per value give different states.
+/// then reaches the same state either way.
 impl<T: Transcript + ?Sized> PrivateChannel for T {
     fn append_private<F: Field + Encoding>(&mut self, values: &[F]) {
         self.append_values(values);
