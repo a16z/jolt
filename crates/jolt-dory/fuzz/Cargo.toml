@@ -1,7 +1,8 @@
 [workspace]
 
 # The fuzz sub-workspace does not inherit the root workspace's `[patch.crates-io]`.
-# Apply the same arkworks patches here so both sides see the same `ark-ff`.
+# dory-pcs comes from crates.io; these patches build its arkworks dependencies
+# from the same fork as jolt-dory.
 [patch.crates-io]
 ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }

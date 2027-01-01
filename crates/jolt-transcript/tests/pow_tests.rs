@@ -167,10 +167,10 @@ fn verify_nonce<H: DuplexSpongeInit<U = u8>>(
     (passed, next, rest)
 }
 
-/// For each sponge: the search replays the real send (one absorb of the nonce's
-/// word), the honest nonce round-trips and is the least one, a larger passing nonce
-/// in range is accepted (proof bytes are not unique), and a passing nonce out
-/// of range is rejected and poisons.
+/// For each sponge: the search's squeezed bytes equal those after the real send
+/// of the nonce's word, the honest nonce round-trips and is the least one, a
+/// larger passing nonce in range is accepted (proof bytes are not unique), and
+/// a passing nonce out of range is rejected and poisons.
 fn sponge_checks<H: DuplexSpongeInit<U = u8>>() {
     for bits in [1, 2, 9] {
         let base = sponge_prover::<H>();

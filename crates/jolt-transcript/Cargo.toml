@@ -16,7 +16,6 @@ ignored = ["getrandom_v04"]
 workspace = true
 
 [features]
-# Keccak is the stock sponge; Blake2b is opt-in.
 default = ["transcript-keccak"]
 # The prover's proof-of-work nonce search. It copies the sponge state, which
 # spongefish 0.8.0 exposes only under `yolocrypto`. Dory verifier builds leave
@@ -78,7 +77,7 @@ num-bigint = { workspace = true }
 [[bench]]
 name = "transcript_ops"
 harness = false
-required-features = ["transcript-blake2b", "transcript-keccak"]
+required-features = ["bn254", "transcript-blake2b", "transcript-keccak"]
 
 [[test]]
 name = "blake2b_tests"
