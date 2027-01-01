@@ -380,3 +380,7 @@ fn f192_all_coefficient_pairs() {
         }
     }
 }
+
+#[cfg(feature = "f128-external-mul")]
+#[path = "support/f128_external_mul.rs"]
+mod f128_external_mul;
