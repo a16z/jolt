@@ -1,4 +1,4 @@
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 #[expect(unused_results)]
 mod suite {
     use std::hint::black_box;
@@ -457,44 +457,16 @@ mod suite {
         Bn254ArkFr
     );
 
-    #[cfg(feature = "bls12-381")]
-    use ark_bls12_381::{
-        Bls12_381 as ArkBls12381, Fq12 as BlsArkFq12, Fr as BlsArkFr, G1Projective as BlsArkG1,
-        G2Projective as BlsArkG2,
-    };
-    #[cfg(feature = "bls12-381")]
-    use jolt_crypto::{Bls12381, Bls12381G1, Bls12381G2, Bls12381GT};
-    #[cfg(feature = "bls12-381")]
-    use jolt_field::Bls12381Fr;
-    #[cfg(feature = "bls12-381")]
-    bench_curve!(
-        bench_bls12_381,
-        "bls12_381",
-        "bls12_381_ark",
-        Bls12381,
-        Bls12381G1,
-        Bls12381G2,
-        Bls12381GT,
-        Bls12381Fr,
-        ArkBls12381,
-        BlsArkG1,
-        BlsArkG2,
-        BlsArkFq12,
-        BlsArkFr
-    );
-
     pub fn run_all(c: &mut Criterion) {
         #[cfg(feature = "bn254")]
         bench_bn254(c);
-        #[cfg(feature = "bls12-381")]
-        bench_bls12_381(c);
     }
 }
 
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 criterion::criterion_group!(benches, suite::run_all);
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 criterion::criterion_main!(benches);
 
-#[cfg(not(any(feature = "bn254", feature = "bls12-381")))]
+#[cfg(not(feature = "bn254"))]
 fn main() {}

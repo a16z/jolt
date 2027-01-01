@@ -1,4 +1,4 @@
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 macro_rules! curve_pedersen_tests {
     ($mod_name:ident, $curve:ty, $g1:ty, $fr:ty, $vc:ty) => {
         mod $mod_name {
@@ -420,7 +420,7 @@ macro_rules! curve_pedersen_tests {
     };
 }
 
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 use jolt_crypto::Pedersen;
 
 #[cfg(feature = "bn254")]
@@ -429,16 +429,3 @@ use jolt_crypto::{Bn254, Bn254G1};
 use jolt_field::Fr;
 #[cfg(feature = "bn254")]
 curve_pedersen_tests!(bn254, Bn254, Bn254G1, Fr, Pedersen<Bn254G1>);
-
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::{Bls12381, Bls12381G1};
-#[cfg(feature = "bls12-381")]
-use jolt_field::Bls12381Fr;
-#[cfg(feature = "bls12-381")]
-curve_pedersen_tests!(
-    bls12_381,
-    Bls12381,
-    Bls12381G1,
-    Bls12381Fr,
-    Pedersen<Bls12381G1>
-);

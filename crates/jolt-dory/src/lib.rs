@@ -18,9 +18,8 @@
 //!
 //! # Curves
 //!
-//! Every type is generic over a [`DoryCurve`]: BN254 (feature `bn254`, on by
-//! default) and BLS12-381 (feature `bls12-381`). The unsuffixed names are the
-//! BN254 instances; the `Bls12381`-prefixed names are the BLS12-381 ones.
+//! Every type is generic over a [`DoryCurve`] (currently BN254, feature
+//! `bn254`, on by default). The unsuffixed names are the BN254 instances.
 //!
 //! # Public API
 //!
@@ -65,21 +64,13 @@ macro_rules! per_curve_tests {
                 super::$name::<jolt_crypto::Bn254>();
             })*
         }
-
-        #[cfg(feature = "bls12-381")]
-        mod bls12_381 {
-            $(#[test]
-            fn $name() {
-                super::$name::<jolt_crypto::Bls12381>();
-            })*
-        }
     };
 }
 #[cfg(test)]
 pub(crate) use per_curve_tests;
 
-#[cfg(not(any(feature = "bn254", feature = "bls12-381")))]
-compile_error!("jolt-dory requires at least one curve feature (`bn254` or `bls12-381`)");
+#[cfg(not(feature = "bn254"))]
+compile_error!("jolt-dory requires the `bn254` feature");
 
 mod curve;
 mod routines;
@@ -117,26 +108,4 @@ mod bn254_names {
     pub type DoryProof = DoryProofOf<Bn254>;
     pub type DoryProverSetup = DoryProverSetupOf<Bn254>;
     pub type DoryVerifierSetup = DoryVerifierSetupOf<Bn254>;
-}
-
-#[cfg(feature = "bls12-381")]
-pub use bls12_381_names::*;
-
-#[cfg(feature = "bls12-381")]
-mod bls12_381_names {
-    use jolt_crypto::Bls12381;
-
-    use crate::{
-        DoryCommitmentOf, DoryHintOf, DoryPartialCommitmentOf, DoryProofOf, DoryProverSetupOf,
-        DorySchemeOf, DoryVerifierSetupOf,
-    };
-
-    /// Dory over BLS12-381.
-    pub type Bls12381DoryScheme = DorySchemeOf<Bls12381>;
-    pub type Bls12381DoryCommitment = DoryCommitmentOf<Bls12381>;
-    pub type Bls12381DoryHint = DoryHintOf<Bls12381>;
-    pub type Bls12381DoryPartialCommitment = DoryPartialCommitmentOf<Bls12381>;
-    pub type Bls12381DoryProof = DoryProofOf<Bls12381>;
-    pub type Bls12381DoryProverSetup = DoryProverSetupOf<Bls12381>;
-    pub type Bls12381DoryVerifierSetup = DoryVerifierSetupOf<Bls12381>;
 }

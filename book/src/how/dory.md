@@ -2,7 +2,7 @@
 
 > **Deprecated:** Dory is deprecated and scheduled for removal in [a16z/jolt#2675](https://github.com/a16z/jolt/issues/2675) as Jolt migrates to the post-quantum [Akita](./akita.md) lattice PCS and [Whiteout](https://github.com/a16z/jolt/pull/2657) zero knowledge. Dory remains the default and the only backend for `jolt-sdk` (`#[jolt::provable]`) and zero-knowledge proofs until Whiteout and the Phase 2 SDK port land; Akita already proves and verifies clear executions through `jolt-prover` with its `akita` feature.
 
-Dory is Jolt's default elliptic curve [polynomial commitment backend](./appendix/pcs.md). It uses pairings over BN254 and its scalar field, or over BLS12-381 with the `bls12-381` Cargo feature. It is based on the scheme described in [Lee21](https://eprint.iacr.org/2020/1274) and implemented in the [`a16z/dory`](https://github.com/a16z/dory/) repository. Jolt also supports the lattice-based [Akita](./akita.md) backend.
+Dory is Jolt's default elliptic curve [polynomial commitment backend](./appendix/pcs.md). It uses pairings over BN254 and its scalar field. It is based on the scheme described in [Lee21](https://eprint.iacr.org/2020/1274) and implemented in the [`a16z/dory`](https://github.com/a16z/dory/) repository. Jolt also supports the lattice-based [Akita](./akita.md) backend.
 
 Dory supports both ordinary proofs and zero-knowledge proofs via [BlindFold](./blindfold.md), selected with the `zk` Cargo feature. The matrix layout, group operations, and homomorphic batching described in this chapter apply to Dory.
 
@@ -63,7 +63,7 @@ Jolt's [Twist and Shout](./twist-shout.md) protocol requires the prover to commi
 
 These polynomials have two special properties that a PCS should exploit:
 
-1. **Boolean coefficients.** Every coefficient is either 0 or 1. A PCS that charges "per field element" wastes work: each full-width field multiplication (254 bits over BN254, 255 over BLS12-381) is doing the job of a single bit.
+1. **Boolean coefficients.** Every coefficient is either 0 or 1. A PCS that charges "per field element" wastes work: each full-width field multiplication (254 bits over BN254) is doing the job of a single bit.
 2. **Extreme sparsity.** Out of $K \cdot T$ coefficients, at most $T$ are nonzero.
 
 Dory is well-suited to Jolt because of three properties:

@@ -18,12 +18,12 @@ jolt-sumcheck = { workspace = true, features = ["prover"] }
 jolt-transcript.workspace = true
 
 [dev-dependencies]
-jolt-crypto.workspace = true
-jolt-dory.workspace = true
-jolt-hyperkzg.workspace = true
+bincode.workspace = true
+jolt-crypto = { workspace = true, default-features = false }
+jolt-field = { workspace = true, features = ["solinas"] }
 jolt-transcript = { workspace = true, features = [
   "prover-entropy",
-  "bn254",
+  "solinas",
   "transcript-blake2b",
 ] }
-bincode.workspace = true
+serde = { workspace = true, features = ["derive"] }

@@ -43,7 +43,6 @@ members = [
   "crates/jolt-witness",
   "crates/jolt-witness-derive",
   "crates/jolt-dory",
-  "crates/jolt-hyperkzg",
   "crates/jolt-spartan-verifier",
   "crates/jolt-spartan-prover",
   "crates/jolt-riscv",
@@ -213,7 +212,6 @@ codegen-units = 1
 ## deprecated `replace` form because the Akita cutover also needs a Git-source
 ## patch for the shared `jolt-field` package identity below.
 [patch.crates-io]
-ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
@@ -300,7 +298,6 @@ unused_results = "warn"
 
 [workspace.dependencies]
 # Cryptography and Math
-ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", default-features = false }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", default-features = false }
 ark-grumpkin = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", default-features = false }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", default-features = false }
@@ -478,7 +475,6 @@ jolt-crypto = { path = "./crates/jolt-crypto", default-features = false }
 jolt-cuda = { path = "./crates/jolt-cuda" }
 jolt-cuda-build = { path = "./crates/jolt-cuda-build" }
 jolt-dory = { path = "./crates/jolt-dory" }
-jolt-hyperkzg = { path = "./crates/jolt-hyperkzg" }
 jolt-spartan-verifier = { path = "./crates/jolt-spartan-verifier" }
 jolt-spartan-prover = { path = "./crates/jolt-spartan-prover" }
 jolt-algebra = { path = "./crates/jolt-algebra", default-features = false }

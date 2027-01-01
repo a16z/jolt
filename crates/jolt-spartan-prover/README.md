@@ -5,7 +5,8 @@
 with one ordinary `jolt-openings::CommitmentScheme` witness opening. The
 verifier crate owns the checked key, proof format, errors, transcript sequence,
 and shared claim calculations. The prover crate supplies sumcheck kernels.
-HyperKZG and Dory are exercised as independent PCS implementations.
+Tests exercise the generic contract over `Fp128` (`solinas`) with a
+domain-tagged mock PCS.
 
 This is a standalone library contract for applications supplying sparse R1CS.
 It is not an Akita verifier circuit or an EVM verifier. Verification
@@ -77,11 +78,10 @@ encoding, excess degrees, and missing rounds. An independently calculated
 projection `[11,9,16]` checks `ConstraintMatrices::project_column_range`.
 
 The consumer security assumption is a fixed witness extraction before `tau`
-and PCS openings consistent with it. For HyperKZG, see its README's distinction
-between imported capacity, full published SRS degree, and extracted coefficient
-projection. Neither round-trip tests nor these formulas establish the complete
-extraction/Fiat–Shamir composition theorem. Actual transcript sampling and that
-composition remain separate proof-review obligations.
+and PCS openings consistent with it. Neither round-trip tests nor these
+formulas establish the complete extraction/Fiat–Shamir composition theorem.
+Actual transcript sampling and that composition remain separate proof-review
+obligations.
 
 Applications own bounded proof-container decoding and trailing-byte rejection.
 The prover is not constant-time. Clear proof messages reveal evaluations and
@@ -89,7 +89,7 @@ are not a zero-knowledge protocol. No proving-speed, proof-size, or gas claim
 is made by this implementation slice.
 
 ```sh
-cargo nextest run -p jolt-spartan-prover -p jolt-spartan-verifier -p jolt-r1cs -p jolt-hyperkzg --cargo-quiet
-cargo clippy -p jolt-spartan-prover -p jolt-spartan-verifier -p jolt-hyperkzg --all-targets -- -D warnings
-cargo fmt -p jolt-spartan-prover -p jolt-spartan-verifier -p jolt-r1cs -p jolt-hyperkzg --check
+cargo nextest run -p jolt-spartan-prover -p jolt-spartan-verifier -p jolt-r1cs --cargo-quiet
+cargo clippy -p jolt-spartan-prover -p jolt-spartan-verifier --all-targets -- -D warnings
+cargo fmt -p jolt-spartan-prover -p jolt-spartan-verifier -p jolt-r1cs --check
 ```
