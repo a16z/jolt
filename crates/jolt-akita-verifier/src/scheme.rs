@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::invalid_batch;
 use crate::deferred::SetupMode;
 use crate::native_batching::AkitaNativeBatching;
+use crate::prepared::PreparedBytes;
 use crate::{
     AkitaBatchProof, AkitaCommitment, AkitaField, AkitaVerificationContext, AkitaVerifierSetup,
 };
@@ -34,6 +35,25 @@ impl VerifierCommitmentScheme for AkitaVerifierScheme {
     type VerificationContext<'a> = AkitaVerificationContext<'a>;
 
     const INSTANCE_TAG: &'static [u8] = b"";
+
+    fn prepare_verifier_setup(setup: &Self::VerifierSetup) -> Result<(), OpeningsError> {
+        // Recursion transports the record before the authenticated bodies.
+        // Only attach_prepared_payloads can finish loading that key. Until
+        // then require_prepared rejects the record, including inline copies.
+        if setup.prepared.as_ref().is_some_and(|record| {
+            matches!(
+                record.key,
+                PreparedBytes::Detached | PreparedBytes::Decoded(_)
+            )
+        }) {
+            return Ok(());
+        }
+        setup.prepare()
+    }
+
+    fn check_verifier_setup_prepared(setup: &Self::VerifierSetup) -> Result<(), OpeningsError> {
+        setup.require_prepared()
+    }
 
     fn verify(
         commitment: &Self::Output,

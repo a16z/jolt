@@ -1,6 +1,8 @@
 #![cfg(feature = "guest")]
 use jolt::UntrustedAdvice;
-use jolt_akita_external::{decode_exact, Event, OuterAdvice, Tape};
+use jolt_akita_external::{
+    decode_exact, pair_api::load_embedded_verifier, Event, ExternalInput, OuterAdvice, Tape,
+};
 use jolt_akita_verifier::deferred::SetupMode;
 use jolt_akita_verifier::{AkitaField, TrustedBytes};
 include!(concat!(env!("OUT_DIR"), "/material.rs"));
@@ -26,24 +28,21 @@ fn verify_external(bytes: UntrustedAdvice<Vec<u8>>) -> Vec<u8> {
     jolt::start_cycle_tracking("decode_external");
     let advice: OuterAdvice = decode_exact(&bytes).expect("external advice");
     let verifier = decode_exact(&VERIFIER.0).expect("fixed outer verifier");
-    let input = jolt_akita_external::ExternalInput {
-        preprocessing: verifier,
-        outer: advice.outer,
-        inherited_setup_fields: INHERITED_FIELDS,
-        output_setup_fields: advice.output_setup_fields,
-        answers: advice.answers,
-    };
     jolt::end_cycle_tracking("decode_external");
     jolt::start_cycle_tracking("install_prepared_setup");
     assert!(!KEY.0.is_empty(), "missing prepared verifier material");
     // SAFETY: these canonical field bytes are exported from the seed-derived
     // verifier setup and are authenticated by this guest's committed image.
     let (key, terminal) = unsafe { (TrustedBytes::new(&KEY.0), TrustedBytes::new(&TERMINAL.0)) };
-    input
-        .preprocessing
-        .pcs_setup
-        .install_recursion_material(&input.outer.proof.joint_opening_proof, key, terminal)
+    let verifier = load_embedded_verifier(verifier, &advice.outer.proof, key, terminal)
         .expect("outer verifier material");
+    let input = ExternalInput {
+        preprocessing: verifier,
+        outer: advice.outer,
+        inherited_setup_fields: INHERITED_FIELDS,
+        output_setup_fields: advice.output_setup_fields,
+        answers: advice.answers,
+    };
     jolt::end_cycle_tracking("install_prepared_setup");
     let mut tape = Tape(input.answers.iter());
     let statement = input

@@ -342,6 +342,11 @@ where
         validate_memory_layout_admission(program.memory_layout())?;
         program.validate_code_region()?;
         let preprocessing_digest = program.digest()?;
+        PCS::prepare_verifier_setup(&pcs_setup).map_err(|error| {
+            VerifierError::PcsSetupPreparationFailed {
+                reason: error.to_string(),
+            }
+        })?;
         Ok(Self {
             program,
             preprocessing_digest,

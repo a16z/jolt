@@ -177,6 +177,7 @@ impl ScalarFixture {
         let encoded = bincode::serde::encode_to_vec(&self.setup, config).unwrap();
         let (transported, _): (AkitaVerifierSetup, _) =
             bincode::serde::decode_from_slice(&encoded, config).unwrap();
+        PCS::prepare_verifier_setup(&transported).unwrap();
         PCS::verify(
             &self.commitment,
             &self.point,

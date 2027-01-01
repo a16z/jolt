@@ -3,7 +3,7 @@
 //! [`VerifierCommitmentScheme`] defines opening verification for multilinear
 //! polynomials. [`CommitmentScheme`] adds setup, commitment, and proof generation.
 
-use std::{fmt::Debug, marker::PhantomData};
+use std::{borrow::Cow, fmt::Debug, marker::PhantomData};
 
 use jolt_crypto::{Commitment, HomomorphicCommitment};
 use jolt_field::{JoltField, Ring, Zero};
@@ -42,6 +42,21 @@ pub trait GroupSetupMetadata {
     }
     fn default_layout_digest(&self) -> [u8; 32];
     fn one_hot_k(&self) -> usize;
+    /// A view for verifying a final group of this shape. The default returns
+    /// the original setup and leaves shape checks to the caller. Akita checks
+    /// even a singleton and may omit key-loading data from a prepared view.
+    /// Persist the original setup for later use.
+    fn for_shape(
+        &self,
+        _num_vars: usize,
+        _num_polys: usize,
+        _layout_digest: [u8; 32],
+    ) -> Option<Cow<'_, Self>>
+    where
+        Self: Clone,
+    {
+        Some(Cow::Borrowed(self))
+    }
     /// Number of witness chunks selected by the one-hot setup.
     fn one_hot_num_chunks(&self) -> usize;
     /// Number of leading folding levels using those witness chunks.
@@ -71,6 +86,19 @@ pub trait VerifierCommitmentScheme: Commitment {
     /// A prover scheme and the verifier-only scheme that checks its proofs
     /// share one tag.
     const INSTANCE_TAG: &'static [u8];
+
+    /// Key load: build whatever a verifier setup needs before its first
+    /// verification, so verification itself derives nothing. Called once when
+    /// verifier preprocessing is constructed or deserialized.
+    fn prepare_verifier_setup(_setup: &Self::VerifierSetup) -> Result<(), OpeningsError> {
+        Ok(())
+    }
+
+    /// Verification: reject a setup that was not prepared at key load before
+    /// any proof work. Never derives setup state.
+    fn check_verifier_setup_prepared(_setup: &Self::VerifierSetup) -> Result<(), OpeningsError> {
+        Ok(())
+    }
 
     fn verify(
         commitment: &Self::Output,

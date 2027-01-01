@@ -52,14 +52,14 @@ impl AkitaVerifierRequirements {
             prefix_slots: BTreeSet::new(),
         };
         for setup in setups {
-            let mut max_num_vars = setup.max_num_vars;
+            let (mut max_num_vars, max_total_batch_polys) = setup.required_capacity();
             if setup.schedule_artifacts.one_hot().is_some() {
                 max_num_vars = max_num_vars.max(setup.one_hot_backend_num_vars()?);
             }
             requirements.max_num_vars = requirements.max_num_vars.max(max_num_vars);
             requirements.max_total_batch_polys = requirements
                 .max_total_batch_polys
-                .max(setup.max_total_batch_polys);
+                .max(max_total_batch_polys);
         }
         // Every catalog's verifier admits rows up to the state's descriptor, so each
         // is sized at that capacity and gets the prefix slots of every row it admits.
@@ -152,7 +152,7 @@ impl AkitaVerifierRequirements {
     fn required_prefixes(
         &self,
         sources: &[&AkitaSetupPrefixes],
-        generate_prefixes: Option<PrefixGenerator>,
+        generate_prefixes: Option<&PrefixBuilder<'_>>,
     ) -> Result<AkitaSetupPrefixes, OpeningsError> {
         let seed = sample_akita_setup_seed();
         if sources.iter().any(|source| source.setup_seed() != &seed) {
@@ -183,6 +183,15 @@ impl AkitaVerifierRequirements {
                 .ok_or_else(|| {
                     invalid_setup("setup-prefix commitments lack a slot this capacity requires")
                 })?;
+            if sources
+                .iter()
+                .filter_map(|source| source.get(id))
+                .any(|other| other != slot)
+            {
+                return Err(invalid_setup(
+                    "conflicting setup-prefix commitments for one slot",
+                ));
+            }
             prefixes.insert(slot.clone()).map_err(invalid_setup)?;
         }
         Ok(prefixes)
@@ -209,6 +218,10 @@ impl AkitaVerifierRequirements {
 pub type PrefixGenerator =
     fn(&AkitaSetupDescriptor, &[SetupPrefixSlotId]) -> Result<AkitaSetupPrefixes, OpeningsError>;
 
+type PrefixBuilder<'a> = dyn Fn(&AkitaSetupDescriptor, &[SetupPrefixSlotId]) -> Result<AkitaSetupPrefixes, OpeningsError>
+    + Sync
+    + 'a;
+
 pub struct Prepared {
     pub material: AkitaBackendVerifierSetup,
     /// One setup per distinct catalog, holding that catalog's backend verifiers.
@@ -229,7 +242,12 @@ impl Prepared {
                 .filter_map(|setup| setup.setup_prefixes.as_ref())
                 .collect::<Vec<_>>();
             with_backend_pool(|| {
-                let prefixes = requirements.required_prefixes(&stored, generate_prefixes)?;
+                let prefixes = requirements.required_prefixes(
+                    &stored,
+                    generate_prefixes
+                        .as_ref()
+                        .map(|generate| generate as &PrefixBuilder<'_>),
+                )?;
                 requirements.derive_key(prefixes)
             })
         })
@@ -273,9 +291,8 @@ impl Prepared {
     /// capacity every catalog of this state is provisioned at.
     pub fn catalog(&self, setup: &AkitaVerifierSetup) -> Option<&AkitaVerifierSetup> {
         let descriptor = self.material.expanded().descriptor();
-        if setup.max_num_vars > descriptor.max_num_vars
-            || setup.max_total_batch_polys > descriptor.max_num_batched_polys
-        {
+        let (num_vars, total_polys) = setup.required_capacity();
+        if num_vars > descriptor.max_num_vars || total_polys > descriptor.max_num_batched_polys {
             return None;
         }
         self.catalogs
@@ -447,22 +464,32 @@ impl PreparedRegistry {
     /// the backend's rayon pool, which may run another verification on this
     /// thread while it waits.
     pub fn attach(&self, setup: &AkitaVerifierSetup) -> Result<(), OpeningsError> {
+        if self.attach_prepared(setup)? {
+            return Ok(());
+        }
+        let own = Prepared::new([Ok(setup.clone())], None)?;
+        let catalog = own
+            .catalog(setup)
+            .ok_or_else(|| invalid_setup("verifier state does not cover its setup"))?;
+        setup.backend_cache.adopt(&catalog.backend_cache);
+        Ok(())
+    }
+
+    pub(crate) fn attach_prepared(
+        &self,
+        setup: &AkitaVerifierSetup,
+    ) -> Result<bool, OpeningsError> {
         setup.check_group_width()?;
         let states = self.states();
         let covering = states
             .iter()
             .filter_map(|state| state.catalog(setup).map(|catalog| (state.size(), catalog)))
             .min_by_key(|(size, _)| *size);
-        let own;
-        let catalog = if let Some((_, catalog)) = covering {
-            catalog
-        } else {
-            own = Prepared::new([Ok(setup.clone())], None)?;
-            own.catalog(setup)
-                .ok_or_else(|| invalid_setup("verifier state does not cover its setup"))?
+        let Some((_, catalog)) = covering else {
+            return Ok(false);
         };
         setup.backend_cache.adopt(&catalog.backend_cache);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -476,14 +503,18 @@ impl AkitaVerifierSetup {
     pub fn store_setup_prefixes(
         &mut self,
         sources: &[&AkitaSetupPrefixes],
-        generate_prefixes: PrefixGenerator,
+        generate_prefixes: impl Fn(
+                &AkitaSetupDescriptor,
+                &[SetupPrefixSlotId],
+            ) -> Result<AkitaSetupPrefixes, OpeningsError>
+            + Sync,
     ) -> Result<(), OpeningsError> {
         let requirements = AkitaVerifierRequirements::for_setups(std::slice::from_ref(self))?;
         self.setup_prefixes = if requirements.prefix_slots.is_empty() {
             None
         } else {
             Some(with_backend_pool(|| {
-                requirements.required_prefixes(sources, Some(generate_prefixes))
+                requirements.required_prefixes(sources, Some(&generate_prefixes))
             })?)
         };
         Ok(())
@@ -494,6 +525,19 @@ impl AkitaVerifierSetup {
             && self.prepared == other.prepared
             && (Arc::ptr_eq(&self.schedule_artifacts, &other.schedule_artifacts)
                 || self.schedule_artifacts == other.schedule_artifacts)
+    }
+
+    // A view can itself be transported or used to prepare the shared cache.
+    fn required_capacity(&self) -> (usize, usize) {
+        self.admitted_shapes.iter().fold(
+            (self.max_num_vars, self.max_total_batch_polys),
+            |(vars, polys), shape| {
+                (
+                    vars.max(shape.max_num_vars),
+                    polys.max(shape.max_total_batch_polys),
+                )
+            },
+        )
     }
 
     fn check_group_width(&self) -> Result<(), OpeningsError> {

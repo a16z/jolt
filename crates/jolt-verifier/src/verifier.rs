@@ -1,7 +1,7 @@
 //! Top-level verifier entry point.
 
 use common::constants::MAX_BLINDFOLD_GENERATORS;
-use common::jolt_device::JoltDevice;
+use common::jolt_device::{JoltDevice, MemoryLayout};
 use jolt_claims::protocols::field_inline::FieldInlineRepresentation;
 use jolt_claims::protocols::jolt::JoltRelationId;
 use jolt_claims::protocols::jolt::{JoltOneHotConfig, JoltReadWriteConfig};
@@ -501,6 +501,11 @@ where
     PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
+    PCS::check_verifier_setup_prepared(&preprocessing.pcs_setup).map_err(|error| {
+        VerifierError::PcsSetupPreparationFailed {
+            reason: error.to_string(),
+        }
+    })?;
     let trace_length = proof.trace_length;
     let ram_k = proof.ram_K;
     let trace_polynomial_order = proof.trace_polynomial_order;
@@ -538,27 +543,14 @@ where
         });
     }
 
-    validate_trace_length(trace_length, program.max_padded_trace_length())?;
-
-    let min_ram_k = compute_min_ram_k(
+    let _ = validate_domain_sizes(
+        trace_length,
+        ram_k,
+        program.max_padded_trace_length(),
         program.min_bytecode_address(),
         program.program_image_len_words(),
         memory_layout,
-    )
-    .map_err(|error| VerifierError::InvalidMemoryLayout {
-        reason: error.to_string(),
-    })?;
-    let max_ram_k =
-        compute_max_ram_k(memory_layout).map_err(|error| VerifierError::InvalidMemoryLayout {
-            reason: error.to_string(),
-        })?;
-    if !ram_k.is_power_of_two() || ram_k < min_ram_k || ram_k > max_ram_k {
-        return Err(VerifierError::InvalidRamK {
-            got: ram_k,
-            min: min_ram_k,
-            max: max_ram_k,
-        });
-    }
+    )?;
 
     validate_program_profile(program)?;
     program.validate_entry_row()?;
@@ -937,6 +929,35 @@ pub struct ProofTranscriptConfig {
     pub trace_polynomial_order: TracePolynomialOrder,
 }
 
+/// Check the execution domains against the program and return its inclusive RAM bounds.
+pub fn validate_domain_sizes(
+    trace_length: usize,
+    ram_k: usize,
+    max_padded_trace_length: usize,
+    min_bytecode_address: u64,
+    program_image_len_words: usize,
+    memory_layout: &MemoryLayout,
+) -> Result<(usize, usize), VerifierError> {
+    validate_trace_length(trace_length, max_padded_trace_length)?;
+
+    let min_ram_k = compute_min_ram_k(min_bytecode_address, program_image_len_words, memory_layout)
+        .map_err(|error| VerifierError::InvalidMemoryLayout {
+            reason: error.to_string(),
+        })?;
+    let max_ram_k =
+        compute_max_ram_k(memory_layout).map_err(|error| VerifierError::InvalidMemoryLayout {
+            reason: error.to_string(),
+        })?;
+    if !ram_k.is_power_of_two() || ram_k < min_ram_k || ram_k > max_ram_k {
+        return Err(VerifierError::InvalidRamK {
+            got: ram_k,
+            min: min_ram_k,
+            max: max_ram_k,
+        });
+    }
+    Ok((min_ram_k, max_ram_k))
+}
+
 fn validate_trace_length(
     trace_length: usize,
     max_padded_trace_length: usize,
@@ -962,9 +983,7 @@ fn validate_trace_length(
 /// - `lowest_address ≡ 0 (mod 8)` makes every admissible `RamAddress` a
 ///   multiple of 8, which is how RAF evaluation rejects a memory access
 ///   misaligned for its width (see R1CS constraint 0 in `jolt-claims`).
-fn validate_ram_remap_base(
-    memory_layout: &common::jolt_device::MemoryLayout,
-) -> Result<(), VerifierError> {
+fn validate_ram_remap_base(memory_layout: &MemoryLayout) -> Result<(), VerifierError> {
     let lowest_address = memory_layout.get_lowest_address();
     if lowest_address <= 8 {
         return Err(VerifierError::InvalidMemoryLayout {
@@ -1028,30 +1047,14 @@ where
         });
     }
 
-    validate_trace_length(
+    let _ = validate_domain_sizes(
         trace_length,
+        ram_k,
         preprocessing.program.max_padded_trace_length(),
-    )?;
-
-    let min_ram_k = compute_min_ram_k(
         preprocessing.program.min_bytecode_address(),
         preprocessing.program.program_image_len_words(),
         memory_layout,
-    )
-    .map_err(|error| VerifierError::InvalidMemoryLayout {
-        reason: error.to_string(),
-    })?;
-    let max_ram_k =
-        compute_max_ram_k(memory_layout).map_err(|error| VerifierError::InvalidMemoryLayout {
-            reason: error.to_string(),
-        })?;
-    if !ram_k.is_power_of_two() || ram_k < min_ram_k || ram_k > max_ram_k {
-        return Err(VerifierError::InvalidRamK {
-            got: ram_k,
-            min: min_ram_k,
-            max: max_ram_k,
-        });
-    }
+    )?;
 
     let vc_capacity = if zk {
         Some(validate_zk_vector_commitment_setup::<PCS, VC>(

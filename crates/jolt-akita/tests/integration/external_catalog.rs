@@ -38,6 +38,9 @@ fn external_multichunk_catalog_survives_transport() {
             AkitaBatchProof,
         ) = serde_json::from_slice(&fs::read(path).expect("read public verification inputs"))
             .expect("restore verifier without source catalogs");
+        setup
+            .prepare()
+            .expect("key load prepares the restored setup");
         let mut statement = support::single_statement(commitment, &point, evaluation);
         assert_eq!(setup.akita_chunk_profile(), AkitaChunkProfile::new(2, 4));
         let mut transcript =
@@ -48,6 +51,7 @@ fn external_multichunk_catalog_survives_transport() {
         wrong["schedule_artifacts"]["one_hot"]["profile"]["levels"] = serde_json::json!(2);
         let wrong: AkitaVerifierSetup =
             serde_json::from_value(wrong).expect("decode altered setup");
+        assert!(wrong.prepare().is_err());
         assert!(AkitaNativeBatching::verify_batch(
             &wrong,
             &statement,

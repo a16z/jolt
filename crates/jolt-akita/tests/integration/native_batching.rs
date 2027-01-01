@@ -171,6 +171,14 @@ fn akita_streamed_trace_batch_rejects_swapped_evaluations() {
         let changed: AkitaVerifierSetup =
             serde_json::from_value(changed).expect("changed verifier setup should deserialize");
         assert!(
+            jolt_akita_verifier::native_batching::validate_trace_batch_statement(
+                &changed,
+                &[],
+                &statement
+            )
+            .is_err()
+        );
+        assert!(
             verify_under(&changed, &statement, &narg).is_err(),
             "a verifier setup with a different {field} must reject"
         );

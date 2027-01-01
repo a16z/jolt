@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fmt::{Debug, Formatter, Result as FmtResult},
     io::Cursor,
     sync::{Arc, OnceLock},
@@ -30,6 +31,8 @@ use crate::prepared::{PreparedBytes, PreparedVerifier};
 use crate::schedule_artifacts::AkitaScheduleArtifacts;
 use crate::schedule_registry::GroupedScheduleParams;
 use crate::verifier_resources::PREPARED_VERIFIER_RESOURCES;
+
+pub use crate::verifier_setup::ShapeSetupError;
 
 pub type AkitaField = Field;
 pub type AkitaConfig = JoltDenseBounded;
@@ -196,10 +199,20 @@ impl AkitaSetupParams {
     }
 }
 
-/// Serializable public inputs for deriving backend keys.
-///
-/// The exact validated schedule artifacts are serialized; derived scheme
-/// objects, prepared keys, and caches are rebuilt lazily after transport.
+/// The one-hot trace group shape a verifier setup's transcript binding and
+/// statement checks are fixed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[doc(hidden)]
+pub struct AkitaSetupShape {
+    pub(crate) max_num_vars: usize,
+    pub(crate) max_num_polys_per_commitment_group: usize,
+    pub(crate) default_layout_digest: AkitaLayoutDigest,
+    pub(crate) max_total_batch_polys: usize,
+}
+
+/// Public setup for one or more trace shapes. Call [`Self::prepare`] after
+/// transport, before verification. Each shape shares the catalog and backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AkitaVerifierSetup {
@@ -217,7 +230,7 @@ pub struct AkitaVerifierSetup {
     pub schedule_artifacts: Arc<AkitaVerifierScheduleArtifacts>,
     /// Trusted host state for the single schedule row used by a guest.
     #[serde(default)]
-    pub(crate) prepared: Option<PreparedVerifier>,
+    pub(crate) prepared: Option<Arc<PreparedVerifier>>,
     /// Commitments to the seed-derived setup prefixes that rows within this
     /// setup's capacity fold into; `None` when no row needs one. Computing them
     /// takes the prover's commitment code, so `jolt-akita` stores them when it
@@ -225,6 +238,9 @@ pub struct AkitaVerifierSetup {
     /// setup constants, checking only their seed, slot ids and shapes.
     #[serde(with = "setup_prefix_bytes")]
     pub(crate) setup_prefixes: Option<AkitaSetupPrefixes>,
+    /// Includes the primary shape. An empty list denotes a single-shape key.
+    #[doc(hidden)]
+    pub admitted_shapes: Vec<AkitaSetupShape>,
     #[serde(skip)]
     #[doc(hidden)]
     pub backend_cache: BackendVerifierCache,
@@ -293,7 +309,7 @@ pub enum AkitaVerifierScheduleArtifacts {
 }
 
 impl AkitaVerifierScheduleArtifacts {
-    pub(crate) fn dense(&self) -> Option<(AkitaChunkProfile, &PreparedBytes)> {
+    pub fn dense(&self) -> Option<(AkitaChunkProfile, &PreparedBytes)> {
         match self {
             Self::Dense {
                 dense_profile,
@@ -313,6 +329,14 @@ impl AkitaVerifierScheduleArtifacts {
             Self::OneHot { one_hot, .. } | Self::Both { one_hot, .. } => Some(one_hot),
             Self::Dense { .. } => None,
         }
+    }
+
+    pub fn with_one_hot(&self, bytes: Vec<u8>) -> Self {
+        let mut artifacts = self.clone();
+        if let Self::OneHot { one_hot, .. } | Self::Both { one_hot, .. } = &mut artifacts {
+            *one_hot = bytes.into();
+        }
+        artifacts
     }
 
     fn akita_chunk_profile(&self) -> AkitaChunkProfile {
@@ -414,6 +438,157 @@ impl AkitaVerifierSetup {
         self.schedule_artifacts.akita_chunk_profile()
     }
 
+    /// Number of distinct trace shapes admitted by this key.
+    pub fn admitted_shape_count(&self) -> usize {
+        self.admitted_shapes.len().max(1)
+    }
+
+    /// A single-row verifier view cannot authorize the other rows in its
+    /// original catalog for merging or adoption.
+    #[doc(hidden)]
+    pub fn one_hot_artifact(&self) -> Result<Option<&[u8]>, OpeningsError> {
+        if self.prepared.is_some() {
+            return Err(invalid_setup("cannot merge a row-specific verifier"));
+        }
+        self.schedule_artifacts
+            .one_hot()
+            .map(PreparedBytes::bytes)
+            .transpose()
+    }
+
+    #[doc(hidden)]
+    pub fn setup_prefixes(&self) -> Option<&AkitaSetupPrefixes> {
+        self.setup_prefixes.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn shape(&self) -> AkitaSetupShape {
+        AkitaSetupShape {
+            max_num_vars: self.max_num_vars,
+            max_num_polys_per_commitment_group: self.max_num_polys_per_commitment_group,
+            max_total_batch_polys: self.max_total_batch_polys,
+            default_layout_digest: self.default_layout_digest,
+        }
+    }
+
+    /// A transportable view for the admitted one-hot trace group with
+    /// `num_polys` columns of arity `num_vars` and digest `layout_digest`.
+    /// The view shares the catalog and prepared backend keys.
+    pub fn for_shape(
+        &self,
+        num_vars: usize,
+        num_polys: usize,
+        layout_digest: [u8; 32],
+    ) -> Option<Self> {
+        let shape = self.matching_shape(num_vars, num_polys, layout_digest)?;
+        let mut view = self.clone();
+        view.select_shape(shape);
+        Some(view)
+    }
+
+    fn matching_shape(
+        &self,
+        num_vars: usize,
+        num_polys: usize,
+        layout_digest: AkitaLayoutDigest,
+    ) -> Option<AkitaSetupShape> {
+        std::iter::once(&self.shape())
+            .chain(&self.admitted_shapes)
+            .find(|shape| {
+                shape.max_num_vars == num_vars
+                    && shape.max_num_polys_per_commitment_group == num_polys
+                    && shape.default_layout_digest == layout_digest
+            })
+            .copied()
+    }
+
+    fn select_shape(&mut self, shape: AkitaSetupShape) {
+        self.max_num_vars = shape.max_num_vars;
+        self.max_num_polys_per_commitment_group = shape.max_num_polys_per_commitment_group;
+        self.max_total_batch_polys = shape.max_total_batch_polys;
+        self.default_layout_digest = shape.default_layout_digest;
+    }
+
+    /// Install a canonical shape list on a new catalog. Stage 8 selects by
+    /// dimensions and digest alone, so that key must determine the batch limit.
+    #[doc(hidden)]
+    pub fn set_admitted_shapes(
+        &mut self,
+        mut shapes: Vec<AkitaSetupShape>,
+    ) -> Result<(), OpeningsError> {
+        shapes.sort_unstable();
+        shapes.dedup();
+        for pair in shapes.windows(2) {
+            if let [a, b] = pair {
+                if a.max_num_vars == b.max_num_vars
+                    && a.max_num_polys_per_commitment_group == b.max_num_polys_per_commitment_group
+                    && a.default_layout_digest == b.default_layout_digest
+                {
+                    return Err(invalid_setup(
+                        "conflicting batch limits for one trace shape",
+                    ));
+                }
+            }
+        }
+        let largest = shapes
+            .last()
+            .ok_or_else(|| invalid_setup("no trace shapes to admit"))?;
+        self.select_shape(*largest);
+        self.admitted_shapes = if shapes.len() > 1 { shapes } else { Vec::new() };
+        self.backend_cache = BackendVerifierCache::default();
+        Ok(())
+    }
+
+    /// Key load: build this setup's backend verifiers from its stored prefix
+    /// commitments and a matrix prefix derived from the public seed, unless a
+    /// live prepared state already covers it. Idempotent.
+    pub fn prepare(&self) -> Result<(), OpeningsError> {
+        if self.is_prepared()? {
+            return Ok(());
+        }
+        if let Some(prepared) = &self.prepared {
+            return match prepared.flavor {
+                AkitaBackendFlavor::Dense => self.dense_verifier().map(|_| ()),
+                AkitaBackendFlavor::OneHot => self.one_hot_verifier().map(|_| ()),
+            };
+        }
+        PREPARED_VERIFIER_RESOURCES.attach(self)
+    }
+
+    fn needs_one_hot_verifier(&self) -> Result<bool, OpeningsError> {
+        Ok(self.schedule_artifacts.one_hot().is_some()
+            && self.max_num_vars >= validate_one_hot_k(self.one_hot_k)?)
+    }
+
+    fn is_prepared(&self) -> Result<bool, OpeningsError> {
+        if let Some(prepared) = &self.prepared {
+            return Ok(match prepared.flavor {
+                AkitaBackendFlavor::Dense => self.backend_cache.dense.get().is_some(),
+                AkitaBackendFlavor::OneHot => self.backend_cache.one_hot.get().is_some(),
+            });
+        }
+        let dense =
+            self.schedule_artifacts.dense().is_none() || self.backend_cache.dense.get().is_some();
+        let one_hot = !self.needs_one_hot_verifier()? || self.backend_cache.one_hot.get().is_some();
+        Ok(dense && one_hot)
+    }
+
+    /// Verification-time lookup: adopt a live prepared state if one covers this
+    /// setup, otherwise fail. Building verifier state here would put seed
+    /// derivation and prefix commitments on the verification path.
+    pub(crate) fn require_prepared(&self) -> Result<(), OpeningsError> {
+        if self.is_prepared()?
+            || (self.prepared.is_none() && PREPARED_VERIFIER_RESOURCES.attach_prepared(self)?)
+        {
+            Ok(())
+        } else {
+            Err(invalid_setup(
+                "Akita verifier setup was not prepared at key load; \
+                 call AkitaVerifierSetup::prepare before verifying",
+            ))
+        }
+    }
+
     /// Primes the lazy verifier cache from freshly built backend keys, so
     /// in-process setups never pay the shape→key re-derivation.
     #[doc(hidden)]
@@ -442,7 +617,7 @@ impl AkitaVerifierSetup {
     /// The prepared state, when this setup prepared `flavor`.
     fn prepared_for(&self, flavor: AkitaBackendFlavor) -> Option<&PreparedVerifier> {
         self.prepared
-            .as_ref()
+            .as_deref()
             .filter(|prepared| prepared.flavor == flavor)
     }
 
@@ -569,7 +744,7 @@ impl AkitaVerifierSetup {
                 })?;
                 let _ = self.backend_cache.dense.get_or_init(|| Arc::new(verifier));
             } else {
-                PREPARED_VERIFIER_RESOURCES.attach(self)?;
+                self.require_prepared()?;
             }
         }
         self.backend_cache
@@ -603,7 +778,7 @@ impl AkitaVerifierSetup {
                 if self.max_num_vars < log_k {
                     return Err(invalid_batch("Akita verifier setup has no one-hot backend"));
                 }
-                PREPARED_VERIFIER_RESOURCES.attach(self)?;
+                self.require_prepared()?;
             }
         }
         self.backend_cache
@@ -674,6 +849,12 @@ impl BackendVerifierCache {
 
     /// Take `prepared`'s verifiers, which own their matrix and prefix commitments.
     pub(crate) fn adopt(&self, prepared: &Self) {
+        if let Some(catalog) = prepared.dense_catalog.get() {
+            let _ = self.dense_catalog.get_or_init(|| catalog.clone());
+        }
+        if let Some(catalog) = prepared.typed_one_hot_catalog.get() {
+            let _ = self.typed_one_hot_catalog.get_or_init(|| catalog.clone());
+        }
         if let Some(verifier) = prepared.dense.get() {
             let _ = self.dense.get_or_init(|| Arc::clone(verifier));
         }
@@ -764,6 +945,37 @@ impl GroupCommitmentMetadata for AkitaCommitment {
 impl GroupSetupMetadata for AkitaVerifierSetup {
     fn max_num_vars(&self) -> usize {
         self.max_num_vars()
+    }
+
+    fn for_shape(
+        &self,
+        num_vars: usize,
+        num_polys: usize,
+        layout_digest: [u8; 32],
+    ) -> Option<Cow<'_, Self>> {
+        let shape = self.matching_shape(num_vars, num_polys, layout_digest)?;
+        if shape == self.shape() {
+            return Some(Cow::Borrowed(self));
+        }
+        if !matches!(self.is_prepared(), Ok(true)) {
+            return self
+                .for_shape(num_vars, num_polys, layout_digest)
+                .map(Cow::Owned);
+        }
+        // The live backend holds the prefix commitments. This verification
+        // view needs only the selected shape and cannot replace a saved key.
+        Some(Cow::Owned(Self {
+            max_num_vars: shape.max_num_vars,
+            max_num_polys_per_commitment_group: shape.max_num_polys_per_commitment_group,
+            max_total_batch_polys: shape.max_total_batch_polys,
+            default_layout_digest: shape.default_layout_digest,
+            one_hot_k: self.one_hot_k,
+            schedule_artifacts: Arc::clone(&self.schedule_artifacts),
+            prepared: self.prepared.clone(),
+            setup_prefixes: None,
+            admitted_shapes: Vec::new(),
+            backend_cache: self.backend_cache.clone(),
+        }))
     }
 
     fn max_num_polys_per_commitment_group(&self) -> usize {

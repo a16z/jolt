@@ -193,6 +193,7 @@ impl AkitaNativeBatching {
         transcript: &mut VerifierChannel<'_>,
         context: &mut AkitaVerificationContext<'_>,
     ) -> Result<PendingEof, OpeningsError> {
+        setup.require_prepared()?;
         validate_trace_batch_statement(setup, auxiliary_groups, main)?;
         // Akita's argument lives in Jolt's argument string. Bytes here would be
         // an unbound second encoding of the same proof.
@@ -359,6 +360,7 @@ impl AkitaNativeBatching {
             setup.max_num_polys_per_commitment_group,
             setup.one_hot_k,
         )?;
+        setup.require_prepared()?;
         let backend_point = reverse_point(point);
         // Deserializes the proof-controlled backend commitment only after its
         // shape is validated against the trusted schedule, so a malformed
@@ -472,6 +474,7 @@ mod tests {
             .into(),
             prepared: None,
             setup_prefixes: None,
+            admitted_shapes: Vec::new(),
             backend_cache: Default::default(),
         };
         let mut serialized = serde_json::to_value(setup).unwrap();
@@ -511,6 +514,7 @@ mod tests {
             .into(),
             prepared: None,
             setup_prefixes: None,
+            admitted_shapes: Vec::new(),
             backend_cache: Default::default(),
         };
         let dense = || commitment(AkitaBackendFlavor::Dense, 14, [7; 32], 0);
@@ -563,6 +567,7 @@ mod tests {
             .into(),
             prepared: None,
             setup_prefixes: None,
+            admitted_shapes: Vec::new(),
             backend_cache: Default::default(),
         };
         let dense = commitment(AkitaBackendFlavor::Dense, 14, [7; 32], 0);

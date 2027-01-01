@@ -1,11 +1,11 @@
 //! Verifier state a trusted host prepares for one schedule row.
 //!
-//! An ordinary [`AkitaVerifierSetup`] carries shapes and JSON catalogs and
-//! re-derives the backend key from the setup seed on first use. A verifier
-//! running as a zkVM guest cannot afford that: seed expansion, catalog
-//! parsing, and the terminal matrix NTT would dominate its cycles. A
-//! [`PreparedVerifier`] carries their results for the single row a proof
-//! selected.
+//! At key load, [`AkitaVerifierSetup::prepare`] builds the backend from
+//! the setup seed, stored prefix commitments and schedule catalogs, or
+//! reuses a matching live resource. Verification can still attach a live
+//! resource but never derives the key. A [`PreparedVerifier`] lets a guest
+//! use the key, catalog view and terminal matrix NTT for one selected row
+//! after attaching any detached bodies from an authenticated source.
 //!
 //! The payloads are trusted setup data, not proof data. The backend key is
 //! taken as seed-derived without re-deriving it, and an attached terminal NTT
@@ -260,15 +260,15 @@ impl AkitaVerifierSetup {
         let mut key_bytes = Vec::with_capacity(key.serialized_size(Compress::No));
         key.serialize_with_mode(&mut key_bytes, Compress::No)
             .map_err(invalid_setup)?;
-        self.prepared = Some(PreparedVerifier {
+        self.prepared = Some(Arc::new(PreparedVerifier {
             flavor,
             row_digest,
             key: PreparedBytes::Owned(key_bytes),
             catalog: PreparedBytes::Owned(catalog),
             terminal_ntt: PreparedBytes::Owned(terminal_ntt),
-        });
+        }));
         self.backend_cache = Default::default();
-        Ok(())
+        self.prepare()
     }
 
     /// Move every payload out of the setup into out-of-line bodies, in the
@@ -302,10 +302,12 @@ impl AkitaVerifierSetup {
             bodies.push(slot.detach(0)?);
         }
         if let (Some(prepared), Some(offset)) = (&mut self.prepared, key_offset) {
+            let prepared = Arc::make_mut(prepared);
             bodies.push(prepared.key.detach(offset)?);
             bodies.push(prepared.catalog.detach(0)?);
             bodies.push(prepared.terminal_ntt.detach(0)?);
         }
+        self.backend_cache = Default::default();
         Ok(bodies)
     }
 
@@ -329,6 +331,7 @@ impl AkitaVerifierSetup {
             .slots()
             .into_iter()
             .chain(self.prepared.iter_mut().flat_map(|prepared| {
+                let prepared = Arc::make_mut(prepared);
                 [
                     &mut prepared.key,
                     &mut prepared.catalog,
@@ -347,7 +350,7 @@ impl AkitaVerifierSetup {
             ));
         }
         self.backend_cache = Default::default();
-        Ok(())
+        self.prepare()
     }
 }
 
@@ -430,11 +433,11 @@ mod wire_tests {
     fn current_setup_encoding_decodes_with_optional_payloads() {
         // Frozen transport fixture: small dimensions, digest [3; 32], K16,
         // OneHot catalog Some(b"abc"), no prepared verifier, no setup-prefix
-        // commitments. Catalog validity is checked by the backend separately
+        // commitments, no additional shapes. Catalog validity is checked by the backend separately
         // from this wire-format contract.
         const BYTES: &[u8] = &[
             2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 0,
+            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 0, 0,
         ];
         let config = bincode::config::standard();
         let (setup, consumed): (AkitaVerifierSetup, _) =
@@ -452,6 +455,7 @@ mod wire_tests {
             .into(),
             prepared: None,
             setup_prefixes: None,
+            admitted_shapes: Vec::new(),
             backend_cache: Default::default(),
         };
         assert_eq!(consumed, BYTES.len());
@@ -466,18 +470,18 @@ mod wire_tests {
         )
         .is_err());
 
-        let mut prepared_bytes = BYTES[..BYTES.len() - 2].to_vec();
+        let mut prepared_bytes = BYTES[..BYTES.len() - 3].to_vec();
         prepared_bytes.extend_from_slice(&[1, 1]); // Some, OneHot
         prepared_bytes.extend_from_slice(&[4; 32]);
         prepared_bytes.extend_from_slice(&[0, 1, 1, 9, 0]); // None, Some([9]), None
-        prepared_bytes.push(0);
-        expected.prepared = Some(PreparedVerifier {
+        prepared_bytes.extend_from_slice(&[0, 0]);
+        expected.prepared = Some(Arc::new(PreparedVerifier {
             flavor: AkitaBackendFlavor::OneHot,
             row_digest: [4; 32],
             key: PreparedBytes::Detached,
             catalog: PreparedBytes::Decoded(vec![9]),
             terminal_ntt: PreparedBytes::Detached,
-        });
+        }));
         let (setup, consumed): (AkitaVerifierSetup, _) =
             bincode::serde::decode_from_slice(&prepared_bytes, config).unwrap();
         assert_eq!(consumed, prepared_bytes.len());

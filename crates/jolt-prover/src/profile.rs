@@ -1395,6 +1395,7 @@ fn prove_workload(
         .transpose()?;
     let schedule_artifacts =
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+    let validated = crate::akita::preprocessing::validate_config(&program_preprocessing, &config)?;
     let params = crate::akita::preprocessing::grouped_setup_params(
         &schedule_artifacts,
         &program_preprocessing,
@@ -1402,13 +1403,12 @@ fn prove_workload(
         false,
         false,
         &[],
-    )
-    .expect("Akita setup parameters");
+    )?;
     let shared = JoltSharedPreprocessing::new(program_preprocessing).expect("shared preprocessing");
     let setup_span = tracing::info_span!("profile_pcs_setup", protocol = PROTOCOL);
     let setup_guard = setup_span.enter();
     let setup_now = Instant::now();
-    let (pcs_setup, verifier_setup) = match budget {
+    let setup = match budget {
         Some(budget) => {
             match AkitaScheme::setup_with_matrix_byte_limit(params, budget.remaining()) {
                 Err(OpeningsError::SetupExceedsBudget { required, .. }) => {
@@ -1422,23 +1422,31 @@ fn prove_workload(
         }
         None => AkitaScheme::setup(params)?,
     };
+    let (pcs_setup, verifier_setup) = crate::akita::preprocessing::admissible_setup(
+        setup,
+        &schedule_artifacts,
+        &shared.program,
+        validated,
+        false,
+        false,
+        &[],
+    )?;
     let pcs_setup = if args.streaming.unwrap_or_default().ring_switch {
         pcs_setup.with_streamed_ring_switch()?
     } else {
         pcs_setup
     };
-    let setup_duration = setup_now.elapsed();
-    drop(setup_guard);
     let prover_preprocessing = JoltProverPreprocessing::<AkitaScheme, AkitaVc> {
         verifier: JoltVerifierPreprocessing::new(
             ProgramPreprocessing::Full(shared.program),
             verifier_setup,
             None,
-        )
-        .expect("Akita verifier preprocessing"),
+        )?,
         pcs_setup,
         committed_program: None,
     };
+    let setup_duration = setup_now.elapsed();
+    drop(setup_guard);
     let program_preprocessing = prover_preprocessing
         .program_arc()
         .expect("full program preprocessing");

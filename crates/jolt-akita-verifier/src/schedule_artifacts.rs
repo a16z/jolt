@@ -9,8 +9,9 @@ use akita_schedules::ValidatedScheduleCatalog;
 use jolt_openings::OpeningsError;
 use serde::{Deserialize, Serialize};
 use std::{
+    fmt::{Debug, Formatter, Result as FormatResult},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Runtime bytes for Jolt's base schedule families.
@@ -18,6 +19,8 @@ use std::{
 /// These bytes are ordinary input data. They are intentionally neither
 /// generated Rust nor embedded with `include_bytes!`.
 ///
+/// The bundle caches each audited catalog so that provisioning another trace
+/// shape can reuse it without decoding the artifact again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ScheduleArtifactInputs")]
 pub struct AkitaScheduleArtifacts {
@@ -25,6 +28,43 @@ pub struct AkitaScheduleArtifacts {
     dense: Vec<u8>,
     full_dense: Vec<u8>,
     one_hot: Vec<AkitaOneHotScheduleArtifact>,
+    #[serde(skip_serializing)]
+    decoded: Arc<DecodedCatalogs>,
+}
+
+/// The decoded cache has no effect on bundle equality or serialization.
+#[derive(Default)]
+struct DecodedCatalogs {
+    dense: OnceLock<TrustedScheduleCatalog<JoltDenseBounded>>,
+    full_dense: OnceLock<TrustedScheduleCatalog<JoltDenseFull>>,
+    one_hot: Vec<OnceLock<ValidatedScheduleCatalog>>,
+}
+
+impl DecodedCatalogs {
+    fn get<T: Clone>(
+        cell: &OnceLock<T>,
+        decode: impl FnOnce() -> Result<T, AkitaError>,
+    ) -> Result<T, AkitaError> {
+        if let Some(catalog) = cell.get() {
+            return Ok(catalog.clone());
+        }
+        let catalog = decode()?;
+        Ok(cell.get_or_init(|| catalog).clone())
+    }
+}
+
+impl PartialEq for DecodedCatalogs {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DecodedCatalogs {}
+
+impl Debug for DecodedCatalogs {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
+        formatter.write_str("DecodedCatalogs")
+    }
 }
 
 /// One application-supplied catalog and the trusted geometry expected at admission.
@@ -62,11 +102,16 @@ impl AkitaScheduleArtifacts {
                 }
             }
         }
+        let decoded = DecodedCatalogs {
+            one_hot: one_hot.iter().map(|_| OnceLock::new()).collect(),
+            ..DecodedCatalogs::default()
+        };
         Ok(Self {
             dense_profile,
             dense,
             full_dense,
             one_hot,
+            decoded: Arc::new(decoded),
         })
     }
 
@@ -188,28 +233,29 @@ impl AkitaScheduleArtifacts {
     pub fn bounded_dense_catalog(
         &self,
     ) -> Result<TrustedScheduleCatalog<JoltDenseBounded>, AkitaError> {
-        TrustedScheduleCatalog::<JoltDenseBounded>::from_artifact_bytes(
-            &self.dense,
-            self.dense_profile.witness_cfg(),
-        )
+        DecodedCatalogs::get(&self.decoded.dense, || {
+            TrustedScheduleCatalog::<JoltDenseBounded>::from_artifact_bytes(
+                &self.dense,
+                self.dense_profile.witness_cfg(),
+            )
+        })
     }
 
     pub fn full_dense_catalog(&self) -> Result<ValidatedScheduleCatalog, AkitaError> {
-        TrustedScheduleCatalog::<JoltDenseFull>::from_artifact_bytes(
-            &self.full_dense,
-            self.dense_profile.witness_cfg(),
-        )
-        .map(|catalog| catalog.catalog().clone())
+        self.full_dense_catalog_binding()
+            .map(|catalog| catalog.catalog().clone())
     }
 
     #[doc(hidden)]
     pub fn full_dense_catalog_binding(
         &self,
     ) -> Result<TrustedScheduleCatalog<JoltDenseFull>, AkitaError> {
-        TrustedScheduleCatalog::<JoltDenseFull>::from_artifact_bytes(
-            &self.full_dense,
-            self.dense_profile.witness_cfg(),
-        )
+        DecodedCatalogs::get(&self.decoded.full_dense, || {
+            TrustedScheduleCatalog::<JoltDenseFull>::from_artifact_bytes(
+                &self.full_dense,
+                self.dense_profile.witness_cfg(),
+            )
+        })
     }
 
     pub fn one_hot_catalog(
@@ -240,14 +286,21 @@ impl AkitaScheduleArtifacts {
                     "missing one-hot catalog for K={one_hot_k} profile {profile}"
                 ))
             })?;
-        let entry = self.one_hot.get(index).ok_or_else(|| {
+        let outside = || {
             AkitaError::InvalidSetup(
                 "catalog index is outside the normalized collection".to_owned(),
             )
-        })?;
-        with_one_hot_family!(family, |Cfg| {
-            TrustedScheduleCatalog::<Cfg>::from_artifact_bytes(&entry.bytes, profile.witness_cfg())
+        };
+        let entry = self.one_hot.get(index).ok_or_else(outside)?;
+        let cell = self.decoded.one_hot.get(index).ok_or_else(outside)?;
+        DecodedCatalogs::get(cell, || {
+            with_one_hot_family!(family, |Cfg| {
+                TrustedScheduleCatalog::<Cfg>::from_artifact_bytes(
+                    &entry.bytes,
+                    profile.witness_cfg(),
+                )
                 .map(|catalog| catalog.catalog().clone())
+            })
         })
     }
 }

@@ -9,7 +9,7 @@
 //! plan schedules.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use akita_config::{policy_of, CommitmentConfig, TrustedScheduleCatalog};
 use akita_params::{
@@ -24,6 +24,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FormatResult};
 
 use crate::configs::{AkitaChunkProfile, JoltDenseBounded, JoltDenseFull};
+use jolt_akita_verifier::adapters::{invalid_setup, ShapeSetupError};
 use jolt_akita_verifier::one_hot_family::{with_one_hot_family, OneHotFamily, AKITA_ONE_HOT_K256};
 
 const MAX_PROVISIONED_ROWS: usize = 128;
@@ -89,6 +90,17 @@ fn producer<Cfg: CommitmentConfig>(
 }
 
 pub trait GroupedSchedulePlanner {
+    /// Keep just this final group's base and planned rows. Every additional
+    /// group could require extra setup-prefix commitments in a merged key.
+    fn catalog_for_shape(
+        &self,
+        dense_catalog: &ValidatedScheduleCatalog,
+        full_dense_catalog: &ValidatedScheduleCatalog,
+        one_hot_catalog: &ValidatedScheduleCatalog,
+        one_hot_k: usize,
+        profile: AkitaChunkProfile,
+    ) -> Result<ValidatedScheduleCatalog, ShapeSetupError>;
+
     /// Provision and audit the exact grouped rows before constructing backend matrices.
     /// Used by preprocessing and the offline grouped-schedule diagnostic.
     fn extend_catalog(
@@ -102,6 +114,64 @@ pub trait GroupedSchedulePlanner {
 }
 
 impl GroupedSchedulePlanner for GroupedScheduleParams {
+    fn catalog_for_shape(
+        &self,
+        dense_catalog: &ValidatedScheduleCatalog,
+        full_dense_catalog: &ValidatedScheduleCatalog,
+        one_hot_catalog: &ValidatedScheduleCatalog,
+        one_hot_k: usize,
+        profile: AkitaChunkProfile,
+    ) -> Result<ValidatedScheduleCatalog, ShapeSetupError> {
+        let family = OneHotFamily::from_parts(one_hot_k, profile)?;
+        let missing_row = |error| ShapeSetupError::Unsupported(invalid_setup(error));
+        let _ =
+            scalar_guide(one_hot_catalog, one_hot_k, self.final_group()).map_err(missing_row)?;
+        for layout in self.mandatory_dense_layouts.iter().copied().chain(
+            [self.untrusted_physical_arity, self.trusted_physical_arity]
+                .into_iter()
+                .flatten()
+                .map(|num_vars| DenseGroupLayout::Bounded { num_vars }),
+        ) {
+            let (catalog, num_vars) = match layout {
+                DenseGroupLayout::Bounded { num_vars } => (dense_catalog, num_vars),
+                DenseGroupLayout::FullWidth { num_vars } => (full_dense_catalog, num_vars),
+            };
+            let _ = dense_group_profile(catalog, PolynomialGroupLayout::singleton(num_vars))
+                .map_err(missing_row)?;
+        }
+        let scoped = with_one_hot_family!(family, |Cfg| {
+            one_hot_catalog.validate_binding(
+                Cfg::schedule_family_name(),
+                &policy_of::<Cfg>(profile.witness_cfg()),
+                Cfg::ring_challenge_config,
+            )?;
+            let rows = one_hot_catalog
+                .rows()
+                .filter(|row| row.profiles().final_group.group == self.final_group())
+                .map(|row| (row.profiles().clone(), row.schedule().clone()))
+                .collect::<Vec<_>>();
+            ValidatedScheduleCatalog::try_new(
+                Cfg::schedule_family_name(),
+                rows,
+                one_hot_catalog.policy(),
+                Cfg::ring_challenge_config,
+            )
+        })?;
+        self.extend_catalog(
+            dense_catalog,
+            full_dense_catalog,
+            &scoped,
+            one_hot_k,
+            profile,
+        )
+        .map_err(|error| match error {
+            GroupedScheduleError::MissingRecursiveGuide { .. } => {
+                ShapeSetupError::Unsupported(invalid_setup(error))
+            }
+            GroupedScheduleError::Backend(error) => error.into(),
+        })
+    }
+
     /// Provision and audit the exact grouped rows before constructing backend matrices.
     /// Used by preprocessing and the offline grouped-schedule diagnostic.
     fn extend_catalog(
@@ -172,6 +242,64 @@ pub fn extend_catalog<Cfg: CommitmentConfig>(
         base.policy(),
         Cfg::ring_challenge_config,
     )
+}
+
+/// Merge one-hot catalogs in canonical order, including each row once.
+pub(crate) fn union_one_hot_catalogs(
+    one_hot_k: usize,
+    profile: AkitaChunkProfile,
+    catalogs: &[&[u8]],
+) -> Result<Vec<u8>, AkitaError> {
+    let family = OneHotFamily::from_parts(one_hot_k, profile)?;
+    with_one_hot_family!(family, |Cfg| {
+        let decoded = catalogs
+            .iter()
+            .map(|bytes| {
+                TrustedScheduleCatalog::<Cfg>::from_artifact_bytes(bytes, profile.witness_cfg())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let first = decoded.first().ok_or_else(|| {
+            AkitaError::InvalidSetup("a catalog union needs at least one catalog".to_owned())
+        })?;
+        let mut seen = HashSet::new();
+        let rows = decoded
+            .iter()
+            .flat_map(|catalog| catalog.catalog().rows())
+            .filter(|row| seen.insert(row.selection().row_digest))
+            .map(|row| (row.profiles().clone(), row.schedule().clone()))
+            .collect::<Vec<_>>();
+        ValidatedScheduleCatalog::try_new(
+            Cfg::schedule_family_name(),
+            rows,
+            first.catalog().policy(),
+            Cfg::ring_challenge_config,
+        )?
+        .to_artifact_bytes()
+    })
+}
+
+/// Check that the merged catalog includes every row available to the prover.
+pub(crate) fn one_hot_catalog_covers(
+    one_hot_k: usize,
+    profile: AkitaChunkProfile,
+    catalog: &[u8],
+    rows: &[u8],
+) -> Result<bool, AkitaError> {
+    let family = OneHotFamily::from_parts(one_hot_k, profile)?;
+    with_one_hot_family!(family, |Cfg| {
+        let digests = |bytes: &[u8]| {
+            TrustedScheduleCatalog::<Cfg>::from_artifact_bytes(bytes, profile.witness_cfg()).map(
+                |catalog| {
+                    catalog
+                        .catalog()
+                        .rows()
+                        .map(|row| row.selection().row_digest)
+                        .collect::<HashSet<_>>()
+                },
+            )
+        };
+        Ok(digests(rows)?.is_subset(&digests(catalog)?))
+    })
 }
 
 fn plan_row<Cfg: CommitmentConfig>(
@@ -309,6 +437,26 @@ impl AdvicePrecommitLayouts {
 pub const FIXTURE_TRUSTED_ADVICE_GROUP: PolynomialGroupLayout = PolynomialGroupLayout::new(14, 1);
 pub const FIXTURE_K16_FINAL_NUM_VARS: (usize, usize) = (22, 26);
 
+fn scalar_guide(
+    catalog: &ValidatedScheduleCatalog,
+    one_hot_k: usize,
+    final_group: PolynomialGroupLayout,
+) -> Result<&ResolvedScheduleRow, AkitaError> {
+    catalog
+        .resolve_key(&ScheduleLookupKey::single(final_group))
+        .map_err(|error| {
+            let guidance = if one_hot_k == AKITA_ONE_HOT_K256 {
+                "; shipped K=256 trace catalogs cover fixture and benchmark shapes only; use K=16 for production traces or supply a catalog containing the exact K=256 shape"
+            } else {
+                ""
+            };
+            AkitaError::InvalidSetup(format!(
+                "one-hot K={} final shape (num_vars={}, num_polys={}) is outside the admitted catalog{guidance}: {error}",
+                one_hot_k, final_group.num_vars(), final_group.num_polynomials(),
+            ))
+        })
+}
+
 fn provision_groups_for_config<Cfg: CommitmentConfig>(
     dense_catalog: &ValidatedScheduleCatalog,
     full_dense_catalog: &ValidatedScheduleCatalog,
@@ -358,19 +506,7 @@ fn provision_groups_for_config<Cfg: CommitmentConfig>(
             combinations.push(mandatory);
         }
     }
-    let main_row = one_hot_catalog
-        .resolve_key(&ScheduleLookupKey::single(final_group))
-        .map_err(|error| {
-            let guidance = if one_hot_k == AKITA_ONE_HOT_K256 {
-                "; shipped K=256 trace catalogs cover fixture and benchmark shapes only; use K=16 for production traces or supply a catalog containing the exact K=256 shape"
-            } else {
-                ""
-            };
-            AkitaError::InvalidSetup(format!(
-                "one-hot K={} final shape (num_vars={}, num_polys={}) is outside the admitted catalog{guidance}: {error}",
-                one_hot_k, final_group.num_vars(), final_group.num_polynomials(),
-            ))
-        })?;
+    let main_row = scalar_guide(one_hot_catalog.catalog(), one_hot_k, final_group)?;
     let chunking = one_hot_catalog.policy().witness_chunk;
     let profile = AkitaChunkProfile::new(chunking.num_chunks, chunking.num_activated_levels);
     if profile == AkitaChunkProfile::default()
@@ -424,8 +560,43 @@ pub fn provision_groups_for_k(
 #[expect(clippy::unwrap_used, reason = "schedule tests should fail loudly")]
 mod tests {
     use super::*;
-    use crate::AkitaScheduleArtifacts;
+    use crate::{AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams};
     use crate::{AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256};
+    use jolt_openings::OpeningsError;
+    use std::sync::Arc;
+
+    #[test]
+    fn sparse_catalog_skips_only_unsupported_candidates() {
+        let artifacts =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        let request = |arity| {
+            AkitaSetupParams::one_hot_only_grouped(
+                arity,
+                20,
+                21,
+                [0; 32],
+                AKITA_ONE_HOT_K256,
+                Some(GroupedScheduleParams::new(
+                    None,
+                    None,
+                    vec![],
+                    PolynomialGroupLayout::new(arity, 20),
+                )),
+                Arc::clone(&artifacts),
+            )
+        };
+        let candidate = AkitaScheme::candidate_verifier_setup;
+        assert!(candidate(&request(20)).unwrap().is_some());
+        assert!(candidate(&request(21)).unwrap().is_none());
+        assert!(AkitaScheme::verifier_setup_shape(&request(21)).is_err());
+
+        let mut inconsistent = request(20);
+        inconsistent.max_num_vars = 21;
+        assert!(matches!(
+            candidate(&inconsistent),
+            Err(OpeningsError::InvalidSetup(_))
+        ));
+    }
 
     #[test]
     fn provisioning_rejects_geometry_mismatch_with_and_without_advice() {
@@ -509,6 +680,59 @@ mod tests {
                 );
             }
             catalog = extended;
+        }
+    }
+
+    #[test]
+    fn merged_catalog_preserves_schedule_selections_for_each_shape() {
+        let profile = AkitaChunkProfile::new(8, 2);
+        let artifacts = AkitaScheduleArtifacts::shared_from_default_directory(profile);
+        let dense = artifacts.dense_catalog().unwrap();
+        let full_dense = artifacts.full_dense_catalog().unwrap();
+        let base = artifacts
+            .one_hot_catalog_for_profile(AKITA_ONE_HOT_K16, profile)
+            .unwrap();
+        let resolves_same = |catalog: &ValidatedScheduleCatalog, row: &ResolvedScheduleRow| {
+            let key = ScheduleLookupKey {
+                root_accumulated_setup_prefix_len: row.schedule().root_accumulated_setup_prefix_len,
+                final_group: row.profiles().final_group.group,
+                precommitteds: row.profiles().precommitteds.clone(),
+            };
+            catalog.resolve_key(&key).unwrap().selection() == row.selection()
+        };
+        let extended = [20, 22].map(|arity| {
+            let params = GroupedScheduleParams::new(
+                None,
+                Some(14),
+                Vec::new(),
+                PolynomialGroupLayout::singleton(arity),
+            );
+            let extended = params
+                .catalog_for_shape(&dense, &full_dense, &base, AKITA_ONE_HOT_K16, profile)
+                .unwrap();
+            assert!(extended
+                .rows()
+                .all(|row| row.profiles().final_group.group == params.final_group()));
+            for row in base
+                .rows()
+                .filter(|row| row.profiles().final_group.group == params.final_group())
+            {
+                assert!(resolves_same(&extended, row));
+            }
+            extended
+        });
+        let bytes = extended
+            .iter()
+            .map(|catalog| catalog.to_artifact_bytes().unwrap())
+            .collect::<Vec<_>>();
+        let union = union_one_hot_catalogs(
+            AKITA_ONE_HOT_K16,
+            profile,
+            &bytes.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        for catalog in &bytes {
+            assert!(one_hot_catalog_covers(AKITA_ONE_HOT_K16, profile, &union, catalog).unwrap());
         }
     }
 

@@ -913,9 +913,10 @@ mod matrix {
         use super::Field;
         use crate::support::field_inline::akita::ProveOutput;
         use crate::support::{field_inline, GuestCase};
-        use jolt_akita::AkitaChunkProfile;
+        use jolt_akita::{AkitaChunkProfile, AkitaScheduleArtifacts};
         use jolt_field::Ring;
-        use jolt_prover::JoltBackend;
+        use jolt_prover::akita::preprocessing::preprocess_committed_with_advice;
+        use jolt_prover::{JoltBackend, ProverConfig};
         use jolt_verifier::proof::JoltProofClaims;
         use serde::{de::DeserializeOwned, Serialize};
 
@@ -986,6 +987,43 @@ mod matrix {
                 &claims.stage6a.bytecode_read_raf.val_stages[6..],
                 &[Field::from_u64(0); 2]
             );
+        }
+
+        #[test]
+        fn committed_field_ops_key_is_stable_across_trace_lengths_with_advice() {
+            let guest = GuestCase {
+                untrusted_advice: vec![7],
+                trusted_advice: vec![11],
+                ..field_inline::field_ops()
+            };
+            let program = crate::support::prepare(&guest).preprocessing;
+            let words = jolt_program::preprocess::compute_min_ram_k(
+                program.ram.min_bytecode_address,
+                program.ram.bytecode_words.len(),
+                &program.memory_layout,
+            )
+            .expect("program RAM domain");
+            let artifacts =
+                AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+            let key = |trace_length| {
+                let shape = ProverConfig::from_padded_dimensions::<Field>(
+                    trace_length,
+                    words,
+                    program.max_padded_trace_length,
+                )
+                .expect("padded trace");
+                let setup = preprocess_committed_with_advice(
+                    &artifacts,
+                    program.clone(),
+                    &shape,
+                    true,
+                    true,
+                )
+                .expect("committed field-ops preprocessing");
+                bincode::serde::encode_to_vec(&setup.verifier, bincode::config::standard())
+                    .expect("encode committed verifier key")
+            };
+            assert_eq!(key(1 << 12), key(1 << 15));
         }
 
         #[test]

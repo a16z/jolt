@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use crate::configs::JoltDenseFull;
 use crate::deferred::InheritedSetupClaims;
+use crate::verifier_resources::ExpandedPrefixSource;
 use crate::AkitaScheduleArtifacts;
 use akita_config::{CommitmentConfig, SetupRequirements};
 use akita_params::SetupMatrixCapacity;
@@ -168,6 +169,88 @@ impl AkitaProverSetup {
 
     pub fn max_num_vars(&self) -> usize {
         self.verifier.max_num_vars
+    }
+
+    /// Preprocessing: merge `setups`, verifier setups for other shapes, into
+    /// one verifier setup admitting all of them, and bind this prover to it
+    /// ([`Self::adopt_verifier_setup`]). The merged setup stores one catalog and
+    /// the setup-prefix commitments every shape needs; those no input stores
+    /// are computed from this prover's expanded setup matrix where it holds
+    /// them, instead of from the public seed. All of `setups` must share their
+    /// dense catalog and one-hot family.
+    pub fn merge_and_adopt_verifier_setups(
+        &mut self,
+        setups: &[AkitaVerifierSetup],
+    ) -> Result<AkitaVerifierSetup, OpeningsError> {
+        let expanded = [
+            (&self.backend_prover_setup, &self.cpu_backend),
+            (
+                &self.one_hot_backend_prover_setup,
+                &self.one_hot_cpu_backend,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(setup, backend)| {
+            Some(ExpandedPrefixSource {
+                backend: backend.as_deref()?,
+                field_elements: setup
+                    .as_ref()?
+                    .expanded
+                    .shared_matrix()
+                    .num_field_elements(),
+            })
+        })
+        .max_by_key(|source| source.field_elements);
+        let merged = crate::verifier_setup::merge_verifier_setups(setups, expanded)?;
+        self.adopt_verifier_setup(&merged)?;
+        Ok(merged)
+    }
+
+    /// Use the merged verifier setup after checking that it admits this
+    /// prover's shape and contains all its schedule rows.
+    pub fn adopt_verifier_setup(
+        &mut self,
+        verifier: &AkitaVerifierSetup,
+    ) -> Result<(), OpeningsError> {
+        let own = &self.verifier;
+        let view = verifier
+            .for_shape(
+                own.max_num_vars,
+                own.max_num_polys_per_commitment_group,
+                own.default_layout_digest,
+            )
+            .filter(|view| {
+                view.shape() == own.shape()
+                    && view.one_hot_k == own.one_hot_k
+                    && view.akita_chunk_profile() == own.akita_chunk_profile()
+                    && view.schedule_artifacts.dense() == own.schedule_artifacts.dense()
+            })
+            .ok_or_else(|| {
+                invalid_setup("the verifier setup does not admit this prover's shape")
+            })?;
+        // The prover selects rows from its own catalog; the verifier must
+        // resolve every one of them.
+        let covered = match (own.one_hot_artifact()?, view.one_hot_artifact()?) {
+            (None, None) => true,
+            (Some(rows), Some(catalog)) => {
+                rows == catalog
+                    || crate::schedule_registry::one_hot_catalog_covers(
+                        own.one_hot_k,
+                        own.akita_chunk_profile(),
+                        catalog,
+                        rows,
+                    )
+                    .map_err(invalid_setup)?
+            }
+            _ => false,
+        };
+        if !covered {
+            return Err(invalid_setup(
+                "the verifier setup's catalog does not hold this prover's schedule rows",
+            ));
+        }
+        self.verifier = view;
+        Ok(())
     }
 
     pub fn max_num_polys_per_commitment_group(&self) -> usize {

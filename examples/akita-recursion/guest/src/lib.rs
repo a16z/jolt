@@ -1,6 +1,6 @@
 #![cfg(feature = "guest")]
 
-use jolt_akita_recursion::{decode_exact, AnswerTape, ProofPair, ReplayEvent};
+use jolt_akita_recursion::{decode_exact, AnswerTape, PreprocessingWire, ProofPair, ReplayEvent};
 use jolt_akita_verifier::deferred::SetupMode;
 use jolt_akita_verifier::AkitaField;
 use jolt_akita_verifier::TrustedBytes;
@@ -26,7 +26,7 @@ fn observe(event: ReplayEvent) {
 )]
 fn execute(bytes: &[u8], mode: SetupMode) -> Vec<u8> {
     jolt::start_cycle_tracking("decode_pair");
-    let pair: ProofPair = decode_exact(bytes).expect("proof pair");
+    let pair: ProofPair<PreprocessingWire> = decode_exact(bytes).expect("proof pair");
     jolt::end_cycle_tracking("decode_pair");
     jolt::start_cycle_tracking("verify_pair");
     jolt::start_cycle_tracking("install_prepared_setup");
@@ -37,9 +37,8 @@ fn execute(bytes: &[u8], mode: SetupMode) -> Vec<u8> {
     // SAFETY: both payloads are exported by the native seed-derived setup and
     // embedded by build.rs, so canonical field words are fixed by this image.
     let (key, terminal) = unsafe { (TrustedBytes::new(&KEY.0), TrustedBytes::new(&TERMINAL.0)) };
-    pair.preprocessing
-        .pcs_setup
-        .install_recursion_material(&pair.inner[0].proof.joint_opening_proof, key, terminal)
+    let pair = pair
+        .with_embedded_verifier(key, terminal)
         .expect("install program-bound verifier material");
     jolt::end_cycle_tracking("install_prepared_setup");
     let statement = {

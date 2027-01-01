@@ -547,6 +547,14 @@ impl VerifierCommitmentScheme for AkitaScheme {
 
     const INSTANCE_TAG: &'static [u8] = AkitaVerifierScheme::INSTANCE_TAG;
 
+    fn prepare_verifier_setup(setup: &Self::VerifierSetup) -> Result<(), OpeningsError> {
+        AkitaVerifierScheme::prepare_verifier_setup(setup)
+    }
+
+    fn check_verifier_setup_prepared(setup: &Self::VerifierSetup) -> Result<(), OpeningsError> {
+        AkitaVerifierScheme::check_verifier_setup_prepared(setup)
+    }
+
     fn verify(
         commitment: &Self::Output,
         point: &[Self::Field],
@@ -1015,6 +1023,10 @@ mod tests {
                 // Transport drops the honest setup's primed backend caches.
                 let bytes = serde_json::to_vec(&tampered).unwrap();
                 let transported: AkitaVerifierSetup = serde_json::from_slice(&bytes).unwrap();
+                assert!(matches!(
+                    transported.prepare(),
+                    Err(OpeningsError::InvalidSetup(_))
+                ));
                 let mut transcript = prover_transcript::<Blake2b512>(
                     &jolt_transcript::protocol_tag(b"akita-one-hot-k"),
                     b"",
@@ -1073,11 +1085,9 @@ mod tests {
         }
     }
 
-    /// A serde roundtrip drops the primed key cache; the transported setup
-    /// re-derives a verifier-sized backend key from its shape. Proofs verified
-    /// through such keys are covered in `verifier_resources::tests`.
+    // See `verifier_resources_tests.rs` for proof verification after transport.
     #[test]
-    fn serde_transported_setup_rederives_the_backend_key() {
+    fn serde_transported_setup_prepares_its_backend_key_at_load() {
         let artifacts =
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
         let (_, verifier_setup) =
@@ -1093,9 +1103,13 @@ mod tests {
         assert_eq!(consumed, binary.len());
         assert_eq!(binary_transport, verifier_setup);
         assert!(
-            transported.dense_verifier().is_ok(),
-            "shape-only setup re-derives its backend key"
+            transported.dense_verifier().is_err(),
+            "verification must not derive an unprepared backend key"
         );
+        assert!(AkitaScheme::check_verifier_setup_prepared(&transported).is_err());
+        transported.prepare().unwrap();
+        assert!(transported.dense_verifier().is_ok());
+        assert!(AkitaScheme::check_verifier_setup_prepared(&transported).is_ok());
     }
 
     #[test]

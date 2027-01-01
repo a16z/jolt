@@ -1,7 +1,7 @@
 #![cfg(feature = "guest")]
 use jolt::UntrustedAdvice;
 use jolt_akita_external::pair_api::{AnswerTape, ReplayEvent};
-use jolt_akita_external::{decode_exact, PairAdvice};
+use jolt_akita_external::{decode_exact, pair_api::ProofPair, PairAdvice};
 use jolt_akita_verifier::deferred::SetupMode;
 use jolt_akita_verifier::{AkitaField, TrustedBytes};
 include!(concat!(env!("OUT_DIR"), "/material.rs"));
@@ -29,7 +29,7 @@ fn verify_advice(bytes: UntrustedAdvice<Vec<u8>>) -> Vec<u8> {
     jolt::start_cycle_tracking("decode_pair");
     let advice: PairAdvice = decode_exact(&bytes).expect("pair advice");
     let verifier = decode_exact(&VERIFIER.0).expect("fixed inner verifier");
-    let pair = jolt_akita_external::pair_api::ProofPair {
+    let pair = ProofPair {
         preprocessing: verifier,
         inner: advice.inner,
         setup_field_len: advice.output_setup_fields,
@@ -40,9 +40,8 @@ fn verify_advice(bytes: UntrustedAdvice<Vec<u8>>) -> Vec<u8> {
     jolt::start_cycle_tracking("install_prepared_setup");
     // SAFETY: canonical seed-derived material and the verifier are bound by this committed guest.
     let (key, terminal) = unsafe { (TrustedBytes::new(&KEY.0), TrustedBytes::new(&TERMINAL.0)) };
-    pair.preprocessing
-        .pcs_setup
-        .install_recursion_material(&pair.inner[0].proof.joint_opening_proof, key, terminal)
+    let pair = pair
+        .with_embedded_verifier(key, terminal)
         .expect("inner material");
     jolt::end_cycle_tracking("install_prepared_setup");
     let mut answers = AnswerTape(pair.answers.iter());

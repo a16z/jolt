@@ -5,7 +5,8 @@
 //!
 //! `AkitaVerifierSetup` now encodes catalog and prepared payloads as optional
 //! byte strings and includes an optional prepared-verifier record and the
-//! setup-prefix commitments its catalogs require. This breaks
+//! setup-prefix commitments its catalogs require, followed by the admitted
+//! trace shapes. This breaks
 //! older bincode setup encodings, including the legacy single-profile encoding
 //! and enclosing verifier preprocessing. Serde defaults do not make positional
 //! bincode structs backward compatible. Discard saved setups/preprocessing,

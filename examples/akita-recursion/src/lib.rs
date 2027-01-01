@@ -5,10 +5,11 @@ use common::jolt_device::JoltDevice;
 use jolt_akita_verifier::deferred::{SetupClaimAccumulator, SetupClaimAdvice, SetupMode};
 use jolt_akita_verifier::{
     AkitaError, AkitaField, AkitaVerificationContext, AkitaVerifierScheme, AkitaVerifierTranscript,
+    TrustedBytes,
 };
 use jolt_crypto::NoVectorCommitment;
 use jolt_verifier::verifier::verify_with_context;
-use jolt_verifier::{JoltProof, JoltVerifierPreprocessing};
+use jolt_verifier::{JoltProof, JoltVerifierPreprocessing, VerifierPreprocessingWire};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::slice::Iter;
 
@@ -23,11 +24,45 @@ pub struct InnerProof {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct ProofPair {
-    pub preprocessing: Preprocessing,
+pub struct ProofPair<P = Preprocessing> {
+    pub preprocessing: P,
     pub inner: [InnerProof; 2],
     pub setup_field_len: usize,
     pub answers: Vec<AkitaField>,
+}
+
+pub type PreprocessingWire = VerifierPreprocessingWire<AkitaVerifierScheme, Vc>;
+
+/// Install the image's authenticated key before converting the wire record.
+/// Ordinary preprocessing deserialization would derive a matrix in the guest
+/// and occupy the same backend cache slot.
+pub fn load_embedded_verifier(
+    wire: PreprocessingWire,
+    proof: &Proof,
+    key: TrustedBytes,
+    terminal: TrustedBytes,
+) -> Result<Preprocessing, String> {
+    wire.pcs_setup
+        .install_recursion_material(&proof.joint_opening_proof, key, terminal)
+        .map_err(|error| error.to_string())?;
+    Preprocessing::try_from(wire).map_err(|error| error.to_string())
+}
+
+impl ProofPair<PreprocessingWire> {
+    pub fn with_embedded_verifier(
+        self,
+        key: TrustedBytes,
+        terminal: TrustedBytes,
+    ) -> Result<ProofPair, String> {
+        let preprocessing =
+            load_embedded_verifier(self.preprocessing, &self.inner[0].proof, key, terminal)?;
+        Ok(ProofPair {
+            preprocessing,
+            inner: self.inner,
+            setup_field_len: self.setup_field_len,
+            answers: self.answers,
+        })
+    }
 }
 
 pub enum ReplayEvent {
