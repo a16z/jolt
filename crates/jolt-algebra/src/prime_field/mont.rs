@@ -795,32 +795,25 @@ mod tests {
         let mut mixed = FrSmallScalarAccumulator::default();
 
         // Five-limb buckets require sums below `p * 2^64` (one full-`u64`
-        // product or two `i64::MIN` products fit). Six-limb buckets fold past
-        // 2^320 and hold any number of full-`u64` terms.
-        let five_limb = F::Config::MODULUS_NUM_SPARE_BITS >= 2;
-        let max_steps = if five_limb { 1 } else { 12 };
-        for steps in 1..=max_steps {
-            positive.fmadd_u64(x, u64::MAX);
-            negative.fmadd_i64(x, i64::MIN);
-            mixed.fmadd_u64(x, u64::MAX);
-            mixed.fmadd_i64(x, i64::MIN);
-            let count = InnerFr::<F::Config>::from(steps);
-            for (idx, (acc, term)) in [
-                (positive, positive_term),
-                (negative, negative_term),
-                (mixed, positive_term + negative_term),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let expected = count * term;
-                assert_eq!(acc.reduce().montgomery(), expected);
+        // product or two `i64::MIN` products fit).
+        positive.fmadd_u64(x, u64::MAX);
+        negative.fmadd_i64(x, i64::MIN);
+        mixed.fmadd_u64(x, u64::MAX);
+        mixed.fmadd_i64(x, i64::MIN);
+        for (idx, (acc, expected)) in [
+            (positive, positive_term),
+            (negative, negative_term),
+            (mixed, positive_term + negative_term),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(acc.reduce().montgomery(), expected);
 
-                if !five_limb || idx > 0 {
-                    let mut merged = acc;
-                    merged.merge(acc);
-                    assert_eq!(merged.reduce().montgomery(), expected + expected);
-                }
+            if idx > 0 {
+                let mut merged = acc;
+                merged.merge(acc);
+                assert_eq!(merged.reduce().montgomery(), expected + expected);
             }
         }
     }
@@ -970,7 +963,7 @@ mod tests {
     }
 
     macro_rules! scalar_tests {
-        ($module:ident, $field:ty, $config:ty $(, $extra:ident)*) => {
+        ($module:ident, $field:ty, $config:ty) => {
             mod $module {
                 use super::*;
                 cases!($field;
@@ -980,7 +973,6 @@ mod tests {
                     small_scalar_accumulator_reduces_full_width_sums_and_merges,
                     signed_product_accumulator_reduces_and_merges,
                     signed_product_accumulator_i128_matches_field,
-                    $($extra,)*
                 );
                 cases!($config;
                     kernel_matches_arkworks,

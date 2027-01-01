@@ -94,17 +94,13 @@ jobs:
             read -r sha baseline <<< "$leg"
             echo "::group::$baseline @ $sha"
             git checkout --quiet "$sha"
-            # A base that predates the jolt-field -> jolt-algebra rename has
-            # only the old crate.
-            field=jolt-algebra
-            [[ -d crates/jolt-algebra ]] || field=jolt-field
-            features=$field/solinas,$field/asm
+            features=jolt-algebra/solinas,jolt-algebra/asm
             # `--bench '*'` rejects a bench whose required feature is off, so
             # enable each optional bench feature only when the checked-out leg's
             # manifest declares it (covering both older bases that predate a
             # feature and bases that still declare a feature a PR removes).
-            if grep -q '^binary = ' "crates/$field/Cargo.toml"; then
-              features+=,$field/binary
+            if grep -q '^binary = ' crates/jolt-algebra/Cargo.toml; then
+              features+=,jolt-algebra/binary
             fi
             if grep -q '^transcript-blake2b = ' crates/jolt-transcript/Cargo.toml; then
               features+=,jolt-transcript/transcript-blake2b,jolt-transcript/transcript-keccak
@@ -112,7 +108,7 @@ jobs:
             bench=(
               cargo bench
               -p jolt-crypto
-              -p "$field"
+              -p jolt-algebra
               -p jolt-poly
               -p jolt-transcript
               --features "$features"

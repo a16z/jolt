@@ -17,15 +17,24 @@
 > `indexing_slicing` and `#![forbid(unsafe_code)]`. The closure is now **20 crates**, and
 > **15** of them carry `#![forbid(unsafe_code)]`.
 
-> **Addendum (2027-01-01):** #2677 removed `jolt-hyperkzg` from the workspace again.
-> Because `jolt-hyperkzg` carried `#![forbid(unsafe_code)]`, removing it lowers both
-> 2026-10-06 counts by one, to **19 crates**, **14** of which forbid unsafe code. These
-> counts leave out crates added since 2026-10-06, such as `jolt-akita-verifier`, which
-> #2570 split out of `jolt-akita`.
-
 > **Addendum:** `jolt-akita-verifier` carries the same crate-root lint set as
 > `jolt-akita`. CI checks its normal dependency graph with and without default
 > features to keep prover code and entropy out of the verifier crate.
+
+> **Addendum (2027-01-01):** Counted from crate-root attributes, the closure is now
+> **21 crates**, and **16** of them carry `#![forbid(unsafe_code)]`. Since 2026-10-06,
+> #2279 renamed `jolt-field` to `jolt-algebra`, #2400 split `jolt-claim-expr` out of
+> `jolt-claims`, #2570 split `jolt-akita-verifier` out of `jolt-akita`, and #2677 removed
+> `jolt-hyperkzg`. `jolt-field` is now a re-export shim of `jolt-algebra` that carries only
+> `#![forbid(unsafe_code)]` and is not counted. The 21 crates are `common`, `jolt-akita`,
+> `jolt-akita-verifier`, `jolt-algebra`, `jolt-claim-expr`, `jolt-claims`,
+> `jolt-claims-derive`, `jolt-crypto`, `jolt-dory`, `jolt-lookup-tables`, `jolt-openings`,
+> `jolt-poly`, `jolt-program`, `jolt-r1cs`, `jolt-riscv`, `jolt-spartan-verifier`,
+> `jolt-sumcheck`, `jolt-transcript`, `jolt-verifier`, `jolt-verifier-derive`, and
+> `jolt-zk`. The five without `#![forbid(unsafe_code)]` deny `unsafe_op_in_unsafe_fn`:
+> `jolt-algebra`, `jolt-crypto`, `jolt-dory`, `jolt-lookup-tables`, and `jolt-poly`. Like
+> `jolt-claims` and the two proc-macro crates, `jolt-claim-expr` omits
+> `wildcard_enum_match_arm`.
 
 ## Summary
 

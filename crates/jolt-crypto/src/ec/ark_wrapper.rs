@@ -896,9 +896,9 @@ macro_rules! impl_jolt_group_wrapper {
             ) -> Result<Self, D::Error> {
                 use ::ark_serialize::CanonicalSerialize;
                 let buf = <Vec<u8>>::deserialize(deserializer)?;
-                // Exact-size gate (as for GT): `decode` stops after one point
-                // and would silently accept trailing bytes, giving one group
-                // element many wire encodings.
+                // Exact-size gate (as for GT): `deserialize_compressed` stops
+                // after one point and would silently accept trailing bytes,
+                // giving one group element many wire encodings.
                 let expected_len = <$projective>::default().compressed_size();
                 if buf.len() != expected_len {
                     return Err(::serde::de::Error::custom(format!(
@@ -976,65 +976,18 @@ macro_rules! impl_jolt_group_wrapper {
 /// Generates a `#[repr(transparent)]` wrapper over an arkworks Fq12 target group type
 /// with additive `JoltGroup` notation, multiplicative `Mul`/`MulAssign` aliases,
 /// cyclotomic exponentiation fast paths, and r-torsion subgroup validation on decode.
-///
-/// `CanonicalSerialize` is always implemented. `ark_deserialize = true` also
-/// implements `CanonicalDeserialize`/`Valid`, and `into_inner = true` adds an
-/// inherent `into_inner`; BN254 passes `false` to both to keep its public API
-/// unchanged.
 macro_rules! impl_jolt_gt_wrapper {
-    (@into_inner false, $wrapper:ident, $fq12:ty) => {};
-    (@into_inner true, $wrapper:ident, $fq12:ty) => {
-        impl $wrapper {
-            #[inline(always)]
-            pub fn into_inner(self) -> $fq12 {
-                self.0
-            }
-        }
-    };
-    (@ark_deserialize false, $wrapper:ident, $fq12:ty) => {};
-    (@ark_deserialize true, $wrapper:ident, $fq12:ty) => {
-        impl ::ark_serialize::Valid for $wrapper {
-            fn check(&self) -> Result<(), ::ark_serialize::SerializationError> {
-                Self::validate_inner(self.0)
-                    .map(|_| ())
-                    .map_err(|_| ::ark_serialize::SerializationError::InvalidData)
-            }
-        }
-
-        impl ::ark_serialize::CanonicalDeserialize for $wrapper {
-            fn deserialize_with_mode<R: ::ark_serialize::Read>(
-                reader: R,
-                compress: ::ark_serialize::Compress,
-                validate: ::ark_serialize::Validate,
-            ) -> Result<Self, ::ark_serialize::SerializationError> {
-                let inner =
-                    <$fq12 as ::ark_serialize::CanonicalDeserialize>::deserialize_with_mode(
-                        reader, compress, validate,
-                    )?;
-                // Validated under every `Validate` mode: an unchecked zero would
-                // make `Neg`/`Sub` panic, and a non-r-torsion element would break
-                // the cyclotomic exponentiation in `scalar_mul`/`msm`.
-                let inner = Self::validate_inner(inner)
-                    .map_err(|_| ::ark_serialize::SerializationError::InvalidData)?;
-                Ok(Self(inner))
-            }
-        }
-    };
     (
         $wrapper:ident,
         $fq12:ty,
         $ark_fr:ty,
         $jolt_fr:ty,
-        ark_deserialize = $ark_deserialize:tt,
-        into_inner = $into_inner:tt,
         $doc:literal
     ) => {
         #[doc = $doc]
         #[derive(Clone, Copy, Eq, PartialEq)]
         #[repr(transparent)]
         pub struct $wrapper(pub(crate) $fq12);
-
-        $crate::ec::ark_wrapper::impl_jolt_gt_wrapper!(@into_inner $into_inner, $wrapper, $fq12);
 
         impl $wrapper {
             fn encode_with_mode(
@@ -1105,8 +1058,6 @@ macro_rules! impl_jolt_gt_wrapper {
                 self.0.serialized_size(compress)
             }
         }
-
-        $crate::ec::ark_wrapper::impl_jolt_gt_wrapper!(@ark_deserialize $ark_deserialize, $wrapper, $fq12);
 
         // GT's additive notation maps to Fq12 multiplication by design.
         #[expect(clippy::suspicious_arithmetic_impl, clippy::suspicious_op_assign_impl)]
@@ -1245,7 +1196,8 @@ macro_rules! impl_jolt_gt_wrapper {
 
         impl ::serde::Serialize for $wrapper {
             fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let buf = self.encode_with_mode(::ark_serialize::Compress::Yes)
+                let buf = self
+                    .encode_with_mode(::ark_serialize::Compress::Yes)
                     .map_err(::serde::ser::Error::custom)?;
                 serializer.serialize_bytes(&buf)
             }
