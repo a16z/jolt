@@ -275,5 +275,10 @@ fn no_commitment_is_never_decoded() {
     let (empty, consumed): (Vec<NoCommitment>, _) =
         bincode::serde::decode_from_slice(&[0], config).expect("empty sequence");
     assert_eq!((empty, consumed), (Vec::new(), 1));
-    assert!(bincode::serde::decode_from_slice::<Vec<NoCommitment>, _>(&[3], config).is_err());
+    for count in [3u64, u64::MAX] {
+        let encoded = bincode::serde::encode_to_vec(count, config).expect("encode count");
+        assert!(
+            bincode::serde::decode_from_slice::<Vec<NoCommitment>, _>(&encoded, config).is_err()
+        );
+    }
 }

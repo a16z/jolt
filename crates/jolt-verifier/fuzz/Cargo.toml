@@ -64,12 +64,12 @@ weekly-seconds = 900
 
 [features]
 zk = ["jolt-verifier/zk"]
-akita = ["jolt-verifier/akita", "dep:jolt-akita"]
+akita = ["jolt-verifier/akita", "dep:jolt-akita-verifier"]
 
 [dependencies]
 libfuzzer-sys = "0.4"
 jolt-verifier = { path = "..", features = ["fuzzing"] }
-jolt-akita = { path = "../../jolt-akita", optional = true }
+jolt-akita-verifier = { path = "../../jolt-akita-verifier", optional = true }
 jolt-claims = { path = "../../jolt-claims" }
 jolt-crypto = { path = "../../jolt-crypto" }
 jolt-dory = { path = "../../jolt-dory" }

@@ -426,19 +426,20 @@ mod wire_tests {
     use bincode::error::DecodeError;
     use serde::de::DeserializeOwned;
 
+    // Frozen transport fixture: small dimensions, digest [3; 32], K16,
+    // OneHot catalog Some(b"abc"), no prepared verifier, no setup-prefix
+    // commitments. Catalog validity is checked by the backend separately
+    // from this wire-format contract.
+    const FROZEN_SETUP_BYTES: &[u8] = &[
+        2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 0,
+    ];
+
     #[test]
     fn current_setup_encoding_decodes_with_optional_payloads() {
-        // Frozen transport fixture: small dimensions, digest [3; 32], K16,
-        // OneHot catalog Some(b"abc"), no prepared verifier, no setup-prefix
-        // commitments. Catalog validity is checked by the backend separately
-        // from this wire-format contract.
-        const BYTES: &[u8] = &[
-            2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 0,
-        ];
         let config = bincode::config::standard();
         let (setup, consumed): (AkitaVerifierSetup, _) =
-            bincode::serde::decode_from_slice(BYTES, config).unwrap();
+            bincode::serde::decode_from_slice(FROZEN_SETUP_BYTES, config).unwrap();
         let mut expected = AkitaVerifierSetup {
             max_num_vars: 2,
             max_num_polys_per_commitment_group: 1,
@@ -454,19 +455,19 @@ mod wire_tests {
             setup_prefixes: None,
             backend_cache: Default::default(),
         };
-        assert_eq!(consumed, BYTES.len());
+        assert_eq!(consumed, FROZEN_SETUP_BYTES.len());
         assert_eq!(setup, expected);
         assert_eq!(
             bincode::serde::encode_to_vec(&setup, config).unwrap(),
-            BYTES
+            FROZEN_SETUP_BYTES
         );
         assert!(bincode::serde::decode_from_slice::<AkitaVerifierSetup, _>(
-            &BYTES[..BYTES.len() - 1],
+            &FROZEN_SETUP_BYTES[..FROZEN_SETUP_BYTES.len() - 1],
             config
         )
         .is_err());
 
-        let mut prepared_bytes = BYTES[..BYTES.len() - 2].to_vec();
+        let mut prepared_bytes = FROZEN_SETUP_BYTES[..FROZEN_SETUP_BYTES.len() - 2].to_vec();
         prepared_bytes.extend_from_slice(&[1, 1]); // Some, OneHot
         prepared_bytes.extend_from_slice(&[4; 32]);
         prepared_bytes.extend_from_slice(&[0, 1, 1, 9, 0]); // None, Some([9]), None
@@ -512,9 +513,8 @@ mod wire_tests {
         // The `Some` tag.
         rejects::<PreparedBytes>(&[1]);
         // Valid AkitaVerifierSetup prefix with `setup_prefixes: Some(...)`.
-        rejects::<AkitaVerifierSetup>(&[
-            2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 1,
-        ]);
+        let mut setup_with_prefixes = FROZEN_SETUP_BYTES[..FROZEN_SETUP_BYTES.len() - 1].to_vec();
+        setup_with_prefixes.push(1);
+        rejects::<AkitaVerifierSetup>(&setup_with_prefixes);
     }
 }
