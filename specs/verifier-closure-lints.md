@@ -17,6 +17,12 @@
 > `indexing_slicing` and `#![forbid(unsafe_code)]`. The closure is now **20 crates**, and
 > **15** of them carry `#![forbid(unsafe_code)]`.
 
+> **Addendum (2027-01-01):** #2677 removed `jolt-hyperkzg` from the workspace again.
+> Because `jolt-hyperkzg` carried `#![forbid(unsafe_code)]`, removing it lowers both
+> 2026-10-06 counts by one, to **19 crates**, **14** of which forbid unsafe code. These
+> counts leave out crates added since 2026-10-06, such as `jolt-akita-verifier`, which
+> #2570 split out of `jolt-akita`.
+
 > **Addendum:** `jolt-akita-verifier` carries the same crate-root lint set as
 > `jolt-akita`. CI checks its normal dependency graph with and without default
 > features to keep prover code and entropy out of the verifier crate.

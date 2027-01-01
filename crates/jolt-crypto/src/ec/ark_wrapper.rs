@@ -724,68 +724,18 @@ where
 /// with all operator impls, serde, `Encoding`, `JoltGroup`,
 /// compile-time size assertions, and a safe `into_inner` accessor.
 ///
-/// `$jolt_fr` is the jolt-field scalar field of the curve. `check_on_curve`
-/// adds an explicit `is_on_curve()` check to every decode path, for curves
-/// whose arkworks decoder skips the curve equation. `ark_serialize = true`
-/// also implements `CanonicalSerialize`/`CanonicalDeserialize`/`Valid`; BN254
-/// passes `false` to keep its public trait set unchanged. `scalar_mul` is a
+/// `$jolt_fr` is the jolt-field scalar field of the curve. `scalar_mul` is a
 /// `fn(&$projective, $ark_fr) -> $projective`.
 ///
 /// Paths are fully qualified so the macro does not inject `use` items into the caller's
 /// module scope.
 macro_rules! impl_jolt_group_wrapper {
-    (@ark_serialize false, $wrapper:ident, $projective:ty, $affine:ty) => {};
-    (@ark_serialize true, $wrapper:ident, $projective:ty, $affine:ty) => {
-        impl ::ark_serialize::CanonicalSerialize for $wrapper {
-            fn serialize_with_mode<W: ::ark_serialize::Write>(
-                &self,
-                writer: W,
-                compress: ::ark_serialize::Compress,
-            ) -> Result<(), ::ark_serialize::SerializationError> {
-                self.0.serialize_with_mode(writer, compress)
-            }
-
-            fn serialized_size(&self, compress: ::ark_serialize::Compress) -> usize {
-                self.0.serialized_size(compress)
-            }
-        }
-
-        impl ::ark_serialize::Valid for $wrapper {
-            fn check(&self) -> Result<(), ::ark_serialize::SerializationError> {
-                // `Valid for short_weierstrass::Affine` checks the curve
-                // equation before subgroup membership.
-                <$affine as ::ark_serialize::Valid>::check(
-                    &<$projective as ::ark_ec::CurveGroup>::into_affine(self.0),
-                )
-            }
-        }
-
-        /// `Validate::Yes` checks the curve equation and prime-order subgroup
-        /// membership. `Validate::No` (`deserialize_compressed_unchecked`,
-        /// `deserialize_uncompressed_unchecked`) still checks the curve
-        /// equation but not subgroup membership, so the caller must trust the
-        /// source or call `Valid::check` before any group arithmetic:
-        /// `scalar_mul` (GLV/GLS), `msm` (Straus and bucket MSMs) and every
-        /// other routine assume an order-r point and give inconsistent results
-        /// off the subgroup.
-        impl ::ark_serialize::CanonicalDeserialize for $wrapper {
-            fn deserialize_with_mode<R: ::ark_serialize::Read>(
-                reader: R,
-                compress: ::ark_serialize::Compress,
-                validate: ::ark_serialize::Validate,
-            ) -> Result<Self, ::ark_serialize::SerializationError> {
-                Self::decode(reader, compress, validate)
-            }
-        }
-    };
     (
         $wrapper:ident,
         $projective:ty,
         $affine:ty,
         $ark_fr:ty,
         $jolt_fr:ty,
-        check_on_curve = $check_on_curve:literal,
-        ark_serialize = $ark_serialize:tt,
         scalar_mul = $scalar_mul:path,
         $doc:literal
     ) => {
@@ -800,8 +750,6 @@ macro_rules! impl_jolt_group_wrapper {
             assert!(::std::mem::size_of::<$wrapper>() == ::std::mem::size_of::<$projective>());
 
         impl $wrapper {
-            const CHECK_ON_CURVE: bool = $check_on_curve;
-
             #[inline(always)]
             pub fn into_inner(self) -> $projective {
                 self.0
@@ -836,30 +784,6 @@ macro_rules! impl_jolt_group_wrapper {
                 Ok(buf)
             }
 
-            fn decode<R: ::ark_serialize::Read>(
-                reader: R,
-                compress: ::ark_serialize::Compress,
-                validate: ::ark_serialize::Validate,
-            ) -> Result<Self, ::ark_serialize::SerializationError> {
-                let affine =
-                    <$affine as ::ark_serialize::CanonicalDeserialize>::deserialize_with_mode(
-                        reader, compress, validate,
-                    )?;
-                // In the a16z arkworks fork, `ark-bls12-381`'s uncompressed G1/G2
-                // decoders (`curves/bls12_381/src/curves/util.rs`
-                // `read_g1_uncompressed` / `read_g2_uncompressed`, called from
-                // `g1.rs`/`g2.rs` `deserialize_with_mode`) build the affine point
-                // with `new_unchecked` and then only run
-                // `is_in_correct_subgroup_assuming_on_curve`, skipping the curve
-                // equation even under `Validate::Yes`. Curves with
-                // `CHECK_ON_CURVE` therefore check it here under every `Validate`
-                // mode, so no decode path (serde included) yields an off-curve point.
-                if Self::CHECK_ON_CURVE && !affine.is_on_curve() {
-                    return Err(::ark_serialize::SerializationError::InvalidData);
-                }
-                Ok(Self(affine.into()))
-            }
-
             /// One-term MSM without the batch path's vector allocations.
             fn msm_single(&self, scalar: &$jolt_fr) -> Self {
                 use ::ark_ff::{AdditiveGroup, Field as ArkField};
@@ -888,8 +812,7 @@ macro_rules! impl_jolt_group_wrapper {
         // WARNING: wrapping performs no on-curve or subgroup validation — the
         // caller must supply a valid prime-order-subgroup point (relevant for
         // curves with non-trivial cofactors). Untrusted bytes must enter through
-        // serde `Deserialize` (or `CanonicalDeserialize` with `Validate::Yes`
-        // where implemented).
+        // serde `Deserialize`.
         impl From<$projective> for $wrapper {
             #[inline(always)]
             fn from(inner: $projective) -> Self {
@@ -958,10 +881,6 @@ macro_rules! impl_jolt_group_wrapper {
             }
         }
 
-        $crate::ec::ark_wrapper::impl_jolt_group_wrapper!(
-            @ark_serialize $ark_serialize, $wrapper, $projective, $affine
-        );
-
         impl ::serde::Serialize for $wrapper {
             fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 let buf = self
@@ -988,12 +907,12 @@ macro_rules! impl_jolt_group_wrapper {
                         buf.len()
                     )));
                 }
-                Self::decode(
-                    &buf[..],
-                    ::ark_serialize::Compress::Yes,
-                    ::ark_serialize::Validate::Yes,
-                )
-                .map_err(::serde::de::Error::custom)
+                let affine =
+                    <$affine as ::ark_serialize::CanonicalDeserialize>::deserialize_compressed(
+                        &buf[..],
+                    )
+                    .map_err(::serde::de::Error::custom)?;
+                Ok(Self(affine.into()))
             }
         }
 

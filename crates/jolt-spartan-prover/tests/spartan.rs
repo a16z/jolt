@@ -54,7 +54,11 @@ impl<const TAG: u8> VerifierCommitmentScheme for MockPcs<TAG> {
     type VerifierSetup = ();
     type VerificationContext<'a> = ();
 
-    const INSTANCE_TAG: &'static [u8] = b"mock-fp128";
+    const INSTANCE_TAG: &'static [u8] = match TAG {
+        1 => b"mock-fp128-1",
+        2 => b"mock-fp128-2",
+        _ => panic!("MockPcs is instantiated only with TAG 1 or 2"),
+    };
 
     fn verify(
         commitment: &Self::Output,
@@ -64,8 +68,9 @@ impl<const TAG: u8> VerifierCommitmentScheme for MockPcs<TAG> {
         _setup: &Self::VerifierSetup,
         transcript: &mut impl FieldTranscript<Self::Field>,
     ) -> Result<(), OpeningsError> {
+        let num_vars = u32::try_from(point.len()).map_err(|_| OpeningsError::VerificationFailed)?;
         let expected_len = 1usize
-            .checked_shl(point.len() as u32)
+            .checked_shl(num_vars)
             .ok_or(OpeningsError::VerificationFailed)?;
         if commitment.evaluations.len() != expected_len
             || commitment.evaluations != proof.evaluations
@@ -197,6 +202,12 @@ fn cube_plus_five_with_non_power_of_two_rows_and_witness() {
 #[test]
 fn same_relation_works_with_alternate_pcs() {
     check_backend::<MockPcs<2>>(&(), &());
+    let key = key();
+    let proof = prove::<MockPcs<1>>(&key, &public(), &witness(), &(), &mut transcript()).unwrap();
+    assert!(matches!(
+        key.verify::<MockPcs<2>>(&public(), &proof, &(), &mut transcript()),
+        Err(SpartanError::Opening(OpeningsError::VerificationFailed))
+    ));
 }
 
 #[test]
