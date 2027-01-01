@@ -123,7 +123,7 @@ jobs:
           esac
 
           echo "name=$profile" >> "$GITHUB_OUTPUT"
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           toolchain: nightly-2026-08-24
           components: llvm-tools-preview,rust-src
