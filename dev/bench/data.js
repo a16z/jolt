@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798827562963,
+  "lastUpdate": 1798828408514,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -298474,6 +298474,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888704,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "42178850+0xAndoroid@users.noreply.github.com",
+            "name": "Andrew Tretyakov",
+            "username": "0xAndoroid"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a4ed85fe25afe36dc33f695bb807cddfe9abe4b",
+          "message": "fix(akita): reject malformed lengths and counts when decoding proofs (#2478)\n\n* fix(jolt-akita): reject a byte payload length past the input before allocating\n\n`AkitaCommitment::serialized_backend_bytes`, `AkitaBatchProof::backend_proof`\nand `PreparedBytes` decoded through `deserialize_byte_buf`, for which bincode 2\nallocates the announced length before it reads a byte. A commitment, opening\nproof or verifier setup of under 50 bytes that announced 2^46 payload bytes\naborted the host decoder, `u64::MAX` panicked it, and 2^31 returned an error\nonly after a 2 GiB allocation, also through `JoltProof<AkitaScheme, _>`.\n\nThe fields now request `deserialize_bytes` through `serde_bytes`' `Cow<[u8]>`.\nbincode's slice decoder answers that with a borrow of the input, so a length\npast its end is `UnexpectedEnd` before anything is allocated. Serialization is\nunchanged, valid inputs decode to the same values, and a guest still makes one\ncopy per payload.\n\nAdds the `akita_proof_deserialize_no_panic` fuzz target, which decodes the\nAkita proof, commitment, opening proof and verifier setup, with reproducers\nunder `regressions/`.\n\n* fix(jolt-crypto): make NoCommitment uninhabited\n\n`NoCommitment` was a unit struct. It takes no input bytes, so a sequence of\nthem cost a decoder one step per announced element with nothing behind the\ncount: 2^30 elements from a 5-byte count took about a second in the test\nprofile, and a count near 2^64 did not return. The\n`JoltProof<AkitaScheme, NoVectorCommitment<_>>` decoder reached such sequences\nthrough the committed sumcheck output claims and the BlindFold proof.\n\nA transparent proof carries no vector commitment. The value occurred only\ninside committed sumcheck proofs and the BlindFold proof, both of which the\nverifier rejects in a build without zk, and `NoVectorCommitment::commit` never\nreturns. `NoCommitment` is therefore an empty enum: no value exists, decoding\none fails, and a sequence of them decodes only when empty. Its `Default`\nderive and `HomomorphicCommitment` impl had no user and go with it.\n\nEmpty vectors still decode, proof bytes are unchanged, and no accepted proof\nchanges.\n\n* test(jolt-akita): pin the payload-length rejection and the zero-sized count\n\nReview follow-ups to the two decode fixes.\n\nThe payload-length regression test now asserts `UnexpectedEnd` with the\nannounced length missing, which only the payload read reports. A field\ninserted before a payload can no longer let it pass without reaching the\npayload.\n\nThe crate docs state that untrusted bytes are decoded with a slice decoder: a\nreader-backed bincode decoder still allocates a payload's announced length.\n\n`akita_proof_deserialize_no_panic` gains a regression input whose first stage\nproof announces 2^64 - 1 zero-sized commitments. The runner's coverage build\ndoes not optimize that element loop away, so the weekly coverage step stalled\non such inputs while `NoCommitment` still had a value to decode.\n\n* fix(jolt-akita): bound setup_prefixes byte decode after main merge\n\n* refactor(akita): use jolt-akita-verifier in fuzz target and deduplicate wire fixture\n\n---------\n\nCo-authored-by: Quang Dao <qvd@andrew.cmu.edu>",
+          "timestamp": "2027-01-01T22:41:45+05:30",
+          "tree_id": "b1c820dbfe328190a5ee0af09fa17cdcbd727e7d",
+          "url": "https://github.com/a16z/jolt/commit/5a4ed85fe25afe36dc33f695bb807cddfe9abe4b"
+        },
+        "date": 1798828396925,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.7877,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888052,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.5209,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464112,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463736,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463760,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8094,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463692,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888748,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7963,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463992,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.7635,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463652,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.7984,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 129552,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9231,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888524,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6265,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463416,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4619,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464032,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.7659,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463480,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.3993,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463360,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 35.7249,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 741100,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.9227,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 622956,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 73.8243,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 622056,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8543,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463728,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1135,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463768,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.387,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888576,
             "unit": "KB",
             "extra": ""
           }
