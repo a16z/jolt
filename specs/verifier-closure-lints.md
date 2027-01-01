@@ -27,9 +27,12 @@
 > out of `jolt-claims`, #2570 split `jolt-akita-verifier` out of `jolt-akita`, and #2677
 > removed `jolt-hyperkzg`. `jolt-field` is now a re-export shim of `jolt-algebra` that
 > carries only `#![forbid(unsafe_code)]` and is not counted. `jolt-utils` (a normal
-> dependency of `jolt-algebra`, `jolt-claims`, and `jolt-poly`) and `jolt-platform` (a
-> normal dependency of `jolt-akita-verifier`) contain unsafe code, carry none of these
-> lints, and are not counted. The 21 crates are `common`, `jolt-akita`,
+> dependency of `jolt-algebra`, `jolt-claims`, `jolt-poly`, and, under `blindfold`,
+> `jolt-zk`) and `jolt-platform` (a normal dependency of `jolt-akita-verifier`) contain
+> unsafe code, carry none of these lints, and are not counted. The recursion guest's
+> features add two more such crates: `jolt-verifier`'s `blake2-inline` adds
+> `jolt-inlines-blake2`, and `jolt-akita-verifier`'s `ntt-inline` adds `jolt-inlines-ntt`
+> through `akita-algebra`. The 21 crates are `common`, `jolt-akita`,
 > `jolt-akita-verifier`, `jolt-algebra`, `jolt-claim-expr`, `jolt-claims`,
 > `jolt-claims-derive`, `jolt-crypto`, `jolt-dory`, `jolt-lookup-tables`, `jolt-openings`,
 > `jolt-poly`, `jolt-program`, `jolt-r1cs`, `jolt-riscv`, `jolt-spartan-verifier`,
