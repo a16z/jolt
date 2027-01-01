@@ -78,10 +78,7 @@ num-bigint = { workspace = true }
 [[bench]]
 name = "transcript_ops"
 harness = false
-required-features = [
-  "transcript-blake2b",
-  "transcript-keccak",
-]
+required-features = ["transcript-blake2b", "transcript-keccak"]
 
 [[test]]
 name = "blake2b_tests"
