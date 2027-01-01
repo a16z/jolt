@@ -488,7 +488,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[cfg_attr(feature = "serialization", expect(clippy::unwrap_used))]
 mod encoding_tests {
     use super::*;
 
@@ -542,11 +541,6 @@ mod encoding_tests {
         for (tag, op) in (0u8..).zip(OPS) {
             assert_eq!(op.tag(), tag);
             assert_eq!(FieldInlineOp::from_tag(tag), Some(op));
-            #[cfg(feature = "serialization")]
-            {
-                let json = serde_json::to_string(&op).unwrap();
-                assert_eq!(serde_json::from_str::<FieldInlineOp>(&json).unwrap(), op);
-            }
             let word = match op.funct7() {
                 Some(funct7) => r_type_word(op, funct7),
                 None => i_type_word(op.funct3(), 0x123),

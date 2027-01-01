@@ -30,7 +30,6 @@ std = [
   "object/std",
   "tracing/std",
   "postcard/use-std",
-  "serde_json/std",
 ]
 test-utils = ["dep:rand"]
 field-inline = [
@@ -57,7 +56,6 @@ tracing = { workspace = true, features = [
 ], default-features = false }
 derive_more.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 strum_macros.workspace = true
 strum.workspace = true
 rand = { workspace = true, optional = true }
@@ -77,6 +75,7 @@ ignored = ["strum"]
 [dev-dependencies]
 rand.workspace = true
 blake3.workspace = true
+serde_json = { workspace = true, features = ["std"] }
 # Linked by the trace_* example harnesses for inline inventory registration.
 jolt-inlines-keccak256 = { workspace = true, features = ["host"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }

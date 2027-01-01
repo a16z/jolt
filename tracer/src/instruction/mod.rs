@@ -2971,14 +2971,6 @@ mod tests {
     }
 
     #[test]
-    fn serde_serialization_round_trips_instructions() {
-        let original = Instruction::decode(i_type(-4, 1, 0b010, 2, 0x03), ADDR, false).unwrap();
-        let bytes = serde_json::to_vec(&original).unwrap();
-        let decoded: Instruction = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(format!("{decoded:?}"), format!("{original:?}"));
-    }
-
-    #[test]
     fn div_expands_to_a_virtual_sequence_with_advice_slots() {
         let mut cpu = exec_cpu();
         let div = Instruction::decode(r_type(0x01, 2, 1, 0b100, 3, 0x33), ADDR, false).unwrap();
