@@ -87,6 +87,13 @@ macro_rules! define_solinas_prime {
                 if Self::BITS < <$word>::BITS {
                     let x = v as $word;
                     x.min(x.wrapping_sub(P))
+                } else if <$double>::BITS <= 64 {
+                    let lo = v as $word;
+                    if v >= P as $double {
+                        lo.wrapping_sub(P)
+                    } else {
+                        lo
+                    }
                 } else {
                     // Testing the sign of v - P lets LLVM 23 combine both Ext2
                     // coordinates into a signed <2 x i128> compare and select
