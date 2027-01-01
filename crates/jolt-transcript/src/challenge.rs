@@ -157,9 +157,6 @@ pub trait ChallengeCodec: Sized + Sealed {
 /// security. Field challenges are decoded from raw squeezed bytes, so the
 /// codecs' TV bounds hold only on such a sponge.
 ///
-/// `PoseidonSponge` is not one: each block it squeezes is the little-endian
-/// encoding of a BN254 scalar, whose top bits are far from uniform.
-///
 /// It is public because it bounds the sponge of the public
 /// `FieldTranscript<F>` implementations. Callers name it only as that bound
 /// and cannot implement it.

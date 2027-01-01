@@ -469,8 +469,6 @@ dependencies = [
 name = "jolt-transcript"
 version = "0.1.0"
 dependencies = [
- "ark-bn254",
- "ark-ff",
  "blake2",
  "getrandom",
  "jolt-field",

@@ -9,8 +9,8 @@ use spongefish::instantiations::Keccak;
 use spongefish::{DuplexSpongeInit, VerificationError};
 
 use jolt_transcript::{
-    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, PoseidonSponge,
-    ProverTranscript, TAG_BYTES,
+    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, ProverTranscript,
+    TAG_BYTES,
 };
 
 use crate::invariant::{CheckError, Invariant, InvariantViolation};
@@ -210,13 +210,12 @@ fn description_for(label: &str) -> String {
 
 /// Sponge selector for the merged fuzz target. Blake2b512 and Keccak are
 /// upstream spongefish instantiations over the same generic layer, so per-
-/// sponge fuzz targets duplicated coverage; one target fuzzes all three with
-/// the fuzzer choosing the sponge.
+/// sponge fuzz targets duplicated coverage; one target fuzzes both with the
+/// fuzzer choosing the sponge.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum SpongeKind {
     Blake2b,
     Keccak,
-    Poseidon,
 }
 
 /// Input for the merged fuzz target: a sponge choice plus the op sequence.
@@ -228,17 +227,16 @@ pub struct SpongeInput {
 
 impl<'a> Arbitrary<'a> for SpongeInput {
     fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
-        let sponge = match u.int_in_range(0u8..=2)? {
+        let sponge = match u.int_in_range(0u8..=1)? {
             0 => SpongeKind::Blake2b,
-            1 => SpongeKind::Keccak,
-            _ => SpongeKind::Poseidon,
+            _ => SpongeKind::Keccak,
         };
         let Input { ops } = Input::arbitrary(u)?;
         Ok(Self { sponge, ops })
     }
 }
 
-/// Merged fuzz-facing symmetry invariant over all three sponges.
+/// Merged fuzz-facing symmetry invariant over both sponges.
 ///
 /// The per-sponge invariants below keep their deterministic Test/RedTeam
 /// coverage; this is the only one synthesized into a fuzz target.
@@ -265,26 +263,21 @@ impl Invariant for TranscriptConsistencyInvariant {
         match input.sponge {
             SpongeKind::Blake2b => run_check::<Blake2b512>(&ops),
             SpongeKind::Keccak => run_check::<Keccak>(&ops),
-            SpongeKind::Poseidon => run_check::<PoseidonSponge>(&ops),
         }
     }
 
     fn seed_corpus(&self) -> Vec<SpongeInput> {
-        [
-            SpongeKind::Blake2b,
-            SpongeKind::Keccak,
-            SpongeKind::Poseidon,
-        ]
-        .into_iter()
-        .flat_map(|sponge| {
-            seed_corpus_shared()
-                .into_iter()
-                .map(move |input| SpongeInput {
-                    sponge,
-                    ops: input.ops,
-                })
-        })
-        .collect()
+        [SpongeKind::Blake2b, SpongeKind::Keccak]
+            .into_iter()
+            .flat_map(|sponge| {
+                seed_corpus_shared()
+                    .into_iter()
+                    .map(move |input| SpongeInput {
+                        sponge,
+                        ops: input.ops,
+                    })
+            })
+            .collect()
     }
 }
 
@@ -335,33 +328,6 @@ impl Invariant for TranscriptConsistencyKeccakInvariant {
 
     fn check(&self, _setup: &(), input: Input) -> Result<(), CheckError> {
         run_check::<Keccak>(&input)
-    }
-
-    fn seed_corpus(&self) -> Vec<Input> {
-        seed_corpus_shared()
-    }
-}
-
-#[jolt_eval_macros::invariant(Test, RedTeam)]
-#[derive(Default)]
-pub struct TranscriptConsistencyPoseidonInvariant;
-
-impl Invariant for TranscriptConsistencyPoseidonInvariant {
-    type Setup = ();
-    type Input = Input;
-
-    fn name(&self) -> &str {
-        "transcript_prover_verifier_consistency_poseidon"
-    }
-
-    fn description(&self) -> String {
-        description_for("Poseidon")
-    }
-
-    fn setup(&self) {}
-
-    fn check(&self, _setup: &(), input: Input) -> Result<(), CheckError> {
-        run_check::<PoseidonSponge>(&input)
     }
 
     fn seed_corpus(&self) -> Vec<Input> {
