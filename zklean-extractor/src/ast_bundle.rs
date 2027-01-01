@@ -1,11 +1,11 @@
 //! AST Bundle and Commitment types for transpilation.
 //!
-//! This module contains the serializable Intermediate Representation types used for transpilation:
-//! - `AstBundle`: Complete AST data for code generation
+//! This module contains Intermediate Representation types used for transpilation:
+//! - `AstBundle`: Serializable AST data for code generation
 //! - `AstCommitment`: Symbolic representation of PCS commitments
 //!
 
-use jolt_field::{CanonicalBytes, Zero};
+use jolt_field::Zero;
 use serde::{Deserialize, Serialize};
 
 use std::collections::{HashMap, HashSet};
@@ -485,9 +485,6 @@ pub struct AstCommitment {
     pub chunks: Vec<MleAst>,
 }
 
-/// Number of bytes per chunk (one `Fp128` field element).
-const BYTES_PER_CHUNK: usize = MleAst::NUM_BYTES;
-
 impl AstCommitment {
     /// Create a new AstCommitment from chunks.
     ///
@@ -502,12 +499,6 @@ impl AstCommitment {
             "AstCommitment must have at least one chunk"
         );
         Self { chunks }
-    }
-
-    /// Returns the serialized size in bytes (`chunks.len() * BYTES_PER_CHUNK`).
-    #[inline]
-    pub fn serialized_byte_len(&self) -> usize {
-        self.chunks.len() * BYTES_PER_CHUNK
     }
 }
 

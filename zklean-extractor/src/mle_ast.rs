@@ -164,25 +164,9 @@ pub fn set_pending_append(value: MleAst) {
 }
 
 /// Take the pending append value (if any).
-/// Called by PoseidonAstTranscript::append_scalar to get the actual MleAst.
+/// Called by a symbolic transcript adapter to retrieve the `MleAst`.
 pub fn take_pending_append() -> Option<MleAst> {
     PENDING_APPEND.with(|cell| cell.borrow_mut().take())
-}
-
-thread_local! {
-    static PENDING_COMMITMENT_CHUNKS: RefCell<Option<Vec<MleAst>>> = const { RefCell::new(None) };
-}
-
-/// Set pending commitment chunks for a symbolic transcript adapter.
-pub fn set_pending_commitment_chunks(chunks: Vec<MleAst>) {
-    PENDING_COMMITMENT_CHUNKS.with(|cell| {
-        *cell.borrow_mut() = Some(chunks);
-    });
-}
-
-/// Take the pending commitment chunks (if any).
-pub fn take_pending_commitment_chunks() -> Option<Vec<MleAst>> {
-    PENDING_COMMITMENT_CHUNKS.with(|cell| cell.borrow_mut().take())
 }
 
 thread_local! {
@@ -1306,28 +1290,6 @@ mod tests {
         assert_eq!(retrieved.unwrap().root(), value.root());
 
         let empty = take_pending_append();
-        assert!(empty.is_none());
-    }
-
-    #[test]
-    fn test_pending_commitment_chunks_round_trip() {
-        let chunks = vec![
-            MleAst::from_u64(1),
-            MleAst::from_u64(2),
-            MleAst::from_u64(3),
-        ];
-
-        set_pending_commitment_chunks(chunks.clone());
-        let retrieved = take_pending_commitment_chunks();
-
-        assert!(retrieved.is_some());
-        let retrieved_chunks = retrieved.unwrap();
-        assert_eq!(retrieved_chunks.len(), 3);
-        for (i, chunk) in retrieved_chunks.iter().enumerate() {
-            assert_eq!(chunk.root(), chunks[i].root());
-        }
-
-        let empty = take_pending_commitment_chunks();
         assert!(empty.is_none());
     }
 
