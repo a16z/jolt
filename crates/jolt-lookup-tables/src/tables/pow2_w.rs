@@ -52,20 +52,20 @@ mod tests {
     use super::*;
     use crate::tables::test_utils::{mle_full_hypercube_test, mle_random_test, prefix_suffix_test};
     use crate::XLEN;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
 
     #[test]
     fn mle_full_hypercube() {
-        mle_full_hypercube_test::<8, Fr, Pow2WTable<8>>();
+        mle_full_hypercube_test::<8, Fp128, Pow2WTable<8>>();
     }
 
     #[test]
     fn mle_random() {
-        mle_random_test::<XLEN, Fr, Pow2WTable<XLEN>>();
+        mle_random_test::<XLEN, Fp128, Pow2WTable<XLEN>>();
     }
 
     #[test]
     fn prefix_suffix() {
-        prefix_suffix_test::<XLEN, Fr, Pow2WTable<XLEN>>();
+        prefix_suffix_test::<XLEN, Fp128, Pow2WTable<XLEN>>();
     }
 }

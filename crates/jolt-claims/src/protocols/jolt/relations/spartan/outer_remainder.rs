@@ -6,11 +6,11 @@ use crate::protocols::jolt::geometry::spartan::{
     outer_opening, outer_uniskip_opening, SpartanOuterDimensions, OUTER_REMAINDER_DEGREE,
 };
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId, SpartanOuterPublic,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
+    SpartanOuterPublic,
 };
-use std::collections::BTreeSet;
 
-use crate::{derived, opening, referenced_openings, InputClaims, OutputClaims, SymbolicSumcheck};
+use crate::{derived, opening, FactoredExpr, InputClaims, OutputClaims, SymbolicSumcheck};
 
 /// Consumed Spartan outer remainder input: the uni-skip's reduced opening. The
 /// relation reads only this value (its output point comes from its own sumcheck
@@ -75,8 +75,6 @@ pub struct OuterRemainderOutputClaims<C> {
     pub next_is_first_in_sequence: C,
     #[opening(LookupOutput)]
     pub lookup_output: C,
-    #[opening(ShouldJump)]
-    pub should_jump: C,
     #[opening(OpFlags(CircuitFlags::AddOperands))]
     pub add_operands: C,
     #[opening(OpFlags(CircuitFlags::SubtractOperands))]
@@ -105,6 +103,10 @@ pub struct OuterRemainderOutputClaims<C> {
     pub is_first_in_sequence: C,
     #[opening(OpFlags(CircuitFlags::IsLastInSequence))]
     pub is_last_in_sequence: C,
+    #[opening(OpFlags(CircuitFlags::Halt))]
+    pub halt: C,
+    #[opening(OpFlags(CircuitFlags::HaltPanic))]
+    pub halt_panic: C,
     #[cfg(feature = "field-inline")]
     #[opening(OpFlags(CircuitFlags::FieldAdd))]
     pub field_add: C,
@@ -200,17 +202,13 @@ impl SymbolicSumcheck for OuterRemainder {
         opening(outer_uniskip_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let (az, bz) = self.output_factor_expressions();
-        derived(JoltDerivedId::from(SpartanOuterPublic::TauKernel)) * az * bz
-    }
-
-    /// The openings of `az` and `bz`, without expanding their product: each
-    /// expanded term is a distinct weight-indexed monomial with coefficient
-    /// one, so no term cancels and the product references exactly these.
-    fn expected_output_openings<F: Ring>(&self) -> BTreeSet<JoltOpeningId> {
-        let (az, bz) = self.output_factor_expressions::<F>();
-        referenced_openings([az, bz])
+        FactoredExpr::product(vec![
+            derived(JoltDerivedId::from(SpartanOuterPublic::TauKernel)),
+            az,
+            bz,
+        ])
     }
 }
 
@@ -220,15 +218,6 @@ mod tests {
     use crate::protocols::jolt::JoltVirtualPolynomial;
     use jolt_field::Fr;
     use jolt_riscv::CIRCUIT_FLAGS;
-
-    #[test]
-    fn expected_output_openings_match_expanded_output() {
-        let relation = OuterRemainder::new(SpartanOuterDimensions::rv64(3));
-        assert_eq!(
-            relation.expected_output_openings::<Fr>(),
-            referenced_openings([relation.output_expression::<Fr>()])
-        );
-    }
 
     /// Pins the circuit-flag coverage of the outer-remainder output claims: every
     /// `CircuitFlags` variant has a field (a newly added flag missing its field

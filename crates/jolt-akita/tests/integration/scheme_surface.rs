@@ -5,7 +5,7 @@ use jolt_akita::{
     AkitaBackendFlavor, AkitaChunkProfile, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams,
     AKITA_ONE_HOT_K16,
 };
-use jolt_openings::{CommitmentScheme, OpeningsError};
+use jolt_openings::{CommitmentScheme, OpeningsError, VerifierCommitmentScheme};
 use jolt_poly::{MultilinearPoly, OneHotPolynomial};
 use jolt_transcript::{prover_transcript, Blake2b512};
 
@@ -28,7 +28,7 @@ fn one_hot_indices() -> Vec<Option<u8>> {
 
 fn k16_setup() -> (
     <AkitaScheme as CommitmentScheme>::ProverSetup,
-    <AkitaScheme as CommitmentScheme>::VerifierSetup,
+    <AkitaScheme as VerifierCommitmentScheme>::VerifierSetup,
 ) {
     AkitaScheme::setup(AkitaSetupParams::one_hot_only(
         ONE_HOT_VARS,
@@ -113,7 +113,7 @@ fn single_k16_one_hot_commit_roundtrips_with_transported_verifier_setup() {
         .expect("one-hot opening should prove");
 
         let json = serde_json::to_string(&verifier_setup).expect("verifier setup serializes");
-        let transported: <AkitaScheme as CommitmentScheme>::VerifierSetup =
+        let transported: <AkitaScheme as VerifierCommitmentScheme>::VerifierSetup =
             serde_json::from_str(&json).expect("verifier setup deserializes");
         assert_eq!(transported, verifier_setup);
 

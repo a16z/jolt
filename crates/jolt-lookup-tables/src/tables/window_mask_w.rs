@@ -69,16 +69,16 @@ mod tests {
         prefix_suffix_test,
     };
     use crate::XLEN;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
 
     #[test]
     fn mle_random() {
-        mle_random_test::<XLEN, Fr, WindowMaskWTable<XLEN>>();
+        mle_random_test::<XLEN, Fp128, WindowMaskWTable<XLEN>>();
     }
 
     #[test]
     fn prefix_suffix() {
-        prefix_suffix_test::<XLEN, Fr, WindowMaskWTable<XLEN>>();
+        prefix_suffix_test::<XLEN, Fp128, WindowMaskWTable<XLEN>>();
     }
 
     /// Two-round phases put a phase boundary inside the low three index bits
@@ -86,11 +86,11 @@ mod tests {
     /// the phase window in the Pow2OffsetW prefix/suffix pair.
     #[test]
     fn prefix_suffix_small_phases() {
-        prefix_suffix_materialization_test::<XLEN, Fr, WindowMaskWTable<XLEN>>(2, 3);
+        prefix_suffix_materialization_test::<XLEN, Fp128, WindowMaskWTable<XLEN>>(2, 3);
     }
 
     #[test]
     fn mle_full_hypercube() {
-        mle_full_hypercube_test::<8, Fr, WindowMaskWTable<8>>();
+        mle_full_hypercube_test::<8, Fp128, WindowMaskWTable<8>>();
     }
 }

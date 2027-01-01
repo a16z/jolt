@@ -44,31 +44,74 @@ def github(path, *, authenticated=True, media='application/vnd.github+json'):
         return json.load(response)
 
 
-def labelled_pr(number, *, authenticated):
+def labelled_pr(number, label, *, authenticated):
     pr = github(f'pulls/{number}', authenticated=authenticated)
     if (pr['state'] != 'open' or not pr['head']['repo']
             or pr['base']['repo']['full_name'] != 'a16z/jolt' or pr['base']['ref'] != 'main'
-            or 'benchmark' not in [label['name'] for label in pr['labels']]):
-        raise ValueError('benchmark requires an open, labelled PR into main whose head repository exists')
+            or label not in [item['name'] for item in pr['labels']]):
+        raise ValueError(f'{label} requires an open, labelled PR into main whose head repository exists')
     latest, page = None, 1
     while True:
         events = github(f'issues/{number}/events?per_page=100&page={page}', authenticated=authenticated)
         for event in events:
-            if event['event'] in ('labeled', 'unlabeled') and event['label']['name'] == 'benchmark':
+            if event['event'] in ('labeled', 'unlabeled') and event['label']['name'] == label:
                 latest = event
         if len(events) < 100:
             break
         page += 1
     if latest is None or latest['event'] != 'labeled':
-        raise ValueError('benchmark label has no current application event')
+        raise ValueError(f'{label} label has no current application event')
     admission = {'label_event_id': latest['id'], 'label_actor': latest['actor']['login'],
                  'label_created_at': latest['created_at'],
                  'head_repo': pr['head']['repo']['full_name'], 'head_ref': pr['head']['ref']}
     if authenticated:
         permission = github(f'collaborators/{quote(admission["label_actor"], safe="")}/permission')
         if permission['role_name'] not in ('maintain', 'admin'):
-            raise ValueError('benchmark label must be applied by a maintainer or administrator')
+            raise ValueError(f'{label} label must be applied by a maintainer or administrator')
     return pr, admission
+
+
+def admit_pr(event, label):
+    if event['action'] not in ('labeled', 'synchronize') or (
+            event['action'] == 'labeled' and event['label']['name'] != label):
+        raise ValueError(f'only {label} label applications and subsequent pushes request a PR run')
+    pr, admission = labelled_pr(event['pull_request']['number'], label, authenticated=True)
+    submitted = event['pull_request']['head']
+    if (pr['head']['sha'] != submitted['sha'] or pr['head']['ref'] != submitted['ref']
+            or (submitted['repo'] or {}).get('full_name') != admission['head_repo']
+            or (event['action'] == 'labeled' and event['sender']['login'] != admission['label_actor'])):
+        raise ValueError('the labelled PR request is no longer current')
+    # Only same-repository pushes require write access. A fork label admits
+    # just the head named by its own application event.
+    if admission['head_repo'] != 'a16z/jolt' and event['action'] != 'labeled':
+        raise ValueError('a fork PR runs only at the head a maintainer labelled; '
+                         f'review the new head, then remove and re-apply the {label} label')
+    return pr, admission
+
+
+def check_label_run(workflow, head, admission):
+    actual = github(f'actions/runs/{os.environ["GITHUB_RUN_ID"]}')
+    if (actual['event'] != 'pull_request_target' or actual['path'] != workflow
+            or actual['head_sha'] != head
+            or actual['run_attempt'] != int(os.environ['GITHUB_RUN_ATTEMPT'])
+            or actual['created_at'] < admission['label_created_at']):
+        raise ValueError('stale or replayed label request; apply the label again or push a new revision')
+
+
+def admit_gpu(_args):
+    if (os.environ['GITHUB_REPOSITORY'] != 'a16z/jolt' or os.environ['GITHUB_REF'] != 'refs/heads/main'
+            or os.environ['GITHUB_EVENT_NAME'] != 'pull_request_target'):
+        raise ValueError('GPU admission requires a pull_request_target event on a16z/jolt main')
+    event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+    try:
+        pr, admission = admit_pr(event, 'gpu')
+        head = pr['head']['sha']
+        check_label_run('.github/workflows/cuda.yml', head, admission)
+    except ValueError as error:
+        print(f'::notice::GPU run skipped: {error}')
+        return
+    with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
+        output.write(f'sha={head}\n')
 
 
 def recheck_pr(plan):
@@ -76,7 +119,7 @@ def recheck_pr(plan):
     # same label application after queue/lock waits, without passing it a token.
     # The plan pins the base and merge it builds. GitHub can recompute base.sha
     # and the merge ref after planning, so neither is rechecked.
-    pr, admission = labelled_pr(plan['provenance']['pr_number'], authenticated=False)
+    pr, admission = labelled_pr(plan['provenance']['pr_number'], 'benchmark', authenticated=False)
     if admission != plan['admission'] or pr['head']['sha'] != plan['runs'][0]['submitted_head']:
         raise ValueError('PR label, head repository, branch or head changed after trusted admission')
 
@@ -86,21 +129,8 @@ def resolve(event_name, event, repository, sha):
         raise ValueError('benchmark producer must run in a16z/jolt')
     harness = bench.git_revision('HEAD')
     if event_name == 'pull_request_target':
-        if event['action'] not in ('labeled', 'synchronize') or (
-                event['action'] == 'labeled' and event['label']['name'] != 'benchmark'):
-            raise ValueError('only benchmark label applications and subsequent pushes request a PR run')
-        number = event['pull_request']['number']
-        pr, admission = labelled_pr(number, authenticated=True)
-        submitted = event['pull_request']['head']
-        if (pr['head']['sha'] != submitted['sha'] or pr['head']['ref'] != submitted['ref']
-                or (submitted['repo'] or {}).get('full_name') != admission['head_repo']
-                or (event['action'] == 'labeled' and event['sender']['login'] != admission['label_actor'])):
-            raise ValueError('the labelled PR request is no longer current')
-        # Pushing a same-repository branch takes write access; pushing a fork branch
-        # takes none. A label therefore admits a fork only at the head its own event names.
-        if admission['head_repo'] != repository and event['action'] != 'labeled':
-            raise ValueError('a fork PR is benchmarked only at the head a maintainer labelled; '
-                             'review the new head, then remove and re-apply the benchmark label')
+        pr, admission = admit_pr(event, 'benchmark')
+        number = pr['number']
         if pr.get('mergeable') is False:
             raise ValueError('PR conflicts with main; resolve the conflicts before benchmarking')
         bench.capture(['git', 'fetch', '--no-tags', 'origin',
@@ -149,12 +179,7 @@ def plan(args):
             name, event, os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'])
         plan['provenance'].update(pr_number=pr)
         if pr is not None:
-            actual = github(f'actions/runs/{os.environ["GITHUB_RUN_ID"]}')
-            if (actual['event'] != 'pull_request_target' or actual['path'] != bench.WORKFLOW_FILE
-                    or actual['head_sha'] != plan['runs'][0]['submitted_head']
-                    or actual['run_attempt'] != int(os.environ['GITHUB_RUN_ATTEMPT'])
-                    or actual['created_at'] < plan['admission']['label_created_at']):
-                raise ValueError('stale or replayed label request; apply the label again or push a new revision')
+            check_label_run(bench.WORKFLOW_FILE, plan['runs'][0]['submitted_head'], plan['admission'])
         harness = plan['harness']
         if git_file(harness, plan['config']['path']) != args.config.read_bytes():
             raise ValueError('suite configuration differs from the committed harness')
@@ -562,6 +587,7 @@ def main():
     signal.signal(signal.SIGTERM, bench.interrupt)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('admit-gpu', help='emit the head approved by the gpu label')
     planning = commands.add_parser('plan')
     planning.add_argument('--out', type=Path, required=True)
     planning.add_argument('--config', type=Path, default=bench.DEFAULT_CONFIG)
@@ -596,7 +622,7 @@ def main():
     targeting.add_argument('--bundles', type=Path)
     targeting.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
-    return {'prepare': prepare, 'verify': verify, 'execute': execute,
+    return {'admit-gpu': admit_gpu, 'prepare': prepare, 'verify': verify, 'execute': execute,
             'local': local, 'plan': plan, 'refusal-comment': refusal_comment, 'finalize': finalize,
             'dispatch': dispatch, 'target': target}[args.command](args)
 

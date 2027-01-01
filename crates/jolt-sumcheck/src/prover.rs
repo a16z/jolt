@@ -36,7 +36,7 @@ use crate::error::SumcheckError;
 use crate::pow::grind_round;
 use crate::proof::{ClearSumcheckProof, SumcheckProof};
 use crate::recorder::SumcheckRecorder;
-use crate::round_proof::RoundMessage;
+use crate::round_proof::{excess_degree, RoundMessage};
 
 /// One batch member's prove-side round interface, consumed by
 /// [`prove_batch`]'s round loop. Object-safe on purpose: a stage's members are
@@ -56,11 +56,26 @@ use crate::round_proof::RoundMessage;
 /// member's first active round, and the final active round's challenge arrives
 /// through the terminal [`finish_rounds`](Self::finish_rounds).
 ///
-/// `Err` is the kernel's error. The batched engine uses the default
-/// [`SumcheckError`]; [`prove_single`](crate::prove_single) takes any error
-/// that embeds one, so a kernel can report its own failures.
+/// `Err` is the kernel's error. Both [`prove_batch`] and
+/// [`prove_single`](crate::prove_single) take any error that embeds
+/// [`SumcheckError`], so a kernel can report its own failures; the default is
+/// [`SumcheckError`].
 pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
     fn num_rounds(&self) -> usize;
+
+    /// Where the member's next [`prove_round`](Self::prove_round) call spends
+    /// its time. Scheduling metadata only: a [`RoundScheduler`] may overlap
+    /// accelerator members with host members; the statement, messages, and
+    /// transcript do not depend on it.
+    fn execution_domain(&self) -> RoundExecutionDomain {
+        RoundExecutionDomain::Host
+    }
+
+    /// A handle to this member that a scheduler may move to another thread.
+    /// Execution domain alone does not make a member transferable.
+    fn as_send(&mut self) -> Option<&mut (dyn ProveRounds<F, Err> + Send)> {
+        None
+    }
 
     /// Bind `bind` — the member's previous active round's challenge (`None`
     /// on its first active round) — then compute the round polynomial for
@@ -81,17 +96,39 @@ pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
     fn finish_rounds(&mut self, bind: F) -> Result<(), Err>;
 }
 
-pub struct MemberRound<'a, F: Field> {
+/// The resource a member's next round occupies.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RoundExecutionDomain {
+    /// Local host computation, whether sequential or on a thread pool.
+    #[default]
+    Host,
+    /// A compute device; the calling thread mostly waits.
+    Accelerator,
+}
+
+pub struct MemberRound<'a, F: Field, Err = SumcheckError<F>> {
     pub index: usize,
     pub local_round: usize,
     pub bind: Option<F>,
     pub claim: F,
-    pub member: &'a mut dyn ProveRounds<F>,
+    pub member: &'a mut dyn ProveRounds<F, Err>,
     pub message: Option<UnivariatePoly<F>>,
 }
 
-impl<F: Field> MemberRound<'_, F> {
-    pub fn run(&mut self) -> Result<(), SumcheckError<F>> {
+impl<F: Field, Err> MemberRound<'_, F, Err> {
+    /// Borrow just the round invocation and its output slot for another
+    /// thread, if the member supplied a transferable handle.
+    pub fn sendable(&mut self) -> Option<impl FnOnce() -> Result<(), Err> + Send + '_> {
+        let member = self.member.as_send()?;
+        let (bind, round, claim) = (self.bind, self.local_round, self.claim);
+        let message = &mut self.message;
+        Some(move || {
+            *message = Some(member.prove_round(bind, round, claim)?);
+            Ok(())
+        })
+    }
+
+    pub fn run(&mut self) -> Result<(), Err> {
         self.message = Some(
             self.member
                 .prove_round(self.bind, self.local_round, self.claim)?,
@@ -101,13 +138,13 @@ impl<F: Field> MemberRound<'_, F> {
 }
 
 /// One ever-active member and its final bind, for after the round loop.
-pub struct MemberFinish<'a, F: Field> {
+pub struct MemberFinish<'a, F: Field, Err = SumcheckError<F>> {
     pub bind: F,
-    pub member: &'a mut dyn ProveRounds<F>,
+    pub member: &'a mut dyn ProveRounds<F, Err>,
 }
 
-impl<F: Field> MemberFinish<'_, F> {
-    pub fn run(&mut self) -> Result<(), SumcheckError<F>> {
+impl<F: Field, Err> MemberFinish<'_, F, Err> {
+    pub fn run(&mut self) -> Result<(), Err> {
         self.member.finish_rounds(self.bind)
     }
 }
@@ -116,27 +153,19 @@ impl<F: Field> MemberFinish<'_, F> {
 /// activity, padding, fold, round-sum checks, and transcript stay in
 /// [`prove_batch`]. Leaving a handle's message unset is
 /// [`SumcheckError::MissingRoundMessage`].
-pub trait RoundScheduler<F: Field> {
-    fn batch_prove_round(
-        &mut self,
-        work: &mut [MemberRound<'_, F>],
-    ) -> Result<(), SumcheckError<F>>;
+pub trait RoundScheduler<F: Field, Err = SumcheckError<F>> {
+    fn batch_prove_round(&mut self, work: &mut [MemberRound<'_, F, Err>]) -> Result<(), Err>;
 
-    fn batch_finish_rounds(
-        &mut self,
-        finishes: &mut [MemberFinish<'_, F>],
-    ) -> Result<(), SumcheckError<F>>;
+    fn batch_finish_rounds(&mut self, finishes: &mut [MemberFinish<'_, F, Err>])
+        -> Result<(), Err>;
 }
 
 /// Declaration-order traversal. Stateless.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SequentialRounds;
 
-impl<F: Field> RoundScheduler<F> for SequentialRounds {
-    fn batch_prove_round(
-        &mut self,
-        work: &mut [MemberRound<'_, F>],
-    ) -> Result<(), SumcheckError<F>> {
+impl<F: Field, Err> RoundScheduler<F, Err> for SequentialRounds {
+    fn batch_prove_round(&mut self, work: &mut [MemberRound<'_, F, Err>]) -> Result<(), Err> {
         for item in work.iter_mut() {
             item.run()?;
         }
@@ -145,8 +174,8 @@ impl<F: Field> RoundScheduler<F> for SequentialRounds {
 
     fn batch_finish_rounds(
         &mut self,
-        finishes: &mut [MemberFinish<'_, F>],
-    ) -> Result<(), SumcheckError<F>> {
+        finishes: &mut [MemberFinish<'_, F, Err>],
+    ) -> Result<(), Err> {
         for item in finishes.iter_mut() {
             item.run()?;
         }
@@ -167,10 +196,8 @@ pub struct ProvedBatch<F> {
     pub member_claims: Vec<F>,
 }
 
-/// Drop trailing zero coefficients down to the minimum two (degree 1) the
-/// compressed wire form requires. The batched polynomial is assembled over
-/// `max_degree + 1` slots, so rounds where every active member's degree is
-/// lower carry trailing zeros that must not reach the wire.
+/// Trim rounds whose encoding carries the polynomial's degree, keeping at
+/// least degree one for the compressed form.
 fn trim_round_polynomial<F: Field>(mut coefficients: Vec<F>) -> UnivariatePoly<F> {
     while coefficients.len() > 2 && coefficients.last().is_some_and(|value| *value == F::zero()) {
         let _ = coefficients.pop();
@@ -191,32 +218,37 @@ fn trim_round_polynomial<F: Field>(mut coefficients: Vec<F>) -> UnivariatePoly<F
 /// stage-side, so the stage computes its canonical opening values and calls
 /// `recorder.finish` itself.
 ///
-/// Returns [`SumcheckError::ZeroBatchDegree`] if `prelude.max_degree == 0` and
-/// the batch has rounds to prove — a sumcheck round polynomial must have
-/// degree at least 1 (the same invariant `SumcheckClaim::new` enforces on the
-/// verify side).
+/// Each round is assembled at its degree in `prelude.degrees`, and its proof
+/// of work is priced at that degree. Returns
+/// [`SumcheckError::ZeroBatchDegree`] if the schedule gives a round degree 0 —
+/// a sumcheck round polynomial must have degree at least 1 (the same
+/// invariant `SumcheckClaim::new` enforces on the verify side) — and
+/// [`SumcheckError::RoundDegreeBoundExceeded`] when a member's polynomial
+/// exceeds its round's degree, before that round reaches the transcript.
 #[tracing::instrument(
     skip_all,
     name = "prove_batch",
-    fields(num_rounds = prelude.max_num_vars, members = members.len())
+    fields(num_rounds = prelude.max_num_vars(), members = members.len())
 )]
-pub fn prove_batch<F, R, T>(
+pub fn prove_batch<F, R, T, Err>(
     prelude: &BatchPrelude<F>,
-    members: &mut [&mut dyn ProveRounds<F>],
-    scheduler: &mut dyn RoundScheduler<F>,
+    members: &mut [&mut dyn ProveRounds<F, Err>],
+    scheduler: &mut dyn RoundScheduler<F, Err>,
     recorder: &mut R,
     transcript: &mut T,
-) -> Result<ProvedBatch<F>, SumcheckError<F>>
+) -> Result<ProvedBatch<F>, Err>
 where
     F: Field,
     R: SumcheckRecorder<F>,
     T: FieldTranscript<F> + ProverTranscript,
+    Err: From<SumcheckError<F>>,
 {
     if members.len() != prelude.members.len() {
         return Err(SumcheckError::BatchMemberCountMismatch {
             expected: prelude.members.len(),
             got: members.len(),
-        });
+        }
+        .into());
     }
     for (index, (member, described)) in members.iter().zip(&prelude.members).enumerate() {
         if member.num_rounds() != described.rounds {
@@ -224,13 +256,14 @@ where
                 member: index,
                 expected: described.rounds,
                 got: member.num_rounds(),
-            });
+            }
+            .into());
         }
     }
     prelude.validate()?;
-    let max_num_vars = prelude.max_num_vars;
+    let max_num_vars = prelude.max_num_vars();
+    let retains_scheduled_width = recorder.retains_scheduled_width();
 
-    let coefficient_count = prelude.max_degree + 1;
     let mut running_claim = prelude.claimed_sum;
     let mut challenges = Vec::with_capacity(max_num_vars);
     // Each active member's not-yet-delivered previous-round challenge: filled
@@ -254,11 +287,11 @@ where
         })
         .collect();
 
-    for round in 0..max_num_vars {
+    for (round, &degree) in prelude.degrees.degrees().iter().enumerate() {
         let _round_span = tracing::info_span!("sumcheck_round", round).entered();
 
-        let mut batched_coefficients = vec![F::zero(); coefficient_count];
-        let mut work: Vec<MemberRound<'_, F>> = Vec::with_capacity(members.len());
+        let mut batched_coefficients = vec![F::zero(); degree + 1];
+        let mut work: Vec<MemberRound<'_, F, Err>> = Vec::with_capacity(members.len());
         for (index, ((member, described), (claim, pending_bind))) in members
             .iter_mut()
             .zip(&prelude.members)
@@ -301,12 +334,14 @@ where
                 .message
                 .as_ref()
                 .ok_or(SumcheckError::MissingRoundMessage { member: item.index })?;
-            let poly_degree = UnivariatePolynomial::degree(poly);
-            if poly_degree > prelude.max_degree {
-                return Err(SumcheckError::DegreeBoundExceeded {
-                    got: poly_degree,
-                    max: prelude.max_degree,
-                });
+            if let Some(got) = excess_degree(poly.coefficients(), degree) {
+                return Err(SumcheckError::RoundDegreeBoundExceeded {
+                    round,
+                    member: item.index,
+                    got,
+                    max: degree,
+                }
+                .into());
             }
             let out_of_range = || SumcheckError::RoundMemberIndexOutOfRange {
                 member: item.index,
@@ -320,17 +355,22 @@ where
             }
         }
 
-        let batched_poly = trim_round_polynomial(batched_coefficients);
+        let batched_poly = if retains_scheduled_width {
+            UnivariatePoly::new(batched_coefficients)
+        } else {
+            trim_round_polynomial(batched_coefficients)
+        };
         let round_sum = batched_poly.evaluate(F::zero()) + batched_poly.evaluate(F::one());
         if round_sum != running_claim {
             return Err(SumcheckError::RoundCheckFailed {
                 round,
                 expected: running_claim,
                 actual: round_sum,
-            });
+            }
+            .into());
         }
 
-        let challenge = recorder.absorb_round(&batched_poly, prelude.max_degree, transcript)?;
+        let challenge = recorder.absorb_round(&batched_poly, degree, transcript)?;
         running_claim = batched_poly.evaluate(challenge);
         challenges.push(challenge);
 
@@ -360,7 +400,7 @@ where
         .map(|claim| claim.padding * claim.native)
         .collect();
 
-    let mut finishes: Vec<MemberFinish<'_, F>> = Vec::with_capacity(members.len());
+    let mut finishes: Vec<MemberFinish<'_, F, Err>> = Vec::with_capacity(members.len());
     for (member, bind) in members.iter_mut().zip(pending_binds.iter()) {
         if let Some(bind) = *bind {
             finishes.push(MemberFinish {
@@ -403,7 +443,7 @@ pub struct ProvedUniskipCommitted<F: Field, C> {
 /// Self-check the uni-skip round polynomial against the verifier's round
 /// checks before anything reaches the transcript: degree bound and
 /// centered-integer-domain round sum.
-fn check_uniskip_round<F: Field + Encoding>(
+pub fn check_uniskip_round<F: Field + Encoding>(
     round_poly: &UnivariatePoly<F>,
     input_claim: F,
     degree: usize,

@@ -1,4 +1,4 @@
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 
 use crate::{
     preprocessing::JoltVerifierPreprocessing,
@@ -13,7 +13,7 @@ use crate::{
 
 pub struct BlindFoldInputs<'a, PCS, VC, ZkProof>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: jolt_crypto::VectorCommitment<Field = PCS::Field>,
 {
     pub checked: &'a CheckedInputs,

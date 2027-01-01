@@ -6,7 +6,7 @@ use jolt_field::{Fp128x8i32, Zero};
 use rayon::prelude::*;
 
 use super::digit_windows::{flush_digit_accumulators, DigitWindows};
-use super::ntt_commit::{PreparedNttCommit, MAX_NTT_POSITIONS};
+use super::ntt_commit::{NttDispatch, PreparedNttCommit};
 use super::source::TraceOneHotColumn;
 use super::traversal::{
     flush_deferred_rank, flush_wide, row_is_committed, trace_block_task_schedule,
@@ -72,13 +72,21 @@ pub(super) fn commit_columns<const D: usize>(
             COMMIT_TASKS_PER_RAYON_WORKER,
         );
         let num_columns = source.rows.num_columns();
-        let ntt_commit = a_rows
-            .first()
-            .and_then(|row| PreparedNttCommit::new(source, plan, row));
-        if ntt_commit.is_some() {
+        let dispatch = match (D, source.one_hot_k, plan.n_a) {
+            (512, 16, 1) => NttDispatch::AnyEligible,
+            // Only wide batches amortize preparation on the additional layouts.
+            // Keep the one- and two-column schedules on digit windows.
+            (256, 16, 1 | 2) | (512, 16, 2) if num_columns >= 32 => NttDispatch::Parallel {
+                full_blocks: prefix_rings / plan.num_positions_per_block,
+                parts: schedule.parts,
+            },
+            _ => NttDispatch::Disabled,
+        };
+        let ntt_commit = PreparedNttCommit::new(source, plan, &a_rows, dispatch);
+        if let Some(ntt_commit) = &ntt_commit {
             // Splitting inside a reconstruction batch repeats inverse transforms
             // and leaves each task with a separately reduced partial commitment.
-            schedule = schedule.with_ring_alignment(MAX_NTT_POSITIONS);
+            schedule = schedule.with_ring_alignment(ntt_commit.max_ntt_positions());
         }
         let _accumulate_span = tracing::info_span!(
             "trace_onehot_commit_accumulate",

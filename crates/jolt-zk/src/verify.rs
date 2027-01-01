@@ -3,7 +3,7 @@ use jolt_field::JoltField;
 use jolt_poly::EqPolynomial;
 use jolt_r1cs::{ConstraintMatrices, MatrixColumnContributions};
 use jolt_sumcheck::{BooleanHypercube, SumcheckClaim};
-use jolt_transcript::{require_no_pow, Encoding, FieldTranscript, Transcript};
+use jolt_transcript::{require_no_pow, CheckedTranscript, Encoding, FieldTranscript, Transcript};
 
 use crate::{
     BlindFoldProof, BlindFoldProtocol, RelaxedError, RelaxedInstance, VerificationError,
@@ -18,6 +18,31 @@ where
     F: JoltField + Encoding,
     Com: Copy + HomomorphicCommitment<F> + Encoding,
 {
+    /// Requires a [`CheckedTranscript`], so
+    /// [`ShapeTranscript`](jolt_transcript::ShapeTranscript) is rejected:
+    ///
+    /// ```compile_fail,E0277
+    /// use jolt_crypto::{HomomorphicCommitment, VectorCommitment};
+    /// use jolt_field::JoltField;
+    /// use jolt_transcript::{
+    ///     ChallengeCodec, DuplexSpongeInit, Encoding, ShapeTranscript, UniformBytes,
+    /// };
+    /// use jolt_zk::{BlindFoldProof, BlindFoldProtocol};
+    ///
+    /// fn reject<F, VC, H>(
+    ///     protocol: &BlindFoldProtocol<F, VC::Output>,
+    ///     proof: &BlindFoldProof<F, VC::Output>,
+    ///     vc_setup: &VC::Setup,
+    ///     transcript: &mut ShapeTranscript<H>,
+    /// ) where
+    ///     F: JoltField + Encoding + ChallengeCodec,
+    ///     VC: VectorCommitment<Field = F>,
+    ///     VC::Output: Copy + HomomorphicCommitment<F> + Encoding,
+    ///     H: DuplexSpongeInit<U = u8> + UniformBytes,
+    /// {
+    ///     let _ = protocol.verify::<VC, _>(proof, vc_setup, transcript);
+    /// }
+    /// ```
     pub fn verify<VC, T>(
         &self,
         proof: &BlindFoldProof<F, Com>,
@@ -26,7 +51,7 @@ where
     ) -> Result<(), VerificationError<F>>
     where
         VC: VectorCommitment<Field = F, Output = Com>,
-        T: FieldTranscript<F>,
+        T: FieldTranscript<F> + CheckedTranscript,
     {
         // BlindFold proofs carry no proof-of-work nonces.
         require_no_pow(T::CHALLENGE_SET).map_err(|_| VerificationError::NeedsProofOfWork)?;

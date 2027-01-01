@@ -201,6 +201,8 @@ pub fn bytecode_read_raf_address_phase_input_values_from_upstream<F: JoltField>(
         outer_is_compressed: outer.is_compressed,
         outer_is_first_in_sequence: outer.is_first_in_sequence,
         outer_is_last_in_sequence: outer.is_last_in_sequence,
+        outer_halt: outer.halt,
+        outer_halt_panic: outer.halt_panic,
         #[cfg(feature = "field-inline")]
         outer_field_add: outer.field_add,
         #[cfg(feature = "field-inline")]
@@ -222,7 +224,7 @@ pub fn bytecode_read_raf_address_phase_input_values_from_upstream<F: JoltField>(
         #[cfg(feature = "field-inline")]
         outer_field_advice_limb: outer.field_advice_limb,
         outer_pc: outer.pc,
-        product_jump: product.jump_flag,
+        product_is_noop: product.is_noop,
         product_branch: product.branch_flag,
         product_write_lookup_output_to_rd: product.write_lookup_output_to_rd,
         product_virtual_instruction: product.virtual_instruction,
@@ -344,7 +346,7 @@ impl<F: JoltField> BytecodeReadRafAddressPhase<F> {
 
     fn num_val_stages(&self) -> usize {
         if self.committed_program {
-            bytecode_reduction::NUM_BYTECODE_VAL_STAGES
+            bytecode_reduction::COMMITTED_BYTECODE_VALUES
         } else {
             0
         }
@@ -362,7 +364,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRafAddressPhase<F> {
         &self,
     ) -> BTreeSet<<AddressPhaseSymbolic as SymbolicSumcheck>::OpeningId> {
         // Committed-program mode absorbs the staged `BytecodeValClaim` columns
-        // beyond the output-`Expr` set (the address-phase intermediate); their
+        // beyond the output-expression set (the address-phase intermediate); their
         // constraining fold happens in stage 6b's bytecode claim reduction.
         let mut openings = self.symbolic().expected_output_openings::<F>();
         openings.extend((0..self.num_val_stages()).map(|i| {

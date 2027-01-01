@@ -44,7 +44,8 @@ fn bench(c: &mut Criterion) {
     // elsewhere NativeBackend is the interpreter and these would duplicate
     // the reference id. One backend outside the measured region, warmed with
     // an un-timed run: iterations must reuse the compile cache, not pay the
-    // one-time AOT compile per iteration.
+    // one-time AOT compile per iteration. The `x86` id also reuses the
+    // previous iteration's row buffer (see `run_x86`).
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
         let mut backend = jolt_tracer_x86::X86TracerBackend::new();

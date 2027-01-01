@@ -389,18 +389,18 @@ fn matrix_bilinear_eval_columns<F: Field>(
 #[expect(clippy::expect_used, reason = "tests should fail loudly")]
 mod tests {
     use super::*;
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
 
     #[test]
     fn violated_constraint() {
         let m = ConstraintMatrices::new(
             1,
             3,
-            vec![vec![(1, Fr::from_u64(1))]],
-            vec![vec![(1, Fr::from_u64(1))]],
-            vec![vec![(2, Fr::from_u64(1))]],
+            vec![vec![(1, Fp128::from_u64(1))]],
+            vec![vec![(1, Fp128::from_u64(1))]],
+            vec![vec![(2, Fp128::from_u64(1))]],
         );
-        let w = vec![Fr::from_u64(1), Fr::from_u64(3), Fr::from_u64(10)];
+        let w = vec![Fp128::from_u64(1), Fp128::from_u64(3), Fp128::from_u64(10)];
         assert_eq!(m.check_witness(&w), Err(0));
     }
 
@@ -410,9 +410,9 @@ mod tests {
         let _ = ConstraintMatrices::new(
             2,
             3,
-            vec![vec![(1, Fr::from_u64(1))]],
-            vec![vec![(1, Fr::from_u64(1))]],
-            vec![vec![(2, Fr::from_u64(1))]],
+            vec![vec![(1, Fp128::from_u64(1))]],
+            vec![vec![(1, Fp128::from_u64(1))]],
+            vec![vec![(2, Fp128::from_u64(1))]],
         );
     }
 
@@ -422,9 +422,9 @@ mod tests {
         let _ = ConstraintMatrices::new(
             1,
             3,
-            vec![vec![(99, Fr::from_u64(1))]],
-            vec![vec![(1, Fr::from_u64(1))]],
-            vec![vec![(2, Fr::from_u64(1))]],
+            vec![vec![(99, Fp128::from_u64(1))]],
+            vec![vec![(1, Fp128::from_u64(1))]],
+            vec![vec![(2, Fp128::from_u64(1))]],
         );
     }
 
@@ -434,24 +434,34 @@ mod tests {
             2,
             3,
             vec![
-                vec![(0, Fr::from_u64(2)), (1, Fr::from_u64(99))],
-                vec![(0, Fr::from_u64(3))],
+                vec![(0, Fp128::from_u64(2)), (1, Fp128::from_u64(99))],
+                vec![(0, Fp128::from_u64(3))],
             ],
-            vec![vec![(0, Fr::from_u64(5))], vec![(2, Fr::from_u64(13))]],
-            vec![vec![(1, Fr::from_u64(17))], vec![(0, Fr::from_u64(7))]],
+            vec![
+                vec![(0, Fp128::from_u64(5))],
+                vec![(2, Fp128::from_u64(13))],
+            ],
+            vec![
+                vec![(1, Fp128::from_u64(17))],
+                vec![(0, Fp128::from_u64(7))],
+            ],
         );
-        let row_weights = [Fr::from_u64(11), Fr::from_u64(19), Fr::from_u64(23)];
+        let row_weights = [
+            Fp128::from_u64(11),
+            Fp128::from_u64(19),
+            Fp128::from_u64(23),
+        ];
 
         let contributions = m
-            .public_column_contributions(&row_weights, 0, Fr::from_u64(3))
+            .public_column_contributions(&row_weights, 0, Fp128::from_u64(3))
             .expect("row weights cover all constraints");
 
         assert_eq!(
             contributions,
             MatrixColumnContributions {
-                a: Fr::from_u64(237),
-                b: Fr::from_u64(165),
-                c: Fr::from_u64(399),
+                a: Fp128::from_u64(237),
+                b: Fp128::from_u64(165),
+                c: Fp128::from_u64(399),
             }
         );
     }
@@ -462,16 +472,19 @@ mod tests {
             2,
             3,
             vec![
-                vec![(0, Fr::from_u64(2)), (1, Fr::from_u64(99))],
-                vec![(0, Fr::from_u64(3)), (2, Fr::from_u64(4))],
+                vec![(0, Fp128::from_u64(2)), (1, Fp128::from_u64(99))],
+                vec![(0, Fp128::from_u64(3)), (2, Fp128::from_u64(4))],
             ],
             vec![
-                vec![(0, Fr::from_u64(5)), (2, Fr::from_u64(7))],
-                vec![(2, Fr::from_u64(13))],
+                vec![(0, Fp128::from_u64(5)), (2, Fp128::from_u64(7))],
+                vec![(2, Fp128::from_u64(13))],
             ],
-            vec![vec![(1, Fr::from_u64(17))], vec![(0, Fr::from_u64(7))]],
+            vec![
+                vec![(1, Fp128::from_u64(17))],
+                vec![(0, Fp128::from_u64(7))],
+            ],
         );
-        let row_weights = [Fr::from_u64(11), Fr::from_u64(19)];
+        let row_weights = [Fp128::from_u64(11), Fp128::from_u64(19)];
 
         let weighted = m
             .weighted_columns(&row_weights, &[0, 2])
@@ -480,9 +493,9 @@ mod tests {
         assert_eq!(
             weighted,
             WeightedMatrixColumns {
-                a: vec![Fr::from_u64(79), Fr::from_u64(76)],
-                b: vec![Fr::from_u64(55), Fr::from_u64(324)],
-                c: vec![Fr::from_u64(133), Fr::from_u64(0)],
+                a: vec![Fp128::from_u64(79), Fp128::from_u64(76)],
+                b: vec![Fp128::from_u64(55), Fp128::from_u64(324)],
+                c: vec![Fp128::from_u64(133), Fp128::from_u64(0)],
             }
         );
     }
@@ -493,17 +506,20 @@ mod tests {
             2,
             4,
             vec![
-                vec![(0, Fr::from_u64(100)), (1, Fr::from_u64(2))],
-                vec![(2, Fr::from_u64(3))],
+                vec![(0, Fp128::from_u64(100)), (1, Fp128::from_u64(2))],
+                vec![(2, Fp128::from_u64(3))],
             ],
             vec![
-                vec![(1, Fr::from_u64(5)), (3, Fr::from_u64(7))],
-                vec![(2, Fr::from_u64(11))],
+                vec![(1, Fp128::from_u64(5)), (3, Fp128::from_u64(7))],
+                vec![(2, Fp128::from_u64(11))],
             ],
-            vec![vec![(3, Fr::from_u64(13))], vec![(1, Fr::from_u64(17))]],
+            vec![
+                vec![(3, Fp128::from_u64(13))],
+                vec![(1, Fp128::from_u64(17))],
+            ],
         );
-        let row_weights = [Fr::from_u64(2), Fr::from_u64(3)];
-        let column_weights = [Fr::from_u64(5), Fr::from_u64(7), Fr::from_u64(11)];
+        let row_weights = [Fp128::from_u64(2), Fp128::from_u64(3)];
+        let column_weights = [Fp128::from_u64(5), Fp128::from_u64(7), Fp128::from_u64(11)];
 
         let value = m
             .linear_form_bilinear_eval(
@@ -511,11 +527,15 @@ mod tests {
                 &column_weights,
                 1,
                 3,
-                [Fr::from_u64(19), Fr::from_u64(23), Fr::from_u64(29)],
+                [
+                    Fp128::from_u64(19),
+                    Fp128::from_u64(23),
+                    Fp128::from_u64(29),
+                ],
             )
             .expect("weights match the selected columns");
 
-        assert_eq!(value, Fr::from_u64(27271));
+        assert_eq!(value, Fp128::from_u64(27271));
     }
 
     #[test]
@@ -523,13 +543,13 @@ mod tests {
         let m = ConstraintMatrices::new(
             2,
             2,
-            vec![vec![(0, Fr::from_u64(1))], vec![(1, Fr::from_u64(2))]],
+            vec![vec![(0, Fp128::from_u64(1))], vec![(1, Fp128::from_u64(2))]],
             vec![Vec::new(), Vec::new()],
             vec![Vec::new(), Vec::new()],
         );
 
         let error = m
-            .public_column_contributions(&[Fr::from_u64(1)], 0, Fr::from_u64(1))
+            .public_column_contributions(&[Fp128::from_u64(1)], 0, Fp128::from_u64(1))
             .expect_err("one row weight cannot cover two constraints");
 
         assert_eq!(
@@ -546,18 +566,18 @@ mod tests {
         let m = ConstraintMatrices::new(
             1,
             3,
-            vec![vec![(1, Fr::from_u64(1))]],
+            vec![vec![(1, Fp128::from_u64(1))]],
             vec![Vec::new()],
             vec![Vec::new()],
         );
 
         let error = m
             .linear_form_bilinear_eval(
-                &[Fr::from_u64(1)],
-                &[Fr::from_u64(1)],
+                &[Fp128::from_u64(1)],
+                &[Fp128::from_u64(1)],
                 1,
                 2,
-                [Fr::from_u64(1), Fr::from_u64(1), Fr::from_u64(1)],
+                [Fp128::from_u64(1), Fp128::from_u64(1), Fp128::from_u64(1)],
             )
             .expect_err("selected column count must match weights");
 
@@ -577,10 +597,10 @@ mod tests {
         let error = m
             .linear_form_bilinear_eval(
                 &[],
-                &[Fr::from_u64(1), Fr::from_u64(1)],
+                &[Fp128::from_u64(1), Fp128::from_u64(1)],
                 usize::MAX,
                 2,
-                [Fr::from_u64(1), Fr::from_u64(1), Fr::from_u64(1)],
+                [Fp128::from_u64(1), Fp128::from_u64(1), Fp128::from_u64(1)],
             )
             .expect_err("column range must not overflow");
 

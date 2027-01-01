@@ -1,6 +1,10 @@
 //! Cross-process lock serializing dory-pcs's URS disk-cache critical section.
 //!
-//! Every Dory caller shares this lock through `jolt-dory`.
+//! Every Dory caller shares this lock through `jolt-dory`, on every curve.
+//! dory-pcs names its URS files per curve (`dory_N.urs` for BN254,
+//! `dory_bls12_381_N.urs` for BLS12-381) in one directory, so the curves never
+//! overwrite each other's files; one shared lock only serializes setups that
+//! could have run in parallel, and no setup takes it twice.
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
@@ -8,7 +12,7 @@ use std::path::PathBuf;
 /// Resolves dory-pcs's cache directory from the same environment variables its
 /// `get_storage_path` reads (`LOCALAPPDATA` first, then `HOME` with
 /// macOS-vs-XDG detection), so the lock file always lands in the directory the
-/// `dory_N.urs` files land in.
+/// URS files land in.
 fn urs_cache_dir() -> Option<PathBuf> {
     let mut dir = if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         PathBuf::from(local_app_data)

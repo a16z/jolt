@@ -13,11 +13,11 @@ use super::group::JoltGroup;
 /// additive notation for uniformity, even though the underlying operation
 /// is Fq12 multiplication. See `Bn254GT` for the mapping.
 pub trait PairingGroup: Clone + Debug + Eq + Sync + Send + 'static {
-    /// Scalar field for G1 and G2 (e.g., BN254 Fr).
+    /// Scalar field for G1 and G2 (e.g., BN254 Fr or BLS12-381 Fr).
     type ScalarField: JoltField;
-    type G1: JoltGroup;
-    type G2: JoltGroup;
-    type GT: JoltGroup;
+    type G1: JoltGroup<ScalarField = Self::ScalarField>;
+    type G2: JoltGroup<ScalarField = Self::ScalarField>;
+    type GT: JoltGroup<ScalarField = Self::ScalarField>;
 
     #[must_use]
     fn pairing(g1: &Self::G1, g2: &Self::G2) -> Self::GT;

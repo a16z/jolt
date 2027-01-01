@@ -1,7 +1,7 @@
 #[cfg(not(feature = "akita"))]
 use jolt::VerifierField as F;
 #[cfg(feature = "akita")]
-use jolt_akita::AkitaField as F;
+use jolt_akita_verifier::AkitaField as F;
 #[cfg(feature = "akita")]
 use jolt_field::PseudoMersenne;
 use jolt_field::{Field, Ring};

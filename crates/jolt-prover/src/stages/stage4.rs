@@ -42,6 +42,7 @@ use jolt_verifier::stages::stage4::{
     VerifiedRamValCheckAdviceContribution,
 };
 use jolt_verifier::{CheckedInputs, VerifierError};
+use tracing::field::Empty;
 
 use crate::recorder::ProofMode;
 use crate::{JoltProverPreprocessing, ProverConfig, ProverError, StageProver as _};
@@ -135,8 +136,14 @@ where
     let values = if openings.is_empty() {
         Vec::new()
     } else {
-        tracing::info_span!("RamInitialOpeningEvaluation::evaluate")
-            .in_scope(|| backend.evaluate_ram_initial_openings(&openings))?
+        tracing::info_span!(
+            "RamInitialOpeningEvaluation::evaluate",
+            kernel = Empty,
+            gang_size = Empty,
+            plan_bytes = Empty,
+            declined = Empty,
+        )
+        .in_scope(|| backend.evaluate_ram_initial_openings(&openings))?
     };
     if values.len() != openings.len() {
         return Err(ProverError::InvariantViolation {

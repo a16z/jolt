@@ -1,3 +1,4 @@
+use super::{build_factors, split_eq_vars};
 use crate::eq::alloc::{check_layout, domain_len, EqAlloc, EqTableError, Global, TableInit};
 use jolt_field::{Accumulator, Field, WithAccumulator};
 #[cfg(feature = "parallel")]
@@ -22,7 +23,8 @@ impl<F: Field> TensorEqTable<F> {
 
     #[track_caller]
     pub fn new_with_scaling<P: PointLike<Coord = F> + ?Sized>(point: &P, scale: F) -> Self {
-        Self::new_with_scaling_and_split(point, scale, point.num_vars() / 2)
+        let outer_vars = split_eq_vars(point.num_vars()).high;
+        Self::new_with_scaling_and_split(point, scale, outer_vars)
     }
 
     /// Factors `scale * eq(point, x)` with `split` most-significant variables
@@ -87,15 +89,11 @@ impl<F: Field> TensorEqTable<F> {
         scale: F,
         policy: A,
     ) -> Result<Self, A::Error> {
-        #[cfg(feature = "parallel")]
-        let (e_out, e_in) = rayon::join(
+        let (e_out, e_in) = build_factors(
+            out_point.num_vars(),
+            in_point.num_vars(),
             || Self::allocate_factor(&out_point, Some(scale), policy),
             || Self::allocate_factor(&in_point, None, policy),
-        );
-        #[cfg(not(feature = "parallel"))]
-        let (e_out, e_in) = (
-            Self::allocate_factor(&out_point, Some(scale), policy),
-            Self::allocate_factor(&in_point, None, policy),
         );
         Ok(Self {
             e_out: e_out?,

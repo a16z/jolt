@@ -24,9 +24,7 @@
 //! (shrinking `lt_hi` and `eq_hi`), then all lo vars (shrinking `lt_lo`).
 //! Total memory stays at 3 · √N throughout.
 
-use jolt_field::JoltField;
-
-use crate::EqPolynomial;
+use crate::{EqPolynomial, PolyField};
 
 /// Split less-than polynomial for efficient sumcheck binding.
 ///
@@ -34,7 +32,7 @@ use crate::EqPolynomial;
 /// values on demand via `LT[j] = lt_hi[j_hi] + eq_hi[j_hi] · lt_lo[j_lo]`.
 ///
 /// Supports HighToLow binding only (MSB first).
-pub struct LtPolynomial<F: JoltField> {
+pub struct LtPolynomial<F: PolyField> {
     lt_lo: Vec<F>,
     lt_hi: Vec<F>,
     eq_hi: Vec<F>,
@@ -42,7 +40,7 @@ pub struct LtPolynomial<F: JoltField> {
     n_hi_vars: usize,
 }
 
-impl<F: JoltField> LtPolynomial<F> {
+impl<F: PolyField> LtPolynomial<F> {
     /// Creates a split LT polynomial for the fixed point `r` (big-endian).
     ///
     /// Splits at `r.len() / 2`: the first half is `r_hi`, the second is `r_lo`.
@@ -140,10 +138,10 @@ impl<F: JoltField> LtPolynomial<F> {
 /// - Right half `y`: `y' = x·r_i` (propagates eq term through x_i=1)
 ///
 /// Time: O(n·2^n). Space: O(2^n).
-fn lt_evals<F: JoltField>(r: &[F]) -> Vec<F> {
+fn lt_evals<F: PolyField>(r: &[F]) -> Vec<F> {
     let n = r.len();
     jolt_utils::math::assert_shiftable_dim(n);
-    let mut evals = jolt_utils::unsafe_allocate_zero_vec(1usize << n);
+    let mut evals = F::zeroed_vec(1usize << n);
     for (i, &ri) in r.iter().rev().enumerate() {
         let (left, right) = evals.split_at_mut(1 << i);
         left.iter_mut().zip(right.iter_mut()).for_each(|(x, y)| {
@@ -155,7 +153,7 @@ fn lt_evals<F: JoltField>(r: &[F]) -> Vec<F> {
 }
 
 #[inline]
-fn bind_in_place<F: JoltField>(v: &mut Vec<F>, challenge: F) {
+fn bind_in_place<F: PolyField>(v: &mut Vec<F>, challenge: F) {
     let half = v.len() / 2;
     for j in 0..half {
         let lo = v[j];
@@ -168,18 +166,18 @@ fn bind_in_place<F: JoltField>(v: &mut Vec<F>, challenge: F) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jolt_field::{Field, Fr};
+    use jolt_field::{Field, Prime128Offset6A23801F as Fp128};
     use num_traits::{One, Zero};
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
-    fn index_to_bits(idx: usize, n: usize) -> Vec<Fr> {
+    fn index_to_bits(idx: usize, n: usize) -> Vec<Fp128> {
         (0..n)
             .map(|i| {
                 if (idx >> (n - 1 - i)) & 1 == 1 {
-                    Fr::one()
+                    Fp128::one()
                 } else {
-                    Fr::zero()
+                    Fp128::zero()
                 }
             })
             .collect()
@@ -193,7 +191,11 @@ mod tests {
                 let table = LtPolynomial::evaluations(&r_bits);
 
                 for x_int in 0..(1u64 << n) {
-                    let expected = if x_int < r_int { Fr::one() } else { Fr::zero() };
+                    let expected = if x_int < r_int {
+                        Fp128::one()
+                    } else {
+                        Fp128::zero()
+                    };
                     assert_eq!(
                         table[x_int as usize], expected,
                         "LT({x_int}, {r_int}) wrong for n={n}"
@@ -207,7 +209,7 @@ mod tests {
     fn split_matches_full_table() {
         let mut rng = ChaCha20Rng::seed_from_u64(99);
         for n in 2..=8 {
-            let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+            let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
             let full_table = LtPolynomial::evaluations(&r);
             let split = LtPolynomial::new(&r);
 
@@ -222,7 +224,7 @@ mod tests {
     fn sumcheck_eval_pair_matches_full_table() {
         let mut rng = ChaCha20Rng::seed_from_u64(123);
         for n in 2..=7 {
-            let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+            let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
             let full_table = LtPolynomial::evaluations(&r);
             let split = LtPolynomial::new(&r);
 
@@ -243,8 +245,8 @@ mod tests {
     fn sequential_bind_converges() {
         let mut rng = ChaCha20Rng::seed_from_u64(200);
         for n in 2..=8 {
-            let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-            let challenges: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+            let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
+            let challenges: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
             let mut split = LtPolynomial::new(&r);
             for &c in &challenges {
@@ -264,8 +266,8 @@ mod tests {
     fn multi_round_bind_matches_full_table() {
         let mut rng = ChaCha20Rng::seed_from_u64(400);
         let n = 6;
-        let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-        let challenges: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
+        let challenges: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let mut split = LtPolynomial::new(&r);
         let mut full = LtPolynomial::evaluations(&r);
@@ -289,8 +291,8 @@ mod tests {
     fn inline_evaluate_matches_table() {
         let mut rng = ChaCha20Rng::seed_from_u64(500);
         for n in 2..=6 {
-            let x: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-            let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+            let x: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
+            let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
             let via_table = {
                 let table = LtPolynomial::evaluations(&r);
@@ -299,7 +301,7 @@ mod tests {
                     .iter()
                     .zip(eq_evals.iter())
                     .map(|(&t, &e)| t * e)
-                    .sum::<Fr>()
+                    .sum::<Fp128>()
             };
 
             let via_inline = LtPolynomial::evaluate(&x, &r);
@@ -310,7 +312,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceeds usize shift width")]
     fn evaluations_rejects_shift_overflowing_dimension() {
-        let r = vec![Fr::one(); usize::BITS as usize];
+        let r = vec![Fp128::one(); usize::BITS as usize];
         let _ = LtPolynomial::evaluations(&r);
     }
 }

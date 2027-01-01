@@ -521,7 +521,7 @@ impl Program {
 ///
 /// The built-in `dev` and `test` profiles emit to `debug`, and `bench` emits to
 /// `release`; custom profiles use their own name.
-fn profile_output_dir(profile: Option<&str>) -> &str {
+pub fn profile_output_dir(profile: Option<&str>) -> &str {
     match profile {
         None | Some("release" | "bench") => "release",
         Some("dev" | "test") => "debug",

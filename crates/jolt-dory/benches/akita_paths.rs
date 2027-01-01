@@ -52,7 +52,7 @@ use jolt_dory::{DoryCommitment, DoryHint, DoryScheme};
 use jolt_field::{Fr, JoltField, Ring, Zero};
 use jolt_openings::{
     BatchOpeningScheme, CommitmentScheme, EvaluationClaim, PrefixPackedClaims, PrefixPackedLayout,
-    VerifierOpeningClaim,
+    VerifierCommitmentScheme, VerifierOpeningClaim,
 };
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{prover_transcript, Blake2b512};
@@ -515,7 +515,7 @@ fn packed_batch_commit(case: &AkitaBatchCase) -> (jolt_akita::AkitaCommitment, A
 fn packed_batch_open(
     case: &AkitaBatchCase,
     hint: AkitaProverHint,
-) -> <AkitaScheme as CommitmentScheme>::Proof {
+) -> <AkitaScheme as VerifierCommitmentScheme>::Proof {
     let mut transcript = prover_transcript::<Blake2b512>(
         &jolt_transcript::protocol_tag(b"jolt-akita/packed-batch-bench"),
         b"",

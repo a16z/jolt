@@ -7,9 +7,11 @@ use crate::protocols::jolt::geometry::claim_reductions::hamming_weight::{
 };
 use crate::protocols::jolt::{
     HammingWeightClaimReductionChallenge, HammingWeightClaimReductionPublic, JoltChallengeId,
-    JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+    JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
-use crate::{derived, opening, InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck};
+use crate::{
+    derived, opening, FactoredExpr, InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck,
+};
 
 /// Produced one-hot `Ra` opening claims, grouped by family (instruction,
 /// bytecode, RAM) in canonical layout order. Every produced opening shares the
@@ -108,8 +110,8 @@ impl SymbolicSumcheck for ClaimReduction {
         input
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        let mut output = JoltExpr::zero();
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        let mut output = FactoredExpr::zero();
 
         for (i, polynomial) in self.shape.layout.polynomials().enumerate() {
             let mut output_coeff = gamma_power_expr(3 * i + 1)
@@ -119,7 +121,8 @@ impl SymbolicSumcheck for ClaimReduction {
             if has_hamming_weight_leg(polynomial) {
                 output_coeff = gamma_power_expr(3 * i) + output_coeff;
             }
-            output = output + output_coeff * opening(reduced_claim(polynomial));
+            output = output
+                + FactoredExpr::product(vec![output_coeff, opening(reduced_claim(polynomial))]);
         }
 
         output

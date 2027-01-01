@@ -11,7 +11,7 @@ pub(super) fn add_stage6b<PCS, VC, ZkProof>(
     values: &mut SourceValues<PCS::Field>,
 ) -> Result<Builder<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     VC::Output: Clone,
 {
@@ -532,7 +532,7 @@ mod field_inline_tests {
 
         let symbolic = ReadRafCyclePhase::new((dimensions, NUM_BYTECODE_VAL_STAGES));
         let openings = bytecode::read_raf_output_openings(dimensions);
-        let lowered = map_expr(symbolic.output_expression::<Fr>()).evaluate(
+        let lowered = map_output_expr(symbolic.output_expression::<Fr>()).evaluate(
             |id| match id {
                 ComposedOpeningId::Jolt(id) => openings
                     .bytecode_ra

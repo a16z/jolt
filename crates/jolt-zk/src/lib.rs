@@ -1,4 +1,14 @@
-//! Generic BlindFold claim, protocol, layout, and verifier-equation types.
+//! Zero knowledge for Jolt: generic BlindFold claim, protocol, layout and
+//! verifier-equation types, and the masking front end ([`masking`]).
+//!
+//! **Deprecated (BlindFold only):** The BlindFold items gated behind
+//! `cfg(feature = "blindfold")` and `cfg(feature = "prover")` are scheduled
+//! for removal in [a16z/jolt#2675](https://github.com/a16z/jolt/issues/2675)
+//! as Jolt migrates to [Whiteout](https://github.com/a16z/jolt/pull/2657)
+//! over Akita. The [`masking`] and [`secret`] modules, along with the
+//! `masking-prover` and `test-support` features, are retained for Whiteout;
+//! callers that need only the masking prover should enable `masking-prover`
+//! directly instead of `prover`.
 
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).
@@ -22,6 +32,7 @@ mod assignment;
 mod builder;
 #[cfg(feature = "blindfold")]
 mod error;
+pub mod masking;
 #[cfg(feature = "blindfold")]
 mod proof;
 #[cfg(feature = "blindfold")]
@@ -32,6 +43,7 @@ mod prove;
 pub mod r1cs;
 #[cfg(feature = "blindfold")]
 mod relaxed;
+pub mod secret;
 #[cfg(feature = "blindfold")]
 mod statements;
 #[cfg(feature = "blindfold")]

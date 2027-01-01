@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use jolt_algebra::Ring;
 
-use crate::{Expr, Source, SumcheckDomain};
+use crate::{Expr, FactoredExpr, Source, SumcheckDomain};
 
 /// Pure symbolic description of one sumcheck relation: its id, sumcheck spec, and
 /// input/output algebra over the relation's id types. The expression methods are
@@ -53,37 +53,48 @@ pub trait SymbolicSumcheck {
     /// The sumcheck round count, derived from [`Shape`](Self::Shape).
     fn rounds(&self) -> usize;
 
-    /// The per-round degree bound, derived from [`Shape`](Self::Shape).
+    /// The declared degree upper bound for every round, derived from [`Shape`](Self::Shape).
     fn degree(&self) -> usize;
+
+    /// The degree bound of the relation's own round `round` (`0..rounds()`),
+    /// at most [`degree`](Self::degree). A batch bounds each round by the
+    /// largest degree its active members declare for it
+    /// (`jolt_sumcheck::DegreeSchedule::batched`), so a relation whose phases
+    /// have lower degree states them here. Defaults to `degree()`.
+    fn round_degree(&self, _round: usize) -> usize {
+        self.degree()
+    }
 
     fn input_expression<F: Ring>(
         &self,
     ) -> Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
     fn output_expression<F: Ring>(
         &self,
-    ) -> Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
+    ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
 
-    /// The distinct opening ids this relation *produces*, read off its
-    /// [`output_expression`](Self::output_expression) — which references every
-    /// produced opening, expanded by the size parameters (it loops over indexed
-    /// families like lookup tables and RA chunks). This is the relation's expected
-    /// output-claim shape, derived symbolically so no relation hand-writes it; it
-    /// holds because the output check constrains every produced opening (an
-    /// unconstrained produced opening would be unsound). The field `F` only
-    /// instantiates the expression — the ids are field-independent.
+    /// The distinct opening ids visited by
+    /// [`FactoredExpr::sources`](FactoredExpr::sources) on
+    /// [`output_expression`](Self::output_expression).
+    ///
+    /// Structurally dead products (a zero outer coefficient or an empty factor)
+    /// contribute no ids; live factors that evaluate to zero at runtime still
+    /// retain their ids.
+    ///
+    /// This is only the expression-referenced opening set, not necessarily the
+    /// full wire set absorbed into the transcript. Relations that emit extra
+    /// staged openings or skip aliased openings (for example Stage 2
+    /// `WriteLookupOutputToRD`/`VirtualInstruction` or Stage 6a committed
+    /// bytecode staged openings) adjust this set in
+    /// `ConcreteSumcheck::wire_output_openings`.
     fn expected_output_openings<F: Ring>(&self) -> BTreeSet<Self::OpeningId>
     where
         Self::OpeningId: Ord,
     {
-        referenced_openings([self.output_expression::<F>()])
+        referenced_openings(self.output_expression::<F>().into_factors())
     }
 }
 
 /// The distinct opening ids referenced by `expressions`.
-///
-/// A relation whose output is a product of factors can pass the factors
-/// instead of their expansion when no product term cancels: then the product
-/// references exactly the openings of its factors.
 pub fn referenced_openings<F, O: Ord, D, C>(
     expressions: impl IntoIterator<Item = Expr<F, O, D, C>>,
 ) -> BTreeSet<O> {

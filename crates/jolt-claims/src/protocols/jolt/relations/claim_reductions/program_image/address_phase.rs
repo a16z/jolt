@@ -6,7 +6,7 @@ use crate::protocols::jolt::geometry::claim_reductions::program_image::{
     cycle_phase_program_image_opening, final_output_expr,
 };
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
     PrecommittedReductionDimensions,
 };
 use crate::{opening, InputClaims, OutputClaims, SymbolicSumcheck};
@@ -65,11 +65,15 @@ impl SymbolicSumcheck for AddressPhase {
         TWO_PHASE_DEGREE_BOUND
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        self.shape.address_round_degree(round)
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         opening(cycle_phase_program_image_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        final_output_expr()
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        final_output_expr().into()
     }
 }

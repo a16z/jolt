@@ -29,6 +29,7 @@ use jolt_verifier::stages::stage1::outputs::{
     Stage1BatchInputClaims, Stage1BatchSumchecks, Stage1ClearOutput, Stage1OutputClaims,
 };
 use jolt_verifier::stages::uniskip::draw_spartan_outer_tau;
+use tracing::field::Empty;
 
 use crate::recorder::ProofMode;
 use crate::{ProverError, StageProver as _};
@@ -69,8 +70,14 @@ where
     // Backend-neutral kernel-seam spans at the call boundary, so every
     // `UniskipKernel` implementation inherits them — see the taxonomy's
     // kernel-seam contract.
-    tracing::info_span!("SpartanOuterUniskip::prepare")
-        .in_scope(|| backend.prepare_outer_uniskip(log_t, &tau))?;
+    tracing::info_span!(
+        "SpartanOuterUniskip::prepare",
+        kernel = Empty,
+        gang_size = Empty,
+        plan_bytes = Empty,
+        declined = Empty,
+    )
+    .in_scope(|| backend.prepare_outer_uniskip(log_t, &tau))?;
 
     let uniskip_poly = tracing::info_span!("SpartanOuterUniskip::first_round_poly")
         .in_scope(|| backend.outer_uniskip_poly())?;
@@ -91,7 +98,9 @@ where
         ),
     };
     // The committed path grinds no stage-1 nonce, matching the verifier's ZK
-    // branch (ZK runs over BN254 only, where no site needs one).
+    // branch: the committed sumcheck and BlindFold call
+    // `jolt_transcript::require_no_pow`, which rejects any field in which a
+    // site would need one.
     #[cfg(feature = "zk")]
     let pow_nonce = None;
     #[cfg(not(feature = "zk"))]
@@ -226,7 +235,6 @@ mod field_inline_zk {
     use jolt_crypto::{Bn254G1, Pedersen, PedersenSetup};
     use jolt_dory::DoryScheme;
     use jolt_field::Fr;
-    use jolt_program::preprocess::ram::RamWordMasks;
     use jolt_transcript::{prover_transcript, Keccak, ProverState};
     use jolt_verifier::stages::uniskip::{self, UniskipParams};
     use jolt_verifier::stages::PrecommittedSchedule;
@@ -256,8 +264,8 @@ mod field_inline_zk {
         )
         .unwrap();
 
-        // The committed shell carries the composed 50 output-claim values
-        // (45 common openings + five field value/product openings), row-committed in
+        // The committed shell carries the composed 51 output-claim values
+        // (46 common openings + five field value/product openings), row-committed in
         // capacity-sized chunks — the shape the verifier's
         // `composed_output_claim_count` check derives.
         let total: usize = out
@@ -266,7 +274,7 @@ mod field_inline_zk {
             .iter()
             .map(Vec::len)
             .sum();
-        assert_eq!(total, 50);
+        assert_eq!(total, 51);
         let row_lens: Vec<usize> = out
             .committed_witness
             .output_claim_rows
@@ -274,7 +282,7 @@ mod field_inline_zk {
             .map(Vec::len)
             .collect();
         let expected_row_lens: Vec<usize> = {
-            let mut remaining = 50usize;
+            let mut remaining = 51usize;
             let mut lens = Vec::new();
             while remaining > 0 {
                 let take = remaining.min(CAPACITY);
@@ -287,7 +295,7 @@ mod field_inline_zk {
         let committed = out.sumcheck_proof.as_committed().unwrap();
         assert_eq!(
             committed.output_claims.commitments.len(),
-            50usize.div_ceil(CAPACITY)
+            51usize.div_ceil(CAPACITY)
         );
 
         let checked = CheckedInputs {
@@ -297,7 +305,7 @@ mod field_inline_zk {
             ram_K: 1 << 4,
             entry_address: ENTRY,
             preprocessing_digest: [0u8; 32],
-            ram_word_masks: RamWordMasks::default(),
+            write_protected_word_intervals: Vec::new(),
             untrusted_advice_commitment_present: false,
             trusted_advice_commitment_present: false,
             vc_capacity: Some(CAPACITY),

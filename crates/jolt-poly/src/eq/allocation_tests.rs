@@ -1,6 +1,11 @@
 use super::EqPolynomial;
-use crate::{eq_index, Budget, PointRef, TensorEqTable};
-use jolt_field::{impl_ring_ops, Field, Fr, Ring};
+use crate::{
+    eq_index, Budget, EqPlusOnePolynomial, LtPolynomial, MultilinearPoly, OneHotPolynomial,
+    PointRef, Polynomial, TensorEqTable,
+};
+use jolt_field::{
+    impl_ring_ops, Field, NaiveAccumulator, Prime128Offset6A23801F as Fp128, Ring, WithAccumulator,
+};
 use jolt_utils::alloc::{try_zeroed_vec, zeroed_vec, ZeroAllocError};
 use num_traits::Zero;
 use rand_core::RngCore;
@@ -8,14 +13,15 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::num::NonZeroU8;
 
 /// This field's representation deliberately forbids all-zero bytes.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct NonZeroRepr {
     tag: NonZeroU8,
-    value: Fr,
+    value: Fp128,
 }
 
 impl NonZeroRepr {
-    fn new(value: Fr) -> Self {
+    fn new(value: Fp128) -> Self {
         Self {
             tag: NonZeroU8::new(1).unwrap(),
             value,
@@ -25,7 +31,7 @@ impl NonZeroRepr {
 
 impl Default for NonZeroRepr {
     fn default() -> Self {
-        Self::new(Fr::zero())
+        Self::new(Fp128::zero())
     }
 }
 
@@ -41,21 +47,21 @@ impl_ring_ops!(impl[] NonZeroRepr {
     mul(a, b): Self::new(a.value * b.value),
     neg(a): Self::new(-a.value),
     zero: Self::default(),
-    one: Self::new(Fr::from_u64(1)),
+    one: Self::new(Fp128::from_u64(1)),
 });
 
 impl Ring for NonZeroRepr {
     fn from_u64(v: u64) -> Self {
-        Self::new(Fr::from_u64(v))
+        Self::new(Fp128::from_u64(v))
     }
     fn from_i64(v: i64) -> Self {
-        Self::new(Fr::from_i64(v))
+        Self::new(Fp128::from_i64(v))
     }
     fn from_u128(v: u128) -> Self {
-        Self::new(Fr::from_u128(v))
+        Self::new(Fp128::from_u128(v))
     }
     fn from_i128(v: i128) -> Self {
-        Self::new(Fr::from_i128(v))
+        Self::new(Fp128::from_i128(v))
     }
 }
 
@@ -64,8 +70,15 @@ impl Field for NonZeroRepr {
         self.value.inverse().map(Self::new)
     }
     fn random<R: RngCore>(rng: &mut R) -> Self {
-        Self::new(Fr::random(rng))
+        Self::new(Fp128::random(rng))
     }
+}
+
+impl WithAccumulator for NonZeroRepr {
+    type SumAccumulator = NaiveAccumulator<Self>;
+    type Accumulator = NaiveAccumulator<Self>;
+    type SmallScalarAccumulator = NaiveAccumulator<Self>;
+    type SignedProductAccumulator = NaiveAccumulator<Self>;
 }
 
 fn generic_callers<F: Field>(r: &[F]) {
@@ -102,11 +115,36 @@ fn non_marker_fields_initialize_values_safely() {
 }
 
 #[test]
+fn polynomial_tables_use_the_fields_zero_representation() {
+    let zero = NonZeroRepr::zero();
+    let one = NonZeroRepr::from_u64(1);
+    let two = NonZeroRepr::from_u64(2);
+    let three = NonZeroRepr::from_u64(3);
+
+    let (eq, successor) = EqPlusOnePolynomial::evals(&[one, zero], None);
+    assert_eq!(eq, [zero, zero, one, zero]);
+    assert_eq!(successor, [zero, zero, zero, one]);
+    assert_eq!(
+        LtPolynomial::evaluations(&[one, zero]),
+        [one, one, zero, zero]
+    );
+
+    let one_hot = OneHotPolynomial::new(2, vec![Some(1), None]);
+    assert_eq!(
+        MultilinearPoly::<NonZeroRepr>::to_dense(&one_hot).as_ref(),
+        [zero, one, zero, zero]
+    );
+    assert_eq!(one_hot.fold_rows(&[two, three], 1), [zero, two]);
+    let dense = Polynomial::new(vec![one, two, zero, three]);
+    assert_eq!(dense.fold_rows(&[two, one], 1), [two, two + two + three]);
+}
+
+#[test]
 fn zeroed_allocations_distinguish_overflow_from_empty_requests() {
     assert!(matches!(
-        try_zeroed_vec::<Fr>(usize::MAX),
+        try_zeroed_vec::<Fp128>(usize::MAX),
         Err(ZeroAllocError::CapacityOverflow)
     ));
-    assert!(std::panic::catch_unwind(|| zeroed_vec::<Fr>(usize::MAX)).is_err());
-    assert_eq!(try_zeroed_vec::<Fr>(0), Ok(Vec::new()));
+    assert!(std::panic::catch_unwind(|| zeroed_vec::<Fp128>(usize::MAX)).is_err());
+    assert_eq!(try_zeroed_vec::<Fp128>(0), Ok(Vec::new()));
 }

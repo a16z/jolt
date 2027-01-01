@@ -7,19 +7,24 @@
 //! otherwise it completes here, opening the committed polynomial under a
 //! final output weight.
 //!
-//! Because the produced opening point is the (reverse-ordered) cycle opening
-//! point while the scale is evaluated at the Dory-permuted point, each relation
-//! OVERRIDES [`ConcreteSumcheck::expected_output`] to recover the scale from the
-//! produced opening point via the layout's `cycle_phase_*_at_opening_point`
-//! helpers; see `PrecommittedClaimReduction::cycle_phase_permuted_from_opening_point`.
+//! Each relation OVERRIDES [`ConcreteSumcheck::expected_output`] to evaluate the
+//! scale at the produced opening point via the layout's
+//! `cycle_phase_*_at_opening_point` helpers. Soundness: when the reduction
+//! completes here, stage 8 opens the commitment at that same point, so the
+//! final check binds the claim to the committed polynomial. In every layout
+//! that finishes in the cycle phase the point follows the commitment layout's
+//! variable order; `PrecommittedClaimReduction::new` rejects a cycle-final
+//! layout where it would not.
 //! The output expression is bypassed (not the `derive_output_term` path) because the
 //! produced opening id is dynamic in `has_address_phase`; the override computes
 //! exactly the formula value, so the clear path and BlindFold stay in sync.
 
+#[cfg(all(feature = "akita", feature = "field-inline"))]
+use jolt_claims::protocols::composed::geometry::committed_bytecode::FieldRegisterLaneInputs;
 use jolt_claims::protocols::jolt::geometry::claim_reductions::advice::ram_val_check_advice_opening;
-use jolt_claims::protocols::jolt::geometry::claim_reductions::bytecode::{
-    lane_weights, BytecodeLaneWeightInputs,
-};
+#[cfg(not(all(feature = "akita", feature = "field-inline")))]
+use jolt_claims::protocols::jolt::geometry::claim_reductions::bytecode::lane_weights;
+use jolt_claims::protocols::jolt::geometry::claim_reductions::bytecode::BytecodeLaneWeightInputs;
 use jolt_claims::protocols::jolt::relations;
 pub use jolt_claims::protocols::jolt::relations::claim_reductions::advice::{
     TrustedAdviceCyclePhaseInputClaims, TrustedAdviceCyclePhaseOutputClaims,
@@ -415,11 +420,17 @@ impl<F: JoltField> BytecodeReductionCyclePhase<F> {
 pub fn bytecode_reduction_weights<F: JoltField>(
     layout: &BytecodeClaimReductionLayout,
     lane_inputs: BytecodeLaneWeightInputs<'_, F>,
+    #[cfg(all(feature = "akita", feature = "field-inline"))] field: FieldRegisterLaneInputs<'_, F>,
     bytecode_r_address: &[F],
 ) -> Result<BytecodeReductionWeights<F>, VerifierError> {
     let address_point = layout
         .address_point(bytecode_r_address)
         .map_err(bytecode_public_failed)?;
+    #[cfg(all(feature = "akita", feature = "field-inline"))]
+    let lane_weights = field
+        .lane_weights(lane_inputs)
+        .map_err(bytecode_public_failed)?;
+    #[cfg(not(all(feature = "akita", feature = "field-inline")))]
     let lane_weights = lane_weights(lane_inputs).map_err(bytecode_public_failed)?;
     Ok(BytecodeReductionWeights {
         r_bc: address_point,

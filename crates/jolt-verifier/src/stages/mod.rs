@@ -12,7 +12,7 @@ use jolt_claims::protocols::jolt::{
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_lookup_tables::XLEN as RISCV_XLEN;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 
 use crate::preprocessing::JoltVerifierPreprocessing;
 use crate::proof::JoltProof;
@@ -51,7 +51,7 @@ pub fn build_formula_dimensions<PCS, VC, ZkProof>(
     stage: JoltRelationId,
 ) -> Result<JoltFormulaDimensions, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     formula_dimensions_from_parts(

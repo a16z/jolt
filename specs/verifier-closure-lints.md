@@ -17,6 +17,10 @@
 > `indexing_slicing` and `#![forbid(unsafe_code)]`. The closure is now **20 crates**, and
 > **15** of them carry `#![forbid(unsafe_code)]`.
 
+> **Addendum:** `jolt-akita-verifier` carries the same crate-root lint set as
+> `jolt-akita`. CI checks its normal dependency graph with and without default
+> features to keep prover code and entropy out of the verifier crate.
+
 ## Summary
 
 `jolt-verifier` is the protocol-defining crate and consumes untrusted proof bytes; in WASM and embedded deployments a panic is a denial of service. The workspace lints already deny `panic!`/`unwrap`/`expect`/`todo!`/`unimplemented!` and undocumented unsafe, but leave the remaining panic and UB sources unconstrained: slice indexing (`a[i]`), `unreachable!`, silently wrapping release-mode arithmetic, and `unsafe` itself. This spec adds mechanically enforced, per-crate lint discipline over the verifier's runtime crate set, and fixes or explicitly justifies every existing violation. Survey (2026-07-26, clippy 1.95, lib targets only):

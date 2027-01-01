@@ -21,6 +21,7 @@ use jolt_claims::protocols::jolt::{JoltRelationId, TraceDimensions};
 use jolt_claims::NoChallenges;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
+use jolt_kernels::uniskip::ProductUniskipUpstream;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
 use jolt_program::preprocess::PublicIoMemory;
@@ -49,6 +50,7 @@ use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking
 use jolt_verifier::stages::stage2::{product_tau_low, stage2_batch_input_values_from_upstream};
 use jolt_verifier::stages::uniskip::draw_spartan_product_tau_high;
 use jolt_verifier::{CheckedInputs, VerifierError};
+use tracing::field::Empty;
 
 use crate::recorder::ProofMode;
 use crate::{ProverConfig, ProverError, StageProver as _};
@@ -105,19 +107,28 @@ where
     // Backend-neutral kernel-seam spans at the call boundary, so every
     // `UniskipKernel` implementation inherits them — see the taxonomy's
     // kernel-seam contract.
-    tracing::info_span!("SpartanProductUniskip::prepare")
-        .in_scope(|| backend.prepare_product_uniskip(log_t, &tau_low))?;
+    tracing::info_span!(
+        "SpartanProductUniskip::prepare",
+        kernel = Empty,
+        gang_size = Empty,
+        plan_bytes = Empty,
+        declined = Empty,
+    )
+    .in_scope(|| backend.prepare_product_uniskip(log_t, &tau_low))?;
 
     let tau_high_pow_nonce = grind_pow::<F, _>(PowSite::Stage2TauHigh, transcript)?;
     let tau_high: F = draw_spartan_product_tau_high(transcript)?;
-    let uniskip_relation = ProductUniskip::new(product_dimensions, tau_high);
+    let uniskip_relation = ProductUniskip::new(product_dimensions, tau_high, public_io.panic);
     // The field-inline lane inputs enter the composed input claim exactly as on the
     // verifier — composed through the shared seam, before `input_claim`.
-    let uniskip_inputs = product_uniskip_input_values_from_stage1(stage1);
+    let upstream = ProductUniskipUpstream {
+        openings: product_uniskip_input_values_from_stage1(stage1),
+        claimed_panic: public_io.panic,
+    };
     let uniskip_input_claim =
-        uniskip_relation.input_claim(&uniskip_inputs, &NoChallenges::default())?;
+        uniskip_relation.input_claim(&upstream.openings, &NoChallenges::default())?;
     let uniskip_poly = tracing::info_span!("SpartanProductUniskip::first_round_poly")
-        .in_scope(|| backend.product_uniskip_poly(&[tau_high], &uniskip_inputs))?;
+        .in_scope(|| backend.product_uniskip_poly(&[tau_high], &upstream))?;
     // The canonical composed lane domain also determines the verifier's uni-skip check.
     let proved_uniskip = mode.prove_uniskip(
         uniskip_poly,
@@ -140,7 +151,7 @@ where
             read_write_dimensions,
             log_k,
             tau_low.clone(),
-            checked.ram_word_masks.clone(),
+            checked.write_protected_word_intervals.clone(),
         ),
         product_remainder: ProductRemainder::new(
             product_dimensions,
@@ -411,7 +422,7 @@ mod field_inline_zk {
                 read_write_dimensions,
                 log_k,
                 tau_low.clone(),
-                checked.ram_word_masks.clone(),
+                checked.write_protected_word_intervals.clone(),
             ),
             product_remainder: ProductRemainder::new(
                 product_dimensions,

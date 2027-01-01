@@ -7,6 +7,8 @@
 //! the staged `BytecodeReadRafAddrClaim` intermediate produced by the stage-6a
 //! address phase.
 
+#[cfg(all(feature = "akita", feature = "field-inline"))]
+use jolt_claims::protocols::field_inline::geometry::bytecode::FieldBytecodeLeg;
 pub use jolt_claims::protocols::jolt::geometry::bytecode::READ_RAF_CYCLE_STAGES;
 #[cfg(feature = "akita")]
 pub use jolt_claims::protocols::jolt::lattice::relations::read_raf::LatticeBytecodeReadRafOutputClaims;
@@ -20,10 +22,13 @@ use jolt_claims::protocols::jolt::JoltOpeningId;
 use jolt_claims::protocols::jolt::{
     geometry::{
         bytecode::{
-            self, BytecodeReadRafCommittedEvaluationInputs, BytecodeReadRafDimensions,
-            BytecodeReadRafPublicValues, BytecodeReadRafStageValueInputs,
+            self, BytecodeReadRafCommittedEvaluationInputs, BytecodeReadRafCommittedPublicValues,
+            BytecodeReadRafDimensions, BytecodeReadRafPublicValues,
+            BytecodeReadRafStageValueInputs,
         },
-        claim_reductions::bytecode::{bytecode_val_stage_opening, NUM_BYTECODE_VAL_STAGES},
+        claim_reductions::bytecode::{
+            bytecode_val_stage_opening, COMMITTED_BYTECODE_VALUES, NUM_BYTECODE_VAL_STAGES,
+        },
         dimensions::committed_address_chunks,
     },
     BytecodeReadRafChallenge, BytecodeReadRafPublic, JoltChallengeId, JoltDerivedId,
@@ -110,13 +115,9 @@ fn cycle_symbolic_committed(dimensions: BytecodeReadRafDimensions) -> CycleSymbo
 
 /// The stage-6b bytecode read-RAF cycle phase, full-program mode.
 ///
-/// Its expected output is the bytecode-table public values evaluated at
-/// `(r_address, r_cycle)` folded against the committed `BytecodeRa` product — the
-/// same quantity `read_raf`'s output expression computes. The table depends only
-/// on the address variables, so the `O(2^log_k)` fold against `eq(r_address)` runs
-/// once at construction (clear mode only) and the cycle-dependent factors are
-/// attached in [`ConcreteSumcheck::expected_output`], which it OVERRIDES to
-/// evaluate the publics once and reuse the `expected_output_from_publics` helper.
+/// When the caller supplies rows, construction folds the bytecode table once
+/// against `eq(r_address)`. The verifier combines the fold with the cycle factors.
+/// The BlindFold verifier omits the rows and computes public values during lowering.
 #[derive(Clone)]
 pub struct BytecodeReadRaf<F: JoltField> {
     symbolic: CycleSymbolic,
@@ -356,6 +357,58 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRaf<F> {
         output_points: &BytecodeReadRafCycleOutputClaims<Vec<F>>,
         challenges: &BytecodeReadRafCyclePhaseChallenges<F>,
     ) -> Result<F, VerifierError> {
+        #[cfg(not(feature = "akita"))]
+        {
+            let (base_public_values, _, _) = self.output_publics(output_points)?;
+            expected_output_from_publics(
+                self.dimensions,
+                &base_public_values,
+                &output_values.bytecode_ra,
+                challenges.gamma,
+            )
+        }
+        #[cfg(feature = "akita")]
+        self.with_output_derive(output_points, challenges, |derived| {
+            let output_openings = bytecode::read_raf_output_openings(self.dimensions);
+            if output_values.bytecode_ra.len() != output_openings.bytecode_ra.len() {
+                return Err(public_input_failed(format!(
+                    "bytecode RA claim count mismatch: expected {}, got {}",
+                    output_openings.bytecode_ra.len(),
+                    output_values.bytecode_ra.len()
+                )));
+            }
+            let table = bytecode_ra_table(&output_openings.bytecode_ra, &output_values.bytecode_ra);
+            self.symbolic().output_expression::<F>().try_evaluate(
+                |id| {
+                    if *id == bytecode::fused_inc_read_raf_opening() {
+                        return Ok(output_values.fused_inc);
+                    }
+                    bytecode_ra_value(&table, id)
+                        .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
+                },
+                |id| match id {
+                    JoltChallengeId::BytecodeReadRaf(BytecodeReadRafChallenge::Gamma) => {
+                        Ok(challenges.gamma)
+                    }
+                    _ => Err(VerifierError::MissingStageClaimChallenge { id: (*id).into() }),
+                },
+                derived,
+            )
+        })
+    }
+}
+
+type OutputPublics<F> = (
+    BytecodeReadRafPublicValues<F>,
+    BytecodeReadRafCommittedPublicValues<F, 0>,
+    [F; NUM_BYTECODE_VAL_STAGES],
+);
+
+impl<F: JoltField> BytecodeReadRaf<F> {
+    fn output_publics(
+        &self,
+        output_points: &BytecodeReadRafCycleOutputClaims<Vec<F>>,
+    ) -> Result<OutputPublics<F>, VerifierError> {
         let opening_point = output_points
             .bytecode_ra()
             .first()
@@ -368,14 +421,15 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRaf<F> {
         // The cycle-dependent public factors (`stage_cycle_eqs`, the RAF terms,
         // `entry`) are exactly the committed-mode publics; combining them with the
         // construction-time address fold reproduces the full-mode publics.
-        let committed = bytecode::read_raf_committed_public_values::<F>(
-            BytecodeReadRafCommittedEvaluationInputs {
+        let committed =
+            bytecode::read_raf_committed_public_values(BytecodeReadRafCommittedEvaluationInputs {
                 r_address: &self.r_address,
                 r_cycle,
                 stage_cycle_points: self.stage_cycle_points.each_ref().map(Vec::as_slice),
+                extra_cycle_points: [],
                 entry_bytecode_index: self.entry_bytecode_index,
-            },
-        );
+            })
+            .map_err(public_input_failed)?;
         // The base monolith publics carry the five gamma'd stages; the
         // lattice store fold feeds the fused-inc stage resolution below.
         let mut folded_stage_values = [F::zero(); bytecode::BYTECODE_STAGE_GAMMA_COUNTS.len()];
@@ -409,80 +463,58 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRaf<F> {
             }
             composed
         };
-        #[cfg(not(feature = "akita"))]
-        {
-            expected_output_from_publics(
-                self.dimensions,
-                &base_public_values,
-                &output_values.bytecode_ra,
-                challenges.gamma,
-            )
-        }
-        // The Akita fused-inc stages: the store fold (and its complement)
-        // bound to the four consuming relations' cycle points, resolved
-        // through the lattice cycle output expression against the `FusedInc`
-        // opening.
-        #[cfg(feature = "akita")]
-        {
-            // The four fused-inc consumer stages resolve from the staged store
-            // fold (its complement for the register legs) against their own
-            // cycle eqs; the `FusedInc` factor is the relation's own opening.
-            let base_stages = NUM_BYTECODE_VAL_STAGES - 1;
-            // The store stage is the last staged wire (index `base_stages`).
-            let store_at_r_address = *stage_values_at_r_address
-                .last()
-                .ok_or_else(|| public_input_failed("bytecode stage fold is empty"))?;
-            let fused_stage_value = |stage: usize| -> Result<F, VerifierError> {
-                let address_fold = if stage < base_stages + 2 {
-                    store_at_r_address
-                } else {
-                    F::one() - store_at_r_address
-                };
-                let cycle_eq = committed
-                    .stage_cycle_eqs
-                    .get(stage)
-                    .ok_or_else(|| public_input_failed("missing fused stage cycle point"))?;
-                Ok(address_fold * *cycle_eq)
+        Ok((base_public_values, committed, stage_values_at_r_address))
+    }
+
+    #[cfg(feature = "akita")]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "Only bytecode derived IDs belong to this relation"
+    )]
+    fn with_output_derive<R>(
+        &self,
+        output_points: &BytecodeReadRafCycleOutputClaims<Vec<F>>,
+        challenges: &BytecodeReadRafCyclePhaseChallenges<F>,
+        run: impl FnOnce(
+            &mut dyn FnMut(&JoltDerivedId) -> Result<F, VerifierError>,
+        ) -> Result<R, VerifierError>,
+    ) -> Result<R, VerifierError> {
+        let (public_values, committed, stage_values_at_r_address) =
+            self.output_publics(output_points)?;
+        // The last staged value is the store fold. The two RAM legs use it
+        // directly and the two register legs use its complement. Each leg
+        // has its own cycle point but shares the same FusedInc opening.
+        let base_stages = NUM_BYTECODE_VAL_STAGES - 1;
+        let store_at_r_address = *stage_values_at_r_address
+            .last()
+            .ok_or_else(|| public_input_failed("bytecode stage fold is empty"))?;
+        let fused_stage_value = |stage: usize| -> Result<F, VerifierError> {
+            let address_fold = if stage < base_stages + 2 {
+                store_at_r_address
+            } else {
+                F::one() - store_at_r_address
             };
-            let public_values = base_public_values;
-            let output_openings = bytecode::read_raf_output_openings(self.dimensions);
-            if output_values.bytecode_ra.len() != output_openings.bytecode_ra.len() {
-                return Err(public_input_failed(format!(
-                    "bytecode RA claim count mismatch: expected {}, got {}",
-                    output_openings.bytecode_ra.len(),
-                    output_values.bytecode_ra.len()
-                )));
+            let cycle_eq = committed
+                .stage_cycle_eqs
+                .get(stage)
+                .ok_or_else(|| public_input_failed("missing fused stage cycle point"))?;
+            Ok(address_fold * *cycle_eq)
+        };
+        run(&mut |id| match id {
+            JoltDerivedId::BytecodeReadRaf(BytecodeReadRafPublic::StageValue(stage))
+                if *stage >= base_stages =>
+            {
+                fused_stage_value(*stage)
             }
-            let table = bytecode_ra_table(&output_openings.bytecode_ra, &output_values.bytecode_ra);
-            self.symbolic().output_expression::<F>().try_evaluate(
-                |id| {
-                    if *id == bytecode::fused_inc_read_raf_opening() {
-                        return Ok(output_values.fused_inc);
-                    }
-                    bytecode_ra_value(&table, id)
-                        .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
-                },
-                |id| match id {
-                    JoltChallengeId::BytecodeReadRaf(BytecodeReadRafChallenge::Gamma) => {
-                        Ok(challenges.gamma)
-                    }
-                    _ => Err(VerifierError::MissingStageClaimChallenge { id: (*id).into() }),
-                },
-                |id| match id {
-                    JoltDerivedId::BytecodeReadRaf(
-                        jolt_claims::protocols::jolt::BytecodeReadRafPublic::StageValue(stage),
-                    ) if *stage >= base_stages => fused_stage_value(*stage),
-                    JoltDerivedId::BytecodeReadRaf(BytecodeReadRafPublic::ChallengePow {
-                        challenge: BytecodeReadRafChallenge::Gamma,
-                        exponent,
-                    }) => Ok(bytecode::challenge_pow(challenges.gamma, *exponent)),
-                    JoltDerivedId::BytecodeReadRaf(public_id) => public_values
-                        .value(*public_id)
-                        .ok_or(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
-                    _ => Err(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
-                },
-            )
-        }
+            JoltDerivedId::BytecodeReadRaf(BytecodeReadRafPublic::ChallengePow {
+                challenge: BytecodeReadRafChallenge::Gamma,
+                exponent,
+            }) => Ok(bytecode::challenge_pow(challenges.gamma, *exponent)),
+            JoltDerivedId::BytecodeReadRaf(public_id) => public_values
+                .value(*public_id)
+                .ok_or(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
+            _ => Err(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
+        })
     }
 }
 
@@ -721,6 +753,8 @@ pub struct BytecodeReadRafCommittedCycleInputs<F: JoltField> {
     /// The staged `BytecodeValClaim` opening values from the address phase.
     /// Clear-only (empty in ZK, where `expected_output` never runs).
     pub val_stages: Vec<F>,
+    #[cfg(all(feature = "akita", feature = "field-inline"))]
+    pub field_inline: FieldInlineBytecodeFold<F>,
 }
 
 /// The stage-6b bytecode read-RAF cycle phase, committed-program mode.
@@ -740,6 +774,8 @@ pub struct BytecodeReadRafCommitted<F: JoltField> {
     entry_bytecode_index: usize,
     committed_chunk_bits: usize,
     val_stages: Vec<F>,
+    #[cfg(all(feature = "akita", feature = "field-inline"))]
+    field_inline: FieldInlineBytecodeFold<F>,
 }
 
 impl<F: JoltField> BytecodeReadRafCommitted<F> {
@@ -752,6 +788,8 @@ impl<F: JoltField> BytecodeReadRafCommitted<F> {
             entry_bytecode_index: inputs.entry_bytecode_index,
             committed_chunk_bits: inputs.committed_chunk_bits,
             val_stages: inputs.val_stages,
+            #[cfg(all(feature = "akita", feature = "field-inline"))]
+            field_inline: inputs.field_inline,
         }
     }
 }
@@ -772,10 +810,6 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRafCommitted<F> {
         derive_cycle_opening_points(&self.r_address, self.committed_chunk_bits, r_cycle)
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "fail-closed: ids not owned by this relation resolve to a missing-claim error"
-    )]
     fn expected_output(
         &self,
         _input_points: &BytecodeReadRafInputClaims<Vec<F>>,
@@ -783,57 +817,86 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRafCommitted<F> {
         output_points: &BytecodeReadRafCycleOutputClaims<Vec<F>>,
         challenges: &BytecodeReadRafCyclePhaseCommittedChallenges<F>,
     ) -> Result<F, VerifierError> {
+        self.with_output_derive(output_points, challenges, |derived| {
+            let output_openings = bytecode::read_raf_output_openings(self.dimensions);
+            let table = bytecode_ra_table(&output_openings.bytecode_ra, &output_values.bytecode_ra);
+            self.symbolic().output_expression::<F>().try_evaluate(
+                |id| {
+                    #[cfg(feature = "akita")]
+                    if *id == bytecode::fused_inc_read_raf_opening() {
+                        return Ok(output_values.fused_inc);
+                    }
+                    for (stage, value) in self.val_stages.iter().enumerate() {
+                        if *id == bytecode_val_stage_opening(stage) {
+                            return Ok(*value);
+                        }
+                    }
+                    bytecode_ra_value(&table, id)
+                        .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
+                },
+                |id| {
+                    challenges
+                        .resolve_challenge(id)
+                        .ok_or(VerifierError::MissingStageClaimChallenge { id: (*id).into() })
+                },
+                derived,
+            )
+        })
+    }
+}
+
+impl<F: JoltField> BytecodeReadRafCommitted<F> {
+    fn with_output_derive<R>(
+        &self,
+        output_points: &BytecodeReadRafCycleOutputClaims<Vec<F>>,
+        challenges: &BytecodeReadRafCyclePhaseCommittedChallenges<F>,
+        run: impl FnOnce(
+            &mut dyn FnMut(&JoltDerivedId) -> Result<F, VerifierError>,
+        ) -> Result<R, VerifierError>,
+    ) -> Result<R, VerifierError> {
         let opening_point = output_points
             .bytecode_ra()
             .first()
             .map(Vec::as_slice)
             .ok_or_else(|| public_input_failed("bytecode cycle produced no openings"))?;
         let r_cycle = r_cycle_suffix(self.dimensions.log_t(), opening_point)?;
-        let public_values = bytecode::read_raf_committed_public_values::<F>(
-            BytecodeReadRafCommittedEvaluationInputs {
+        let public_values =
+            bytecode::read_raf_committed_public_values(BytecodeReadRafCommittedEvaluationInputs {
                 r_address: &self.r_address,
                 r_cycle,
                 stage_cycle_points: self.stage_cycle_points.each_ref().map(Vec::as_slice),
+                #[cfg(all(feature = "akita", feature = "field-inline"))]
+                extra_cycle_points: FieldBytecodeLeg::ORDER.map(|leg| {
+                    leg.select(
+                        self.field_inline.read_write_cycle.as_slice(),
+                        self.field_inline.val_evaluation_cycle.as_slice(),
+                    )
+                }),
+                #[cfg(not(all(feature = "akita", feature = "field-inline")))]
+                extra_cycle_points: [],
                 entry_bytecode_index: self.entry_bytecode_index,
-            },
-        );
-        let output_openings = bytecode::read_raf_output_openings(self.dimensions);
-        let table = bytecode_ra_table(&output_openings.bytecode_ra, &output_values.bytecode_ra);
-        self.symbolic().output_expression::<F>().try_evaluate(
-            |id| {
-                #[cfg(feature = "akita")]
-                if *id == bytecode::fused_inc_read_raf_opening() {
-                    return Ok(output_values.fused_inc);
-                }
-                for (stage, value) in self.val_stages.iter().enumerate() {
-                    if *id == bytecode_val_stage_opening(stage) {
-                        return Ok(*value);
-                    }
-                }
-                bytecode_ra_value(&table, id)
-                    .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
-            },
-            |id| {
-                challenges
-                    .resolve_challenge(id)
-                    .ok_or(VerifierError::MissingStageClaimChallenge { id: (*id).into() })
-            },
-            |id| match id {
-                JoltDerivedId::BytecodeReadRaf(BytecodeReadRafPublic::ChallengePow {
-                    challenge,
-                    exponent,
-                }) => challenges
+            })
+            .map_err(public_input_failed)?;
+        run(&mut |id| {
+            let JoltDerivedId::BytecodeReadRaf(public) = id else {
+                return Err(VerifierError::MissingStageClaimDerived { id: (*id).into() });
+            };
+            if let BytecodeReadRafPublic::ChallengePow {
+                challenge,
+                exponent,
+            } = public
+            {
+                return challenges
                     .resolve_challenge(&(*challenge).into())
                     .map(|value| bytecode::challenge_pow(value, *exponent))
                     .ok_or(VerifierError::MissingStageClaimChallenge {
                         id: JoltChallengeId::from(*challenge).into(),
-                    }),
-                JoltDerivedId::BytecodeReadRaf(public_id) => public_values
-                    .value(*public_id)
-                    .ok_or(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
-                _ => Err(VerifierError::MissingStageClaimDerived { id: (*id).into() }),
-            },
-        )
+                    });
+            }
+            public_values
+                .value(*public)
+                .ok_or(VerifierError::MissingStageClaimDerived { id: (*id).into() })
+        })
     }
 }
 
@@ -907,14 +970,13 @@ impl<F: JoltField> BytecodeReadRafCycle<F> {
     }
 
     /// The field-register opening points and gamma powers used by the cycle kernel.
-    /// Full mode only: committed-program mode cannot anchor the field-inline selectors (see
-    /// [`field_inline::committed_program_rejection`](crate::stages::stage6b::field_inline)),
-    /// and the stage-6 batch build already rejects it, so this arm is fail-closed rather than
-    /// reachable.
     #[cfg(feature = "field-inline")]
     pub fn field_inline_fold(&self) -> Result<&FieldInlineBytecodeFold<F>, VerifierError> {
         match &self.variant {
             BytecodeReadRafCycleVariant::Full(relation) => Ok(&relation.field_inline),
+            #[cfg(feature = "akita")]
+            BytecodeReadRafCycleVariant::Committed(relation) => Ok(&relation.field_inline),
+            #[cfg(not(feature = "akita"))]
             BytecodeReadRafCycleVariant::Committed(_) => {
                 Err(crate::stages::stage6b::field_inline::committed_program_rejection())
             }
@@ -928,6 +990,16 @@ impl<F: JoltField> BytecodeReadRafCycle<F> {
                 .stage_values_at_r_address
                 .map(|values| values.field_registers)
                 .ok_or_else(|| public_input_failed("bytecode table fold is unavailable")),
+            #[cfg(feature = "akita")]
+            BytecodeReadRafCycleVariant::Committed(relation) => relation
+                .val_stages
+                .get(NUM_BYTECODE_VAL_STAGES..)
+                .and_then(|suffix| suffix.try_into().ok())
+                .map(FieldBytecodeLeg::stage_values)
+                .ok_or_else(|| {
+                    public_input_failed("expected two field-register bytecode openings")
+                }),
+            #[cfg(not(feature = "akita"))]
             BytecodeReadRafCycleVariant::Committed(_) => {
                 Err(crate::stages::stage6b::field_inline::committed_program_rejection())
             }
@@ -946,15 +1018,16 @@ impl<F: JoltField> BytecodeReadRafCycle<F> {
                 .ok_or_else(|| public_input_failed("bytecode table fold is unavailable")),
             BytecodeReadRafCycleVariant::Committed(relation) => {
                 let staged: &[F] = &relation.val_stages;
-                let mut stage_values = [F::zero(); NUM_BYTECODE_VAL_STAGES];
-                if staged.len() != stage_values.len() {
+                if staged.len() != COMMITTED_BYTECODE_VALUES {
                     return Err(public_input_failed(format!(
-                        "expected {NUM_BYTECODE_VAL_STAGES} staged bytecode val stages, got {}",
+                        "expected {COMMITTED_BYTECODE_VALUES} staged bytecode val stages, got {}",
                         staged.len()
                     )));
                 }
-                stage_values.copy_from_slice(staged);
-                Ok(stage_values)
+                staged
+                    .first_chunk()
+                    .copied()
+                    .ok_or_else(|| public_input_failed("missing base bytecode openings"))
             }
         }
     }
@@ -963,12 +1036,12 @@ impl<F: JoltField> BytecodeReadRafCycle<F> {
 /// INVARIANT: this impl anchors `Symbolic` on the *committed* cycle symbolic for
 /// both variants. That is sound because the two symbolics share `Inputs` /
 /// `Outputs` / `rounds` / `degree` / `input_expression` (they differ only in the
-/// `Challenges` type name and the output `Expr`), and every method that touches
-/// the differing halves — `expected_output` (output `Expr`) and
+/// `Challenges` type name and the output expression), and every method that touches
+/// the differing halves — `expected_output` (output expression) and
 /// `derive_opening_points` — is overridden to dispatch per variant, converting
 /// the anchor's `Challenges` into the full variant's. It stays sound only while
 /// those overrides stand and the batch keeps `no_output_shape` (the
-/// committed output `Expr` references the staged `BytecodeValClaim` openings,
+/// committed output expression references the staged `BytecodeValClaim` openings,
 /// which the full mode never produces).
 impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRafCycle<F> {
     type Symbolic = CycleSymbolicCommitted;

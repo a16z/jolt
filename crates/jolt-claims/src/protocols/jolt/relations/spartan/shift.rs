@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::geometry::spartan::SHIFT_DEGREE;
 use crate::protocols::jolt::{
-    JoltExpr, JoltRelationId, JoltVirtualPolynomial, SpartanShiftChallenge, SpartanShiftPublic,
-    TraceDimensions, UnbatchedClaim, UnbatchedClaimExpr, UnbatchedRelation,
+    JoltExpr, JoltFactoredExpr, JoltRelationId, JoltVirtualPolynomial, SpartanShiftChallenge,
+    SpartanShiftPublic, TraceDimensions, UnbatchedClaim, UnbatchedClaimExpr, UnbatchedRelation,
 };
 use crate::{InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck};
 
@@ -150,7 +150,7 @@ impl SymbolicSumcheck for Shift {
         Self::unbatched_relation().folded_input()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         Self::unbatched_relation().folded_output()
     }
 }

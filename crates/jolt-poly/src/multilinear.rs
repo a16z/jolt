@@ -13,9 +13,7 @@
 
 use std::borrow::Cow;
 
-use jolt_field::JoltField;
-
-use crate::Polynomial;
+use crate::{EqPolynomial, PolyField, Polynomial};
 
 /// Multilinear polynomial evaluation at an arbitrary point.
 ///
@@ -23,7 +21,7 @@ use crate::Polynomial;
 /// determined by its $2^n$ evaluations on the Boolean hypercube. This trait
 /// exposes point evaluation and dimensional metadata without prescribing how
 /// the evaluations are stored.
-pub trait MultilinearEvaluation<F: JoltField>: Send + Sync {
+pub trait MultilinearEvaluation<F: PolyField>: Send + Sync {
     /// Number of variables $n$. The polynomial has $2^n$ evaluations.
     fn num_vars(&self) -> usize;
 
@@ -46,7 +44,7 @@ pub trait MultilinearEvaluation<F: JoltField>: Send + Sync {
 /// $$g(x_2, \ldots, x_n) = (1 - s) \cdot f(0, x_2, \ldots, x_n) + s \cdot f(1, x_2, \ldots, x_n)$$
 ///
 /// After calling `bind`, `num_vars` decreases by 1 and `len` halves.
-pub trait MultilinearBinding<F: JoltField>: Send + Sync {
+pub trait MultilinearBinding<F: PolyField>: Send + Sync {
     fn bind(&mut self, scalar: F);
 }
 
@@ -63,7 +61,7 @@ pub trait MultilinearBinding<F: JoltField>: Send + Sync {
 /// - [`fold_rows`](Self::fold_rows): matrix-vector product $v \cdot M$ (opening protocols)
 /// - [`is_one_hot`](Self::is_one_hot) / [`for_each_one`](Self::for_each_one): unit-entry
 ///   one-hot hints for PCS commit optimization (e.g., batch addition instead of MSM)
-pub trait MultilinearPoly<F: JoltField>: Send + Sync {
+pub trait MultilinearPoly<F: PolyField>: Send + Sync {
     /// Number of variables $n$. The polynomial has $2^n$ evaluations.
     fn num_vars(&self) -> usize;
 
@@ -98,7 +96,7 @@ pub trait MultilinearPoly<F: JoltField>: Send + Sync {
     /// Panics if `left.len() != 2^(num_vars - sigma)`.
     fn fold_rows(&self, left: &[F], sigma: usize) -> Vec<F> {
         let num_cols = 1usize << sigma;
-        let mut result = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut result = F::zeroed_vec(num_cols);
         self.for_each_row(sigma, &mut |row_idx, row| {
             let l = left[row_idx];
             for (r, &val) in result.iter_mut().zip(row.iter()) {
@@ -175,7 +173,7 @@ pub trait MultilinearPoly<F: JoltField>: Send + Sync {
     fn for_each_one(&self, _f: &mut dyn FnMut(usize)) {}
 }
 
-impl<F: JoltField> MultilinearPoly<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearPoly<F> for Polynomial<F> {
     #[inline]
     fn num_vars(&self) -> usize {
         Polynomial::num_vars(self)
@@ -201,7 +199,7 @@ impl<F: JoltField> MultilinearPoly<F> for Polynomial<F> {
             "left vector length must equal number of rows"
         );
 
-        let mut result = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut result = F::zeroed_vec(num_cols);
         for (row_idx, row) in evals.chunks(num_cols).enumerate() {
             let l = left[row_idx];
             for (r, &val) in result.iter_mut().zip(row.iter()) {
@@ -216,7 +214,7 @@ impl<F: JoltField> MultilinearPoly<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> MultilinearPoly<F> for [F] {
+impl<F: PolyField> MultilinearPoly<F> for [F] {
     #[inline]
     fn num_vars(&self) -> usize {
         if self.is_empty() {
@@ -231,7 +229,7 @@ impl<F: JoltField> MultilinearPoly<F> for [F] {
     }
 
     fn evaluate(&self, point: &[F]) -> F {
-        let eq_evals = crate::EqPolynomial::new(point.to_vec()).evaluations();
+        let eq_evals = EqPolynomial::new(point.to_vec()).evaluations();
         self.iter().zip(eq_evals.iter()).map(|(&f, &e)| f * e).sum()
     }
 
@@ -244,7 +242,7 @@ impl<F: JoltField> MultilinearPoly<F> for [F] {
 
     fn fold_rows(&self, left: &[F], sigma: usize) -> Vec<F> {
         let num_cols = 1usize << sigma;
-        let mut result = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut result = F::zeroed_vec(num_cols);
         for (row_idx, row) in self.chunks(num_cols).enumerate() {
             let l = left[row_idx];
             for (r, &val) in result.iter_mut().zip(row.iter()) {
@@ -259,7 +257,7 @@ impl<F: JoltField> MultilinearPoly<F> for [F] {
     }
 }
 
-impl<F: JoltField> MultilinearPoly<F> for Vec<F> {
+impl<F: PolyField> MultilinearPoly<F> for Vec<F> {
     #[inline]
     fn num_vars(&self) -> usize {
         self.as_slice().num_vars()
@@ -286,7 +284,7 @@ macro_rules! forward_multilinear_poly {
     ($($wrapper:ty),* $(,)?) => {$(
         impl<F, P> MultilinearPoly<F> for $wrapper
         where
-            F: JoltField,
+            F: PolyField,
             P: MultilinearPoly<F> + ?Sized,
         {
             #[inline]
@@ -345,13 +343,13 @@ forward_multilinear_poly!(&P, Box<P>, std::sync::Arc<P>);
 /// - [`fold_rows`](MultilinearPoly::fold_rows): $\sum_i s_i \cdot (v \cdot M_i)$ —
 ///   each polynomial computes its own fold, results are combined with scalars.
 ///   No evaluation table is ever materialized.
-pub struct RlcSource<F: JoltField, S: MultilinearPoly<F>> {
+pub struct RlcSource<F: PolyField, S: MultilinearPoly<F>> {
     sources: Vec<S>,
     scalars: Vec<F>,
     num_vars: usize,
 }
 
-impl<F: JoltField, S: MultilinearPoly<F>> RlcSource<F, S> {
+impl<F: PolyField, S: MultilinearPoly<F>> RlcSource<F, S> {
     /// Creates a lazy RLC composition.
     ///
     /// # Panics
@@ -381,7 +379,7 @@ impl<F: JoltField, S: MultilinearPoly<F>> RlcSource<F, S> {
     }
 }
 
-impl<F: JoltField, S: MultilinearPoly<F>> MultilinearPoly<F> for RlcSource<F, S> {
+impl<F: PolyField, S: MultilinearPoly<F>> MultilinearPoly<F> for RlcSource<F, S> {
     fn num_vars(&self) -> usize {
         self.num_vars
     }
@@ -420,7 +418,7 @@ impl<F: JoltField, S: MultilinearPoly<F>> MultilinearPoly<F> for RlcSource<F, S>
             })
             .collect();
 
-        let mut combined = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut combined = F::zeroed_vec(num_cols);
         for row_idx in 0..num_rows {
             combined.fill(F::zero());
             for (source_rows, &scalar) in all_rows.iter().zip(&self.scalars) {
@@ -439,7 +437,7 @@ impl<F: JoltField, S: MultilinearPoly<F>> MultilinearPoly<F> for RlcSource<F, S>
     /// ever materialized — this is the key streaming win.
     fn fold_rows(&self, left: &[F], sigma: usize) -> Vec<F> {
         let num_cols = 1usize << sigma;
-        let mut result = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut result = F::zeroed_vec(num_cols);
         for (source, &scalar) in self.sources.iter().zip(&self.scalars) {
             let contribution = source.fold_rows(left, sigma);
             for (r, &c) in result.iter_mut().zip(contribution.iter()) {
@@ -453,7 +451,7 @@ impl<F: JoltField, S: MultilinearPoly<F>> MultilinearPoly<F> for RlcSource<F, S>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jolt_field::{Field, Fr};
+    use jolt_field::{Field, Prime128Offset6A23801F as Fp128};
     use num_traits::Zero;
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
@@ -461,7 +459,7 @@ mod tests {
     #[test]
     fn polynomial_for_each_row_matches_chunks() {
         let mut rng = ChaCha20Rng::seed_from_u64(1);
-        let poly = Polynomial::<Fr>::random(4, &mut rng);
+        let poly = Polynomial::<Fp128>::random(4, &mut rng);
         let sigma = 2;
         let num_cols = 1usize << sigma;
 
@@ -486,12 +484,12 @@ mod tests {
         let num_cols = 1usize << sigma;
         let num_rows = 1usize << nu;
 
-        let poly = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let left: Vec<Fr> = (0..num_rows).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let left: Vec<Fp128> = (0..num_rows).map(|_| Fp128::random(&mut rng)).collect();
 
         let result = poly.fold_rows(&left, sigma);
 
-        let mut expected = vec![Fr::zero(); num_cols];
+        let mut expected = vec![Fp128::zero(); num_cols];
         for (row, &l) in left.iter().enumerate() {
             for (col, dest) in expected.iter_mut().enumerate() {
                 *dest += l * poly.evaluations()[row * num_cols + col];
@@ -509,16 +507,16 @@ mod tests {
         let nu = num_vars - sigma;
         let num_rows = 1usize << nu;
 
-        let p1 = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let p2 = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let s1 = Fr::random(&mut rng);
-        let s2 = Fr::random(&mut rng);
-        let left: Vec<Fr> = (0..num_rows).map(|_| Fr::random(&mut rng)).collect();
+        let p1 = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let p2 = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let s1 = Fp128::random(&mut rng);
+        let s2 = Fp128::random(&mut rng);
+        let left: Vec<Fp128> = (0..num_rows).map(|_| Fp128::random(&mut rng)).collect();
 
         let rlc = RlcSource::new(vec![p1.clone(), p2.clone()], vec![s1, s2]);
         let lazy_result = rlc.fold_rows(&left, sigma);
 
-        let combined_evals: Vec<Fr> = p1
+        let combined_evals: Vec<Fp128> = p1
             .evaluations()
             .iter()
             .zip(p2.evaluations().iter())
@@ -536,10 +534,10 @@ mod tests {
         let num_vars = 3;
         let sigma = 1;
 
-        let p1 = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let p2 = Polynomial::<Fr>::random(num_vars, &mut rng);
-        let s1 = Fr::random(&mut rng);
-        let s2 = Fr::random(&mut rng);
+        let p1 = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let p2 = Polynomial::<Fp128>::random(num_vars, &mut rng);
+        let s1 = Fp128::random(&mut rng);
+        let s2 = Fp128::random(&mut rng);
 
         let rlc = RlcSource::new(vec![p1.clone(), p2.clone()], vec![s1, s2]);
 
@@ -548,7 +546,7 @@ mod tests {
             lazy_rows.push(row.to_vec());
         });
 
-        let combined_evals: Vec<Fr> = p1
+        let combined_evals: Vec<Fp128> = p1
             .evaluations()
             .iter()
             .zip(p2.evaluations().iter())

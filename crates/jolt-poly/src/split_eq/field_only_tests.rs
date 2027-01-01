@@ -4,11 +4,10 @@
 
 use super::GruenSplitEqPolynomial;
 use crate::{BindingOrder, PointRef, UnivariatePoly};
-use jolt_field::{Field, FpExt4, Fr, Prime128Offset275, Prime32Offset99};
+use jolt_field::{Field, FpExt4, Prime128Offset275, Prime32Offset99};
 
 #[test]
 fn rounds_and_tables_match_eq_products_over_field_only_types() {
-    check_rounds::<Fr>();
     check_rounds::<Prime128Offset275>();
     check_rounds::<FpExt4<Prime32Offset99>>();
 }

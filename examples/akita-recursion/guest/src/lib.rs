@@ -1,9 +1,9 @@
 #![cfg(feature = "guest")]
 
-use jolt_akita::deferred::SetupMode;
-use jolt_akita::AkitaField;
-use jolt_akita::TrustedBytes;
 use jolt_akita_recursion::{decode_exact, AnswerTape, ProofPair, ReplayEvent};
+use jolt_akita_verifier::deferred::SetupMode;
+use jolt_akita_verifier::AkitaField;
+use jolt_akita_verifier::TrustedBytes;
 
 include!(concat!(env!("OUT_DIR"), "/material.rs"));
 

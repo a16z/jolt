@@ -4,8 +4,8 @@
 )]
 
 use super::*;
-use crate::schedule_registry::DenseGroupLayout;
-use crate::{AkitaChunkProfile, AkitaScheme};
+use crate::schedule_registry::{DenseGroupLayout, GroupedScheduleParams};
+use crate::{AkitaChunkProfile, AkitaScheme, AKITA_ONE_HOT_K16};
 use akita_params::PolynomialGroupLayout;
 use jolt_openings::CommitmentScheme;
 
@@ -79,8 +79,8 @@ fn growing_setup_domain_preserves_prefixes_and_other_flavors() {
         &grown.verifier.backend_cache.dense,
     ));
     assert!(Arc::ptr_eq(
-        &original.verifier.backend_cache.one_hot_scheme,
-        &grown.verifier.backend_cache.one_hot_scheme,
+        &original.verifier.backend_cache.typed_one_hot_catalog,
+        &grown.verifier.backend_cache.typed_one_hot_catalog,
     ));
     assert!(!Arc::ptr_eq(
         &original.verifier.backend_cache.one_hot,

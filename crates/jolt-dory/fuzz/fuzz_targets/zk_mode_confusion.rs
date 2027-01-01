@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use jolt_dory::{DoryProverSetup, DoryScheme, DoryVerifierSetup};
 use jolt_field::{CanonicalEncoding, Fr};
-use jolt_openings::{CommitmentScheme, ZkOpeningScheme};
+use jolt_openings::{CommitmentScheme, ZkOpeningScheme, VerifierCommitmentScheme, VerifierZkOpeningScheme};
 use jolt_poly::Polynomial;
 use jolt_transcript::{prover_transcript, Blake2b512};
 use libfuzzer_sys::fuzz_target;

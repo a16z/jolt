@@ -10,6 +10,7 @@
 //! same halt without the temporary link.
 
 use crate::instruction::registers::i::RegisterStateI;
+use jolt_riscv::EBREAK_WORD;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +24,7 @@ use super::{format::format_i::FormatI, Cycle, Instruction, RISCVInstruction, RIS
 declare_riscv_instr!(
     name   = EBREAK,
     mask   = 0xffffffff,
-    match  = 0x00100073,
+    match  = EBREAK_WORD,
     format = FormatI,
     registers = RegisterStateI,
     ram    = ()

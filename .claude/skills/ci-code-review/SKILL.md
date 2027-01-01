@@ -125,7 +125,8 @@ CLAUDE.md owns these rules; probe each one the change reaches.
 - **Protocol ownership:** prover, verifier and BlindFold consume `jolt-claims`' relation
   expressions; a parallel claim formula for any mode is a finding.
 - **Wire formats:** serialized enums stay append-only; fixtures and digests change only on purpose.
-- **Modes:** clear, ZK, Akita and field-inline can break alone; test each one the change reaches.
+- **Modes:** clear, ZK, Akita, field-inline and Dory over BLS12-381 can break alone; test each one
+  the change reaches.
 - **Prover hot paths:** one pass over the trace; profile a suspected regression (CLAUDE.md).
 - **Other backends:** for each optimization the change adds, find the other implementations of
   the same work in the tree and decide from their code whether it applies. CLAUDE.md's Performance
@@ -166,7 +167,7 @@ fetched:
 
 ```bash
 mkdir -p "$HOME/jolt-review"
-codex exec -m gpt-6.2-astra -c model_reasoning_effort=max -s workspace-write \
+codex exec -m gpt-6.3-astra -c model_reasoning_effort=max -s workspace-write \
   -c sandbox_workspace_write.network_access=true --add-dir "$HOME/jolt-review" \
   "Review the changes in git diff origin/main...HEAD following .claude/skills/ci-code-review/SKILL.md. Fan out to many parallel subagents, run the pull request's code only in the credential-free container it describes, keep helpers out of the branch, do not re-run CI, and state your confidence."
 ```
@@ -175,8 +176,7 @@ The sandbox flags let the session write scratch files and snapshots in `~/jolt-r
 cannot create itself, and reach GitHub and Docker whatever your `config.toml` sets; its commands
 still read your credentials, so the pull request's code runs only in the container.
 
-Run a Codex CLI whose model list includes `gpt-6.2-astra`, such as 0.169.0; 0.162.0 lacks the
-entry, warns and falls back to generic model metadata.
+Run a Codex CLI whose model list includes `gpt-6.3-astra`.
 
 Use plain `codex exec`. In Codex CLI 0.169.0, `codex exec review` runs Codex's built-in review
 mode, which turns off subagent tools (the `multi_agent` feature) and adds its own review rubric.

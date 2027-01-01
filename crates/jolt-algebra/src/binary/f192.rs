@@ -1,5 +1,5 @@
 use super::accumulator::F192Accumulator;
-use super::{arithmetic, inverse, F64};
+use super::{arithmetic, F64};
 use crate::{CanonicalBytes, CanonicalEncoding, ExtField, Field, One, Ring, WithAccumulator, Zero};
 #[cfg(feature = "allocative")]
 use allocative::Allocative;
@@ -69,8 +69,20 @@ unsafe impl ZeroBytesValid for F192 {}
 
 impl Field for F192 {
     zeroed_field_vec!();
+    /// Inverts through the norm to `F64`: `adj = a^q * a^(q^2)` with
+    /// `q = 2^64`, so `a * adj` lies in `F64` and `a^-1 = adj / (a * adj)`.
     fn inverse(&self) -> Option<Self> {
-        inverse(*self)
+        if self.is_zero() {
+            return None;
+        }
+        let [a0, a1, a2] = self.0;
+        let [s0, s1, s2] = self.0.map(|a| a.square());
+        let s12 = s1 + s2;
+        let adj0 = s0 + s12 + a1 * a2;
+        let adj1 = a0 * a1 + s2;
+        let adj2 = a0 * a2 + s12;
+        let norm = a0 * adj0 + a1 * adj2 + a2 * adj1;
+        Some(Self([adj0, adj1, adj2]).mul_base(norm.inverse()?))
     }
 
     fn random<R: RngCore>(rng: &mut R) -> Self {

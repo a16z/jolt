@@ -7,7 +7,8 @@
 //! Scale 2^13 — fibonacci's minimum guest scale. Label coverage is
 //! scale-independent. Compiled with the `akita` feature the same run drives
 //! the Akita prover and asserts its presence set (and the `_akita`-suffixed
-//! artifact names).
+//! artifact names); compiled with `bls12-381` it asserts the
+//! `_bls12_381`-suffixed names.
 //!
 //! NOT wired into CI yet: the reference backend's naive RAM kernels retain
 //! ~18 GiB regardless of trace length (`ram_K` is priced off the guest's
@@ -17,6 +18,11 @@
 //!
 //! Run explicitly (needs the guest toolchain, like the byte-diff harness):
 //! `cargo nextest run -p jolt-prover --features profiling -E 'binary(profiling_smoke)'`
+//! (add `akita` or `bls12-381` to the features for that arm)
+//!
+//! The `gpu` module proves through the optimized backend with the CUDA overlay
+//! and also needs a CUDA device and toolkit. `scripts/cuda-e2e.sh` runs it,
+//! locally and in CI's Tesla T4 job.
 
 #![cfg(feature = "profiling")]
 #![expect(clippy::unwrap_used, clippy::expect_used)]
@@ -29,13 +35,14 @@ use jolt_profiling::taxonomy::{CONFIG_DERIVATION_SPAN, ROOT_SPAN, TAXONOMY_VERSI
 use jolt_prover::profile::{BackendKind, OutputFormat, ProfileArgs, Workload};
 use serde_json::Value;
 
-#[test]
-fn profile_run_emits_conformant_artifacts() {
-    let artifacts = jolt_prover::profile::run(&ProfileArgs {
+fn fibonacci() -> ProfileArgs {
+    ProfileArgs {
         name: Workload::Fibonacci,
         scale: Some(13),
         format: OutputFormat::Chrome,
         backend: BackendKind::Reference,
+        #[cfg(feature = "cuda")]
+        cuda: Default::default(),
         streaming: None,
         guest_elf: None,
         input_file: None,
@@ -43,13 +50,18 @@ fn profile_run_emits_conformant_artifacts() {
         #[cfg(feature = "akita")]
         akita_chunk_profile: AkitaChunkProfile::new(1, 0),
         memory_budget: None,
-    })
-    .unwrap();
+    }
+}
 
+#[test]
+fn profile_run_emits_conformant_artifacts() {
+    let artifacts = jolt_prover::profile::run(&fibonacci()).unwrap();
     let trace_path = artifacts.trace_path.expect("trace path");
     let summary_path = artifacts.summary_path.expect("summary path");
     let stem = if cfg!(feature = "akita") {
         "modular_fibonacci_akita_13"
+    } else if cfg!(feature = "bls12-381") {
+        "modular_fibonacci_bls12_381_13"
     } else {
         "modular_fibonacci_13"
     };
@@ -145,10 +157,78 @@ fn profile_run_emits_conformant_artifacts() {
     assert_eq!(summary.run.scale_log2, 13);
     assert!(summary.peak_rss_gib.is_some());
     assert!(summary.peak_footprint_gib.is_some());
+    assert!(summary.kernels.iter().any(|record| {
+        record.span == "RegistersClaimReduction::prepare"
+            && record.kernel.contains("NaiveSumcheckProver")
+    }));
 
     assert!(trace.iter().all(|e| {
         e.get("args")
             .and_then(Value::as_object)
             .is_none_or(|args| !args.keys().any(|k| k.starts_with("counters.")))
     }));
+}
+
+#[cfg(feature = "cuda")]
+mod gpu {
+    use jolt_profiling::summary::KernelRecord;
+
+    use super::*;
+
+    fn pilot(summary: &ProfileSummary) -> &KernelRecord {
+        summary
+            .kernels
+            .iter()
+            .find(|record| record.span == "RegistersClaimReduction::prepare")
+            .unwrap()
+    }
+
+    #[test]
+    fn admitted_run_records_the_cuda_scanner_and_its_transfers() {
+        let mut args = fibonacci();
+        args.backend = BackendKind::Cuda;
+        // Runs of one workload, scale and backend share a lock and artifact
+        // names, and nextest runs this test beside the decline test.
+        args.scale = Some(14);
+        let summary = jolt_prover::profile::run(&args).unwrap().summary.unwrap();
+        let pilot = pilot(&summary);
+        assert!(pilot.kernel.contains("CudaRegistersScanner"));
+        assert_eq!(pilot.declined, None);
+        let transfers = summary.transfers.unwrap();
+        assert!(transfers.trace_bytes > 0);
+        assert!(transfers.host_to_device.bytes >= transfers.trace_bytes);
+        assert!(transfers.trace_upload_gbps.is_some());
+    }
+
+    #[test]
+    fn capacity_decline_records_the_cpu_scanner() {
+        let mut args = fibonacci();
+        args.backend = BackendKind::Cuda;
+        args.cuda.cuda_reserve = Some(u64::MAX);
+        let summary = jolt_prover::profile::run(&args).unwrap().summary.unwrap();
+        let pilot = pilot(&summary);
+        assert!(pilot.kernel.contains("CpuRegistersScanner"));
+        assert!(pilot.declined.as_deref().unwrap().starts_with("Capacity"));
+        assert_eq!(pilot.gang_size, Some(1));
+        assert!(pilot.plan_bytes.unwrap() > 0);
+        assert_eq!(summary.devices.len(), 1);
+        #[cfg(not(feature = "field-inline"))]
+        {
+            let record = |slot| {
+                summary
+                    .kernels
+                    .iter()
+                    .find(|entry| entry.span == slot)
+                    .unwrap()
+            };
+            let front = record("SpartanOuterUniskip::prepare");
+            let tail = record("OuterRemainder::prepare");
+            assert!(front.kernel.contains("OptimizedOuterUniskip"));
+            assert!(tail.kernel.contains("OuterRemainderKernel"));
+            assert!(front.declined.as_deref().unwrap().starts_with("Capacity"));
+            assert_eq!(tail.declined, front.declined);
+            assert_eq!(tail.plan_bytes, front.plan_bytes);
+        }
+        assert!(summary.transfers.is_none());
+    }
 }

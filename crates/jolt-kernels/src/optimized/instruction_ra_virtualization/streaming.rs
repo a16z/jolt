@@ -67,7 +67,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         rows: BundleStore<LookupIndexRow>,
         cap: DenseCap,
     ) -> Result<Self, KernelError<F>> {
-        Self::with_selectors(relation, gamma, |tables| {
+        Self::with_selectors(relation, gamma, |tables, _, _| {
             let source = LookupIndexDigits::new(tables.len(), relation.committed_chunk_bits());
             let selectors =
                 StreamedFoldedRa::new(tables, source, rows, relation.dimensions().log_t(), cap)?;
@@ -78,7 +78,9 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             })
         })
     }
+}
 
+impl<F: JoltField, S: Sync> OptimizedInstructionRaVirtualizationKernel<F, S> {
     /// A round before the selectors materialize: the default round's `q`
     /// samples, from the family's pair sums. A failed `q(0)` pass is held and
     /// returned, so its placeholder zero never reaches a round message.

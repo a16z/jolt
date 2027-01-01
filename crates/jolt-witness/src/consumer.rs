@@ -174,6 +174,12 @@ impl RandomAccessRows {
         })
     }
 
+    /// The shared execution storage behind the rows, for consumers that read
+    /// its proof rows in place.
+    pub fn trace(&self) -> &Arc<TraceData> {
+        &self.rows
+    }
+
     /// Padded cycle-domain size.
     pub fn cycles(&self) -> usize {
         self.cycles
@@ -237,6 +243,65 @@ impl RandomAccessRows {
         }
         Ok(())
     }
+}
+
+impl RowSource for RandomAccessRows {
+    fn visit_chunks(
+        &self,
+        range: Range<usize>,
+        chunk_size: usize,
+        visitor: &mut ChunkVisitor<'_>,
+    ) -> Result<(), WitnessError> {
+        visit_trace_chunks(
+            self.rows.proof_rows(),
+            self.cycles,
+            &self.preprocessing,
+            range,
+            chunk_size,
+            visitor,
+        )
+    }
+
+    fn random_access(&self) -> Option<RandomAccessRows> {
+        Some(self.clone())
+    }
+}
+
+pub(crate) fn visit_trace_chunks(
+    physical: &[TraceRow],
+    total: usize,
+    preprocessing: &JoltProgramPreprocessing,
+    range: Range<usize>,
+    chunk_size: usize,
+    visitor: &mut ChunkVisitor<'_>,
+) -> Result<(), WitnessError> {
+    if chunk_size == 0 || range.start > range.end || range.end > total {
+        return Err(WitnessError::InvalidDimensions {
+            label: JOLT_VM_LABEL,
+            reason: format!(
+                "invalid cycle range [{}, {}) or chunk size {chunk_size} for {total} cycles",
+                range.start, range.end
+            ),
+        });
+    }
+    let env = WitnessEnv::new(preprocessing);
+
+    let padding = TraceRow::default();
+    let mut position = range.start;
+    while position < range.end {
+        let chunk_end = position.saturating_add(chunk_size).min(range.end);
+        let next_after = (chunk_end < total).then(|| physical.get(chunk_end).unwrap_or(&padding));
+        if chunk_end <= physical.len() {
+            visitor(&physical[position..chunk_end], next_after, &env)?;
+        } else {
+            let mut rows = Vec::with_capacity(chunk_end - position);
+            rows.extend_from_slice(&physical[position.min(physical.len())..]);
+            rows.resize(chunk_end - position, TraceRow::default());
+            visitor(&rows, next_after, &env)?;
+        }
+        position = chunk_end;
+    }
+    Ok(())
 }
 
 /// The fused pass: walk `range` once and deliver each chunk to every
@@ -327,9 +392,9 @@ mod tests {
     use super::*;
     use crate::testing::with_sample_backend;
     use crate::witnesses::{Extract, NextUnexpandedPc, ToField, UnexpandedPc};
-    use crate::BundleSource;
+    use crate::{BundleSource, JoltWitnessOracle};
     use jolt_claims::protocols::jolt::JoltPolynomialId;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
     use std::sync::Arc;
 
     /// A hand-implemented bundle carrying a lookahead witness, so chunk
@@ -477,8 +542,8 @@ mod tests {
     fn bundle_columns_match_the_oracle_walk() {
         with_sample_backend(|backend| {
             let rows: Vec<WindowBundle> = backend.bundles().unwrap();
-            let column: Vec<Fr> = rows.iter().map(|bundle| bundle.pc.to_field()).collect();
-            let table = crate::JoltWitnessOracle::<Fr>::oracle_table(
+            let column: Vec<Fp128> = rows.iter().map(|bundle| bundle.pc.to_field()).collect();
+            let table = JoltWitnessOracle::<Fp128>::oracle_table(
                 backend,
                 JoltPolynomialId::Virtual(
                     jolt_claims::protocols::jolt::JoltVirtualPolynomial::UnexpandedPC,

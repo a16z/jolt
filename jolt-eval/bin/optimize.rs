@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -147,37 +147,31 @@ impl OptimizeEnv for RealEnv {
         // String-keyed telemetry/callgrind objectives measure via subprocess
         // in the worktree (stale-binary trap — see check_invariants below);
         // a failed measurement stays absent from the map, scoring INFINITY.
-        // One profile run per workload serves every telemetry objective
-        // sharing it (e.g. all ten per-stage totals read one summary). A
-        // workload counts as profiled only once its run *succeeds*
-        // (`run_profile_in` also clears any stale summary first), so a
-        // failed run can never leave later objectives reading a previous
-        // candidate's summary.
-        // The workload's single shared run must satisfy every objective that
-        // reads it: enable the allocative lane iff any of them is a heap
-        // metric (a time metric's value is unaffected beyond the lane's
-        // noise-level snapshot cost).
-        let allocative_workloads: std::collections::HashSet<&str> = objectives
+        // Reference and CUDA use distinct summary paths for the same
+        // workload. Share a successful run only among readers of the same
+        // artifact, enabling heap snapshots if one of them needs them.
+        let allocative_runs: HashSet<_> = objectives
             .iter()
             .filter_map(|obj| match obj {
-                OptimizationObjective::Telemetry(t) if t.needs_allocative() => Some(t.workload),
+                OptimizationObjective::Telemetry(t) if t.needs_allocative() => {
+                    Some(t.summary_path(&self.work_dir))
+                }
                 _ => None,
             })
             .collect();
-        let mut profiled_workloads: std::collections::HashSet<&str> =
-            std::collections::HashSet::new();
+        let mut profiled = HashSet::new();
         for obj in objectives {
             match obj {
                 OptimizationObjective::Telemetry(t) => {
-                    if !profiled_workloads.contains(t.workload) {
-                        if let Err(e) = t.run_profile_in_with(
-                            &self.work_dir,
-                            allocative_workloads.contains(t.workload),
-                        ) {
-                            eprintln!("profile run failed for {}: {e}", t.workload);
+                    let path = t.summary_path(&self.work_dir);
+                    if !profiled.contains(&path) {
+                        if let Err(e) =
+                            t.run_profile_in_with(&self.work_dir, allocative_runs.contains(&path))
+                        {
+                            eprintln!("profile run failed for {}: {e}", t.key);
                             continue;
                         }
-                        profiled_workloads.insert(t.workload);
+                        profiled.insert(path);
                     }
                     match t.extract_from_dir(&self.work_dir) {
                         Ok(v) => {

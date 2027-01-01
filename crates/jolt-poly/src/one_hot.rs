@@ -7,9 +7,7 @@
 //! a factor of `k` and enables ~254× faster commitment via generator lookup
 //! instead of full MSM.
 
-use jolt_field::JoltField;
-
-use crate::multilinear::MultilinearPoly;
+use crate::{EqPolynomial, MultilinearPoly, PolyField};
 
 /// Sparse multilinear polynomial where each row has at most one nonzero
 /// entry, and that entry is always `F::one()`.
@@ -138,7 +136,7 @@ impl OneHotPolynomial {
     }
 }
 
-impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
+impl<F: PolyField> MultilinearPoly<F> for OneHotPolynomial {
     #[inline]
     fn num_vars(&self) -> usize {
         self.num_vars
@@ -146,7 +144,7 @@ impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
 
     fn evaluate(&self, point: &[F]) -> F {
         assert_eq!(point.len(), self.num_vars);
-        let eq_evals = crate::EqPolynomial::new(point.to_vec()).evaluations();
+        let eq_evals = EqPolynomial::new(point.to_vec()).evaluations();
         let mut result = F::zero();
         for (row, &opt_col) in self.indices.iter().enumerate() {
             if let Some(col) = opt_col {
@@ -169,7 +167,7 @@ impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
             }
         }
 
-        let mut buf = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut buf = F::zeroed_vec(num_cols);
         for (row_idx, cols) in row_hot_cols.into_iter().enumerate() {
             buf.fill(F::zero());
             for c in cols {
@@ -183,7 +181,7 @@ impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
     /// nonzero positions, avoiding the O(T × K) dense iteration.
     fn fold_rows(&self, left: &[F], sigma: usize) -> Vec<F> {
         let num_cols = 1usize << sigma;
-        let mut result = jolt_utils::unsafe_allocate_zero_vec(num_cols);
+        let mut result = F::zeroed_vec(num_cols);
         for (cycle, &opt_col) in self.indices.iter().enumerate() {
             if let Some(col) = opt_col {
                 let flat = self.flat_index(cycle, col);
@@ -226,7 +224,7 @@ impl<F: JoltField> MultilinearPoly<F> for OneHotPolynomial {
 mod tests {
     use super::*;
     use crate::Polynomial;
-    use jolt_field::{Field, Fr};
+    use jolt_field::{Field, Prime128Offset6A23801F as Fp128};
     use num_traits::Zero;
     use rand_chacha::ChaCha20Rng;
     use rand_core::{RngCore, SeedableRng};
@@ -235,7 +233,7 @@ mod tests {
         OneHotPolynomial::new(k, indices.to_vec())
     }
 
-    fn to_dense<F: JoltField>(oh: &OneHotPolynomial) -> Polynomial<F> {
+    fn to_dense<F: PolyField>(oh: &OneHotPolynomial) -> Polynomial<F> {
         let total = 1usize << oh.num_vars;
         let mut table = vec![F::zero(); total];
         for (row, &opt_col) in oh.indices.iter().enumerate() {
@@ -254,11 +252,11 @@ mod tests {
             .map(|_| Some((rng.next_u32() % k as u32) as u8))
             .collect();
         let oh = make_one_hot(k, &indices);
-        let dense: Polynomial<Fr> = to_dense(&oh);
+        let dense: Polynomial<Fp128> = to_dense(&oh);
         let nv = oh.num_vars();
 
         for _ in 0..5 {
-            let point: Vec<Fr> = (0..nv).map(|_| Fr::random(&mut rng)).collect();
+            let point: Vec<Fp128> = (0..nv).map(|_| Fp128::random(&mut rng)).collect();
             assert_eq!(oh.evaluate(&point), dense.evaluate(&point));
         }
     }
@@ -278,11 +276,13 @@ mod tests {
             })
             .collect();
         let oh = make_one_hot(k, &indices);
-        let dense: Polynomial<Fr> = to_dense(&oh);
+        let dense: Polynomial<Fp128> = to_dense(&oh);
 
         let sigma = 3;
         let num_rows_matrix = (1usize << oh.num_vars()) >> sigma;
-        let left: Vec<Fr> = (0..num_rows_matrix).map(|_| Fr::random(&mut rng)).collect();
+        let left: Vec<Fp128> = (0..num_rows_matrix)
+            .map(|_| Fp128::random(&mut rng))
+            .collect();
 
         assert_eq!(oh.fold_rows(&left, sigma), dense.fold_rows(&left, sigma));
     }
@@ -292,14 +292,14 @@ mod tests {
         let k = 4;
         let indices = vec![Some(0), Some(3), None, Some(1)];
         let oh = make_one_hot(k, &indices);
-        let dense: Polynomial<Fr> = to_dense(&oh);
+        let dense: Polynomial<Fp128> = to_dense(&oh);
 
         let sigma = 2;
-        let mut oh_rows: Vec<Vec<Fr>> = Vec::new();
-        oh.for_each_row(sigma, &mut |_, row: &[Fr]| oh_rows.push(row.to_vec()));
+        let mut oh_rows: Vec<Vec<Fp128>> = Vec::new();
+        oh.for_each_row(sigma, &mut |_, row: &[Fp128]| oh_rows.push(row.to_vec()));
 
-        let mut dense_rows: Vec<Vec<Fr>> = Vec::new();
-        dense.for_each_row(sigma, &mut |_, row: &[Fr]| dense_rows.push(row.to_vec()));
+        let mut dense_rows: Vec<Vec<Fp128>> = Vec::new();
+        dense.for_each_row(sigma, &mut |_, row: &[Fp128]| dense_rows.push(row.to_vec()));
 
         assert_eq!(oh_rows, dense_rows);
     }
@@ -311,7 +311,9 @@ mod tests {
         let oh = make_one_hot(k, &indices);
 
         let mut entries = Vec::new();
-        <OneHotPolynomial as MultilinearPoly<Fr>>::for_each_one(&oh, &mut |idx| entries.push(idx));
+        <OneHotPolynomial as MultilinearPoly<Fp128>>::for_each_one(&oh, &mut |idx| {
+            entries.push(idx);
+        });
 
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0], 2);
@@ -326,7 +328,9 @@ mod tests {
         let oh = OneHotPolynomial::new_with_index_order(k, indices, OneHotIndexOrder::ColumnMajor);
 
         let mut entries = Vec::new();
-        <OneHotPolynomial as MultilinearPoly<Fr>>::for_each_one(&oh, &mut |idx| entries.push(idx));
+        <OneHotPolynomial as MultilinearPoly<Fp128>>::for_each_one(&oh, &mut |idx| {
+            entries.push(idx);
+        });
 
         assert_eq!(entries, vec![2 * 4, 2, 3 * 4 + 3]);
     }
@@ -342,9 +346,9 @@ mod tests {
     fn all_none_evaluates_to_zero() {
         let oh = make_one_hot(4, &[None, None, None, None]);
         let mut rng = ChaCha20Rng::seed_from_u64(10);
-        let nv = <OneHotPolynomial as MultilinearPoly<Fr>>::num_vars(&oh);
-        let point: Vec<Fr> = (0..nv).map(|_| Fr::random(&mut rng)).collect();
-        let eval: Fr = oh.evaluate(&point);
+        let nv = <OneHotPolynomial as MultilinearPoly<Fp128>>::num_vars(&oh);
+        let point: Vec<Fp128> = (0..nv).map(|_| Fp128::random(&mut rng)).collect();
+        let eval: Fp128 = oh.evaluate(&point);
         assert!(eval.is_zero());
     }
 }

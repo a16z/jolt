@@ -5,11 +5,11 @@
 //! reproduce the original polynomial and its evaluations. This is the wire
 //! transformation every compressed sumcheck round goes through.
 
-use jolt_field::{CanonicalEncoding, Fr, Ring};
+use jolt_field::{CanonicalEncoding, Prime128Offset6A23801F as Fp128, Ring};
 use jolt_poly::{UnivariatePoly, UnivariatePolynomial};
 use libfuzzer_sys::fuzz_target;
 
-const SCALAR_BYTES: usize = 32;
+const SCALAR_BYTES: usize = 16;
 const MAX_DEGREE: usize = 6;
 
 fuzz_target!(|data: &[u8]| {
@@ -23,13 +23,13 @@ fuzz_target!(|data: &[u8]| {
     }
     let scalar_at = |index: usize| {
         let start = 1 + index * SCALAR_BYTES;
-        <Fr as CanonicalEncoding>::from_bytes_le_reduced(&data[start..start + SCALAR_BYTES])
+        <Fp128 as CanonicalEncoding>::from_bytes_le_reduced(&data[start..start + SCALAR_BYTES])
     };
-    let coefficients: Vec<Fr> = (0..coeff_count).map(scalar_at).collect();
+    let coefficients: Vec<Fp128> = (0..coeff_count).map(scalar_at).collect();
     let x = scalar_at(coeff_count);
 
     let poly = UnivariatePoly::new(coefficients);
-    let hint = poly.evaluate(Fr::from_u64(0)) + poly.evaluate(Fr::from_u64(1));
+    let hint = poly.evaluate(Fp128::from_u64(0)) + poly.evaluate(Fp128::from_u64(1));
     let compressed = poly.compress();
 
     assert_eq!(

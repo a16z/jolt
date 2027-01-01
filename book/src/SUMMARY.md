@@ -55,3 +55,4 @@
     - [Recursion](./roadmap/recursion.md)
     - [On-chain verifier](./roadmap/on-chain-verifier.md)
 - [Testing gates](./dev/testing-gates.md)
+- [CUDA prover kernels](./dev/cuda.md)

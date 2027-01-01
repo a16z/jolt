@@ -1,4 +1,4 @@
-use jolt_field::{Field, Fr};
+use jolt_field::{Field, Prime128Offset6A23801F};
 use jolt_poly::{BindingOrder, Polynomial};
 
 use crate::objective::{Objective, OptimizationObjective, PerformanceObjective};
@@ -8,17 +8,17 @@ pub const BIND_LOW_TO_HIGH: OptimizationObjective =
 pub const BIND_HIGH_TO_LOW: OptimizationObjective =
     OptimizationObjective::Performance(PerformanceObjective::BindHighToLow(BindHighToLowObjective));
 
-type Challenge = Fr;
+type Challenge = Prime128Offset6A23801F;
 
 const NUM_VARS: usize = 20;
 
 pub struct BindSetup {
-    pub poly: Polynomial<Fr>,
+    pub poly: Polynomial<Challenge>,
     pub challenge: Challenge,
 }
 
 struct BindShared {
-    evals: Vec<Fr>,
+    evals: Vec<Challenge>,
     challenge: Challenge,
 }
 
@@ -26,7 +26,9 @@ impl BindShared {
     fn new() -> Self {
         let mut rng = rand::thread_rng();
         Self {
-            evals: (0..1 << NUM_VARS).map(|_| Fr::random(&mut rng)).collect(),
+            evals: (0..1 << NUM_VARS)
+                .map(|_| Challenge::random(&mut rng))
+                .collect(),
             challenge: Challenge::random(&mut rng),
         }
     }

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use crate::protocols::jolt::geometry::ram::{
     committed_ram_ra_product, ram_ra_claim_reduction, RamRaVirtualizationDimensions,
 };
-use crate::protocols::jolt::{JoltExpr, JoltRelationId, RamRaVirtualizationPublic};
+use crate::protocols::jolt::{
+    JoltExpr, JoltFactoredExpr, JoltRelationId, RamRaVirtualizationPublic,
+};
 use crate::SymbolicSumcheck;
 use crate::{derived, opening, InputClaims, OutputClaims};
 
@@ -65,7 +67,7 @@ impl SymbolicSumcheck for RaVirtualization {
         opening(ram_ra_claim_reduction())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        derived(RamRaVirtualizationPublic::EqCycle) * committed_ram_ra_product(self.shape)
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        (derived(RamRaVirtualizationPublic::EqCycle) * committed_ram_ra_product(self.shape)).into()
     }
 }

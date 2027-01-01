@@ -3,6 +3,7 @@ use jolt_utils::log2_power_of_two;
 use serde::{Deserialize, Serialize};
 
 pub use super::error::{JoltFormulaDimensionsError, PointGeometryError};
+pub use crate::twist::memory_checking::{ReadWriteDimensions, ReadWriteOpeningPoint};
 
 use super::{
     bytecode::BytecodeReadRafDimensions,
@@ -85,147 +86,6 @@ impl TraceDimensions {
 
         Ok(challenges.iter().rev().copied().collect())
     }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ReadWriteDimensions {
-    log_t: usize,
-    log_k: usize,
-    phase1_num_rounds: usize,
-    phase2_num_rounds: usize,
-}
-
-impl ReadWriteDimensions {
-    pub const fn new(
-        log_t: usize,
-        log_k: usize,
-        phase1_num_rounds: usize,
-        phase2_num_rounds: usize,
-    ) -> Self {
-        Self {
-            log_t,
-            log_k,
-            phase1_num_rounds,
-            phase2_num_rounds,
-        }
-    }
-
-    pub const fn log_t(self) -> usize {
-        self.log_t
-    }
-
-    pub const fn log_k(self) -> usize {
-        self.log_k
-    }
-
-    pub const fn phase1_num_rounds(self) -> usize {
-        self.phase1_num_rounds
-    }
-
-    pub const fn phase2_num_rounds(self) -> usize {
-        self.phase2_num_rounds
-    }
-
-    pub const fn phase3_cycle_rounds(self) -> usize {
-        self.log_t - self.phase1_num_rounds
-    }
-
-    pub const fn read_write_rounds(self) -> usize {
-        self.log_t + self.log_k
-    }
-
-    pub const fn raf_evaluation_rounds(self) -> usize {
-        self.log_t + self.log_k - self.phase1_num_rounds
-    }
-
-    pub const fn output_check_rounds(self) -> usize {
-        self.log_t + self.log_k - self.phase1_num_rounds
-    }
-
-    /// Indices into read/write round challenges, in canonical address/cycle order.
-    pub fn read_write_opening_indices(
-        self,
-    ) -> Result<impl Iterator<Item = usize>, PointGeometryError> {
-        let phase1 = self.phase1_num_rounds;
-        let address = self.address_opening_indices()?.map(move |i| i + phase1);
-        let cycle = (phase1 + self.phase2_num_rounds..self.log_t + self.phase2_num_rounds)
-            .rev()
-            .chain((0..phase1).rev());
-        Ok(address.chain(cycle))
-    }
-
-    /// Indices into address-relation round challenges, omitting inactive cycles.
-    pub fn address_opening_indices(
-        self,
-    ) -> Result<impl Iterator<Item = usize>, PointGeometryError> {
-        self.validate_phase_split()?;
-        let cycle_gap = self.phase3_cycle_rounds();
-        Ok((self.phase2_num_rounds + cycle_gap..self.log_k + cycle_gap)
-            .rev()
-            .chain((0..self.phase2_num_rounds).rev()))
-    }
-
-    pub fn read_write_opening_point<F: Field>(
-        self,
-        challenges: &[F],
-    ) -> Result<ReadWriteOpeningPoint<F>, PointGeometryError> {
-        let indices = self.read_write_opening_indices()?;
-        let expected = self.read_write_rounds();
-        if challenges.len() != expected {
-            return Err(PointGeometryError::ChallengeLengthMismatch {
-                expected,
-                got: challenges.len(),
-            });
-        }
-
-        let opening_point: Vec<F> = indices.map(|i| challenges[i]).collect();
-        let (r_address, r_cycle) = opening_point.split_at(self.log_k);
-        Ok(ReadWriteOpeningPoint {
-            r_address: r_address.to_vec(),
-            r_cycle: r_cycle.to_vec(),
-            opening_point,
-        })
-    }
-
-    pub fn address_opening_point<F: Field>(
-        self,
-        challenges: &[F],
-    ) -> Result<Vec<F>, PointGeometryError> {
-        let indices = self.address_opening_indices()?;
-        let expected = self.output_check_rounds();
-        if challenges.len() != expected {
-            return Err(PointGeometryError::ChallengeLengthMismatch {
-                expected,
-                got: challenges.len(),
-            });
-        }
-
-        Ok(indices.map(|i| challenges[i]).collect())
-    }
-
-    /// Rejects a phase split exceeding the trace/address geometry. Callers
-    /// building dimensions from prover-chosen `rw_config` values must run
-    /// this eagerly: the round-count accessors above subtract
-    /// `phase1_num_rounds` without their own guard, so an unvalidated split
-    /// underflows them before the lazy check in point derivation runs.
-    pub const fn validate_phase_split(self) -> Result<(), PointGeometryError> {
-        if self.phase1_num_rounds > self.log_t || self.phase2_num_rounds > self.log_k {
-            return Err(PointGeometryError::InvalidReadWritePhaseSplit {
-                phase1_num_rounds: self.phase1_num_rounds,
-                log_t: self.log_t,
-                phase2_num_rounds: self.phase2_num_rounds,
-                log_k: self.log_k,
-            });
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadWriteOpeningPoint<F: Field> {
-    pub r_address: Vec<F>,
-    pub r_cycle: Vec<F>,
-    pub opening_point: Vec<F>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -718,18 +578,30 @@ mod tests {
     #[test]
     fn advice_final_output_scale_includes_cycle_phase_skip_rounds() {
         let layout = advice_layout(TracePolynomialOrder::CycleMajor, 8, 4, 64);
-        let challenges = (1..=8).map(Fr::from_u64).collect::<Vec<_>>();
-        let permuted_point = [Fr::from_u64(7), Fr::from_u64(2), Fr::from_u64(1)];
+        let opening_point = [Fr::from_u64(7), Fr::from_u64(2), Fr::from_u64(1)];
         let reference_point = [Fr::from_u64(101), Fr::from_u64(102), Fr::from_u64(103)];
         let two_inv = Fr::from_u64(2).inv_or_zero();
         let skip_scale = (0..5).fold(Fr::from_u64(1), |scale, _| scale * two_inv);
-        let expected = EqPolynomial::<Fr>::mle(&permuted_point, &reference_point) * skip_scale;
+        let expected = EqPolynomial::<Fr>::mle(&opening_point, &reference_point) * skip_scale;
 
         assert_eq!(
             layout
-                .cycle_phase_final_output_scale(&reference_point, &challenges)
+                .cycle_phase_scale_at_opening_point(&reference_point, &opening_point)
                 .unwrap_or_else(|error| panic!("final output scale should compute: {error}")),
             expected
+        );
+    }
+
+    #[test]
+    fn advice_cycle_phase_scale_rejects_a_layout_with_address_rounds() {
+        let layout = advice_layout(TracePolynomialOrder::CycleMajor, 8, 4, 2048);
+        let intermediate_point = [Fr::from_u64(1); 6];
+
+        assert_eq!(
+            layout.cycle_phase_scale_at_opening_point(&intermediate_point, &intermediate_point),
+            Err(PointGeometryError::CyclePhaseNotFinal {
+                active_address_rounds: 2
+            })
         );
     }
 
@@ -854,6 +726,36 @@ mod tests {
                 "{dimensions:?}"
             );
         }
+    }
+
+    #[test]
+    fn read_write_round_degrees_follow_phase_order() {
+        for (dimensions, expected) in [
+            (ReadWriteDimensions::new(3, 2, 3, 2), [3, 3, 3, 2, 2]),
+            (ReadWriteDimensions::new(3, 2, 3, 0), [3, 3, 3, 2, 2]),
+            (ReadWriteDimensions::new(3, 2, 0, 2), [2, 2, 3, 3, 3]),
+            (ReadWriteDimensions::new(3, 2, 0, 0), [3, 3, 3, 2, 2]),
+            (ReadWriteDimensions::new(3, 2, 1, 1), [3, 2, 3, 3, 2]),
+        ] {
+            let degrees = (0..dimensions.read_write_rounds())
+                .map(|round| dimensions.read_write_round_degree(round))
+                .collect::<Vec<_>>();
+            assert_eq!(degrees, expected, "{dimensions:?}");
+        }
+    }
+
+    #[test]
+    fn read_write_round_degrees_handle_unvalidated_geometry() {
+        assert_eq!(
+            ReadWriteDimensions::new(1, 2, 5, 0).read_write_round_degree(0),
+            3
+        );
+        assert_eq!(
+            ReadWriteDimensions::new(1, 2, 0, 5).read_write_round_degree(1),
+            3
+        );
+        let dimensions = ReadWriteDimensions::new(usize::MAX, usize::MAX, 1, 2);
+        assert_eq!(dimensions.read_write_round_degree(usize::MAX), 3);
     }
 
     #[test]

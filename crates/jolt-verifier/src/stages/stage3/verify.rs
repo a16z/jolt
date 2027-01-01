@@ -1,7 +1,7 @@
 use jolt_claims::protocols::jolt::{geometry::dimensions::TraceDimensions, JoltRelationId};
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_transcript::FieldTranscript;
 
 use super::{
@@ -19,7 +19,7 @@ use crate::{
     stages::{
         pow::{check_pow, PowSite},
         stage1::{Stage1BatchOutputClaims, Stage1Output},
-        stage2::{Stage2BatchOutputClaims, Stage2Output},
+        stage2::{Stage2BatchOutputClaims, Stage2BatchOutputPoints, Stage2Output},
         zk::committed,
     },
     verifier::CheckedInputs,
@@ -50,27 +50,17 @@ pub fn verify<PCS, VC, T, ZkProof>(
     stage2: &Stage2Output<PCS::Field, VC::Output>,
 ) -> Result<Stage3Output<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {
-    let log_t = crate::num::ilog2(checked.trace_length);
-    let dimensions = TraceDimensions::new(log_t);
-
-    // The shift/register relations evaluate their `EqPlusOne`/`EqSpartan` publics
-    // against upstream stage-2 data, read mode-agnostically so the one construction
-    // serves both paths.
-    let tau_low = stage2.product_tau_low().to_vec();
-    let product_remainder_point = stage2
-        .batch_output_points()
-        .product_remainder_point()
-        .to_vec();
-
-    let sumchecks = Stage3Sumchecks {
-        shift: SpartanShift::new(dimensions, tau_low.clone(), product_remainder_point.clone()),
-        instruction_input: InstructionInput::new(dimensions, product_remainder_point),
-        registers_claim_reduction: RegistersClaimReduction::new(dimensions, tau_low),
-    };
+    let sumchecks = build_stage3_batch(
+        checked.trace_length,
+        Stage3Bindings {
+            tau_low: stage2.product_tau_low().to_vec(),
+            points: stage2.batch_output_points(),
+        },
+    );
 
     // Draw each relation's batching gamma in declaration order (shift, instruction
     // input, register reduction); each is a single `challenge()`. The drawn
@@ -125,5 +115,24 @@ where
             batch_output_claims,
             output_points,
         }))
+    }
+}
+
+pub(crate) struct Stage3Bindings<'a, F: JoltField> {
+    pub(crate) tau_low: Vec<F>,
+    pub(crate) points: &'a Stage2BatchOutputPoints<F>,
+}
+
+pub(crate) fn build_stage3_batch<F: JoltField>(
+    trace_length: usize,
+    bindings: Stage3Bindings<'_, F>,
+) -> Stage3Sumchecks<F> {
+    let tau_low = bindings.tau_low;
+    let product_remainder_point = bindings.points.product_remainder_point().to_vec();
+    let dimensions = TraceDimensions::new(crate::num::ilog2(trace_length));
+    Stage3Sumchecks {
+        shift: SpartanShift::new(dimensions, tau_low.clone(), product_remainder_point.clone()),
+        instruction_input: InstructionInput::new(dimensions, product_remainder_point),
+        registers_claim_reduction: RegistersClaimReduction::new(dimensions, tau_low),
     }
 }

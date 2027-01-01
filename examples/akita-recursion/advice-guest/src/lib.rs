@@ -1,9 +1,9 @@
 #![cfg(feature = "guest")]
 use jolt::UntrustedAdvice;
-use jolt_akita::deferred::SetupMode;
-use jolt_akita::{AkitaField, TrustedBytes};
 use jolt_akita_external::pair_api::{AnswerTape, ReplayEvent};
 use jolt_akita_external::{decode_exact, PairAdvice};
+use jolt_akita_verifier::deferred::SetupMode;
+use jolt_akita_verifier::{AkitaField, TrustedBytes};
 include!(concat!(env!("OUT_DIR"), "/material.rs"));
 fn observe(event: ReplayEvent) {
     match event {

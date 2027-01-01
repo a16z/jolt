@@ -8,13 +8,14 @@ use jolt_field::{Field, Fr, JoltField, One, Ring, F128, F64};
 use jolt_poly::{CompressedPoly, Polynomial, UnivariatePoly};
 use jolt_sumcheck::{
     prove_batch, prove_uniskip_clear, round_pow_bits, BatchMember, BatchPrelude, BooleanHypercube,
-    CenteredIntegerDomain, ClearProof, ClearSumcheckRecorder, EvaluationClaim, ProveRounds,
-    ProvedBatch, RoundMessage, SequentialRounds, SumcheckClaim, SumcheckDomain, SumcheckDomainSpec,
-    SumcheckError, SumcheckProof, SumcheckRecorder, SumcheckVerifier,
+    CenteredIntegerDomain, ClearProof, ClearSumcheckRecorder, CompressedSumcheckProof,
+    DegreeSchedule, EvaluationClaim, MemberDegrees, ProveRounds, ProvedBatch, RoundMessage,
+    SequentialRounds, SumcheckClaim, SumcheckDomain, SumcheckDomainSpec, SumcheckError,
+    SumcheckProof, SumcheckRecorder, SumcheckVerifier,
 };
 use jolt_transcript::{
-    prover_transcript, Blake2b512, ChallengeCodec, Encoding, FieldTranscript, ProverState,
-    ProverTranscript, ScriptedTranscript, Transcript,
+    prover_transcript, Blake2b512, ChallengeCodec, Encoding, FieldTranscript, PrivateChannel,
+    ProverState, ProverTranscript, ScriptedTranscript,
 };
 
 const LABEL: &[u8] = b"binary-sumcheck";
@@ -198,7 +199,9 @@ impl<F: JoltField + Encoding> BatchFixture<F> {
                 offset,
             })
             .collect();
-        let prelude = BatchPrelude::try_new(members, max_num_vars, max_degree).unwrap();
+        let prelude =
+            BatchPrelude::try_new(members, DegreeSchedule::uniform(max_num_vars, max_degree))
+                .unwrap();
         let expected_sum: F = prelude
             .members
             .iter()
@@ -242,9 +245,8 @@ impl<F: JoltField + Encoding> BatchFixture<F> {
         self.replay_head(&mut transcript);
         let reduced = self
             .proof
-            .verify_compressed_boolean(
-                self.prelude.max_num_vars,
-                self.prelude.max_degree,
+            .verify_compressed_scheduled(
+                &self.prelude.degrees,
                 self.prelude.claimed_sum,
                 &mut transcript,
             )
@@ -449,11 +451,7 @@ fn rejection<F: BinaryField>() {
         .round_polynomials
         .iter()
         .filter_map(|round| {
-            let coefficients = round.coeffs_except_linear_term();
-            transcript.append(&(coefficients.len() as u64));
-            for coefficient in coefficients {
-                transcript.append(coefficient);
-            }
+            transcript.append_private(round.coeffs_except_linear_term());
             let bits = round_pow_bits::<F, F::HashTranscript>(2).unwrap();
             let nonce = transcript.public_grind(bits).unwrap();
             let _ = transcript.challenge().unwrap();
@@ -463,7 +461,11 @@ fn rejection<F: BinaryField>() {
     let mut transcript = F::hash_transcript();
     fixture.replay_head(&mut transcript);
     let reduced = altered
-        .verify_compressed_boolean(4, 2, fixture.prelude.claimed_sum, &mut transcript)
+        .verify_compressed_scheduled(
+            &DegreeSchedule::uniform(4, 2),
+            fixture.prelude.claimed_sum,
+            &mut transcript,
+        )
         .unwrap();
     let expected: F = fixture
         .prelude
@@ -494,7 +496,11 @@ fn rejection<F: BinaryField>() {
     let mut untouched = F::hash_transcript();
     fixture.replay_head(&mut untouched);
     assert!(matches!(
-        missing_round.verify_compressed_boolean(4, 2, fixture.prelude.claimed_sum, &mut transcript),
+        missing_round.verify_compressed_scheduled(
+            &DegreeSchedule::uniform(4, 2),
+            fixture.prelude.claimed_sum,
+            &mut transcript
+        ),
         Err(SumcheckError::WrongNumberOfRounds {
             expected: 4,
             got: 3
@@ -550,7 +556,8 @@ fn output_scale_errors<F: BinaryField>() {
         rounds: 2,
         offset: 1,
     };
-    let prelude = BatchPrelude::try_new(vec![member.clone()], 4, 1).unwrap();
+    let prelude =
+        BatchPrelude::try_new(vec![member.clone()], DegreeSchedule::uniform(4, 1)).unwrap();
     assert!(matches!(
         prelude.member_output_scale(1, &[F::sample(7); 4]),
         Err(SumcheckError::RoundMemberIndexOutOfRange {
@@ -572,19 +579,22 @@ fn output_scale_errors<F: BinaryField>() {
         Err(SumcheckError::BatchMemberWindowOutOfRange { member: 0, .. })
     ));
     invalid = prelude.clone();
-    invalid.max_num_vars = 1;
+    invalid.degrees = DegreeSchedule::uniform(1, 2);
     assert!(matches!(
         invalid.member_output_scale(0, &[F::sample(7)]),
         Err(SumcheckError::BatchMemberRoundsOutOfRange { member: 0, .. })
     ));
     invalid = prelude.clone();
-    invalid.max_degree = 0;
+    invalid.degrees = DegreeSchedule::uniform(4, 0);
     assert!(matches!(
         invalid.member_output_scale(0, &[F::sample(7); 4]),
-        Err(SumcheckError::ZeroBatchDegree { max_num_vars: 4 })
+        Err(SumcheckError::ZeroBatchDegree {
+            max_num_vars: 4,
+            round: 0
+        })
     ));
     invalid = prelude;
-    invalid.max_num_vars = 258;
+    invalid.degrees = DegreeSchedule::uniform(258, 2);
     assert!(matches!(
         invalid.member_output_scale(0, &[F::sample(7); 258]),
         Err(SumcheckError::BatchPaddingExponentOutOfRange {
@@ -593,7 +603,7 @@ fn output_scale_errors<F: BinaryField>() {
         })
     ));
     assert!(matches!(
-        BatchPrelude::try_new(vec![member], 258, 1),
+        BatchPrelude::try_new(vec![member], DegreeSchedule::uniform(258, 1)),
         Err(SumcheckError::BatchPaddingExponentOutOfRange {
             member: 0,
             exponent: 256
@@ -692,6 +702,68 @@ binary_tests!(f128, F128);
 binary_tests!(f64, F64);
 
 #[test]
+fn scheduled_pow_skips_zero_difficulty_round() {
+    let schedule = DegreeSchedule::batched::<F128>(
+        3,
+        [MemberDegrees {
+            offset: 0,
+            degree: 4,
+            round_degrees: vec![2, 1, 4],
+        }],
+    )
+    .unwrap();
+    let mut proof = CompressedSumcheckProof {
+        round_polynomials: [2, 1, 4]
+            .into_iter()
+            .map(|width| CompressedPoly::new((1..=width).map(F128::sample).collect()))
+            .collect(),
+        pow_nonces: Vec::new(),
+    };
+    let mut prover = F128::hash_transcript();
+    let mut challenges: Vec<F128> = Vec::new();
+    for (round, bits) in proof.round_polynomials.iter().zip([1, 0, 2]) {
+        prover.append_private(round.coeffs_except_linear_term());
+        proof.pow_nonces.extend(prover.public_grind(bits).unwrap());
+        challenges.push(prover.challenge().unwrap());
+    }
+    assert_eq!(proof.pow_nonces.len(), 2);
+
+    let verify = |proof: &CompressedSumcheckProof<F128>, transcript: &mut _| {
+        SumcheckVerifier::verify_compressed_scheduled(
+            F128::one(),
+            &schedule,
+            proof,
+            BooleanHypercube,
+            transcript,
+        )
+    };
+    let reduced = verify(&proof, &mut F128::hash_transcript()).unwrap();
+    assert_eq!(reduced.point.as_slice(), challenges);
+
+    let mut wrong_second = proof.clone();
+    wrong_second.pow_nonces[1] = u64::MAX;
+    assert!(matches!(
+        verify(&wrong_second, &mut F128::hash_transcript()),
+        Err(SumcheckError::ProofOfWorkRejected { round: 2 })
+    ));
+
+    let untouched: F128 = F128::hash_transcript().challenge().unwrap();
+    let missing = proof.pow_nonces[..1].to_vec();
+    let extra = [proof.pow_nonces.as_slice(), &[0]].concat();
+    for nonces in [missing, extra] {
+        let len = nonces.len();
+        proof.pow_nonces = nonces;
+        let mut transcript = F128::hash_transcript();
+        assert!(matches!(
+            verify(&proof, &mut transcript),
+            Err(SumcheckError::WrongNumberOfPowNonces { expected: 2, got }) if got == len
+        ));
+        let challenge: F128 = transcript.challenge().unwrap();
+        assert_eq!(challenge, untouched);
+    }
+}
+
+#[test]
 fn odd_characteristic_output_scales_are_one() {
     let members = [2, 0]
         .into_iter()
@@ -702,7 +774,7 @@ fn odd_characteristic_output_scales_are_one() {
             offset,
         })
         .collect();
-    let prelude = BatchPrelude::try_new(members, 4, 1).unwrap();
+    let prelude = BatchPrelude::try_new(members, DegreeSchedule::uniform(4, 1)).unwrap();
     for member in 0..2 {
         assert_eq!(
             prelude

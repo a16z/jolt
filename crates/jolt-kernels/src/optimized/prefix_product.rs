@@ -1,6 +1,25 @@
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{bind_prefix_in_place, GruenSplitEqPolynomial};
 
+use super::support::fold_out_in_prefix_with_threshold;
+
+const PAR_PAIRS_THRESHOLD: usize = 256;
+
+#[cfg(not(feature = "field-inline"))]
+use crate::SumcheckKernelError;
+
+pub enum SpartanRound<F> {
+    /// `one` is q(1), present exactly when the round requested it.
+    Endpoints {
+        zero: F,
+        infinity: F,
+        one: Option<F>,
+    },
+    /// Return the remaining [left, right] pairs in domain order and give
+    /// responsibility for this and all subsequent rounds to the host.
+    Dense(Vec<[F; 2]>),
+}
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct PrefixColumn<F: JoltField> {
     pub(crate) values: Vec<F>,
@@ -9,6 +28,23 @@ pub(crate) struct PrefixColumn<F: JoltField> {
 }
 
 impl<F: JoltField> PrefixColumn<F> {
+    #[cfg(not(feature = "field-inline"))]
+    pub(super) fn scanned(
+        values: Vec<[F; 2]>,
+        eq: &GruenSplitEqPolynomial<F>,
+    ) -> Result<[Self; 2], SumcheckKernelError<F>> {
+        if values.len() != 2 * eq.e_in_current_len() * eq.e_out_current_len() {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "incorrect Spartan factor table length",
+            });
+        }
+        let (left, right) = values.into_iter().map(|[a, b]| (a, b)).unzip();
+        Ok([left, right].map(|values| Self {
+            values,
+            tail: [F::zero(); 2],
+        }))
+    }
+
     #[inline]
     pub(crate) fn value(&self, index: usize) -> F {
         self.values
@@ -35,10 +71,32 @@ impl<F: JoltField> PrefixColumn<F> {
         self.tail = [bound; 2];
         shrunk
     }
+
+    pub(super) fn bind_pair(
+        &mut self,
+        other: &mut Self,
+        challenge: F,
+        log_t: usize,
+        purged: &mut bool,
+    ) {
+        let capacity = self.values.capacity();
+        let shrunk = self.bind(challenge);
+        let _ = other.bind(challenge);
+        if shrunk && !*purged {
+            *purged = true;
+            // A streamed or device-backed prefix can be much smaller than
+            // the trace. Trim only after a large host allocation shrinks.
+            let host_log = capacity.next_power_of_two().ilog2() as usize;
+            crate::mem::purge_retained_memory(log_t.min(host_log));
+        }
+    }
+
     pub(crate) fn product_at_one(&self, other: &Self, eq: &GruenSplitEqPolynomial<F>) -> F {
         let prefix_pairs = self.values.len().div_ceil(2);
-        eq.par_fold_out_in_prefix(
+        fold_out_in_prefix_with_threshold(
+            eq,
             prefix_pairs,
+            PAR_PAIRS_THRESHOLD,
             F::Accumulator::default,
             |sum, row, _, weight| {
                 sum.fmadd(weight * self.pair(row).1, other.pair(row).1);
@@ -50,8 +108,10 @@ impl<F: JoltField> PrefixColumn<F> {
 
     pub(crate) fn product_endpoints(&self, other: &Self, eq: &GruenSplitEqPolynomial<F>) -> (F, F) {
         let prefix_pairs = self.values.len().div_ceil(2);
-        let [zero, infinity] = eq.par_fold_out_in_prefix(
+        let [zero, infinity] = fold_out_in_prefix_with_threshold(
+            eq,
             prefix_pairs,
+            PAR_PAIRS_THRESHOLD,
             || [F::Accumulator::default(); 2],
             |sum, row, _, weight| {
                 let (a0, a1) = self.pair(row);

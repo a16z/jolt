@@ -1,7 +1,8 @@
 //! Identity polynomial evaluating to the integer index on the Boolean hypercube.
 
-use jolt_field::JoltField;
 use serde::{Deserialize, Serialize};
+
+use crate::{MultilinearEvaluation, PolyField};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperandSide {
@@ -25,7 +26,7 @@ impl OperandPolynomial {
     }
 }
 
-impl<F: JoltField> crate::MultilinearEvaluation<F> for OperandPolynomial {
+impl<F: PolyField> MultilinearEvaluation<F> for OperandPolynomial {
     fn num_vars(&self) -> usize {
         self.num_vars
     }
@@ -77,7 +78,7 @@ impl IdentityPolynomial {
     }
 }
 
-impl<F: JoltField> crate::MultilinearEvaluation<F> for IdentityPolynomial {
+impl<F: PolyField> MultilinearEvaluation<F> for IdentityPolynomial {
     fn num_vars(&self) -> usize {
         self.num_vars
     }
@@ -104,7 +105,7 @@ impl<F: JoltField> crate::MultilinearEvaluation<F> for IdentityPolynomial {
 mod tests {
     use super::*;
     use crate::MultilinearEvaluation;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
     use jolt_field::Ring;
     use num_traits::{One, Zero};
 
@@ -114,18 +115,18 @@ mod tests {
         let id = IdentityPolynomial::new(n);
 
         for idx in 0..(1usize << n) {
-            let bits: Vec<Fr> = (0..n)
+            let bits: Vec<Fp128> = (0..n)
                 .map(|i| {
                     if (idx >> (n - 1 - i)) & 1 == 1 {
-                        Fr::one()
+                        Fp128::one()
                     } else {
-                        Fr::zero()
+                        Fp128::zero()
                     }
                 })
                 .collect();
             assert_eq!(
                 id.evaluate(&bits),
-                Fr::from_u64(idx as u64),
+                Fp128::from_u64(idx as u64),
                 "mismatch at index {idx}"
             );
         }
@@ -134,29 +135,27 @@ mod tests {
     #[test]
     fn zero_vars() {
         let id = IdentityPolynomial::new(0);
-        assert!(
-            <IdentityPolynomial as crate::MultilinearEvaluation<Fr>>::evaluate(&id, &[]).is_zero()
-        );
+        assert!(<IdentityPolynomial as MultilinearEvaluation<Fp128>>::evaluate(&id, &[]).is_zero());
     }
 
     #[test]
     fn operand_polynomial_splits_interleaved_left_and_right_bits() {
         let point = [
-            Fr::from_u64(1),
-            Fr::from_u64(0),
-            Fr::from_u64(0),
-            Fr::from_u64(1),
-            Fr::from_u64(1),
-            Fr::from_u64(1),
+            Fp128::from_u64(1),
+            Fp128::from_u64(0),
+            Fp128::from_u64(0),
+            Fp128::from_u64(1),
+            Fp128::from_u64(1),
+            Fp128::from_u64(1),
         ];
 
         assert_eq!(
             OperandPolynomial::new(6, OperandSide::Left).evaluate(&point),
-            Fr::from_u64(5)
+            Fp128::from_u64(5)
         );
         assert_eq!(
             OperandPolynomial::new(6, OperandSide::Right).evaluate(&point),
-            Fr::from_u64(3)
+            Fp128::from_u64(3)
         );
     }
 }

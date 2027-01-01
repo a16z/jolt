@@ -1,8 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# Arguments go to cargo: fixtures are proofs for one proof system, so pass
+# the features the test will run with (`--features jolt-sdk/bls12-381`).
 echo "Generating fixtures files..."
-cargo run --profile build-fast -p fibonacci -- --save
+cargo run --profile build-fast -p fibonacci "$@" -- --save
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FIXTURE_DIR=$SCRIPT_DIR/fixtures

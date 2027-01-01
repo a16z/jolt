@@ -378,7 +378,7 @@ impl<F: JoltField> AddressFirstKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for AddressFirstKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for AddressFirstKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -387,7 +387,7 @@ impl<F: JoltField> ProveRounds<F> for AddressFirstKernel<F> {
         bind: Option<F>,
         round: usize,
         claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(r) = bind {
             self.bind(r)?;
         }
@@ -426,7 +426,8 @@ impl<F: JoltField> ProveRounds<F> for AddressFirstKernel<F> {
                     |_x_out, e_out, acc| acc.map(|value| e_out * value),
                     |a, b| [a[0] + b[0], a[1] + b[1]],
                 );
-                self.gruen
+                Ok(self
+                    .gruen
                     .round()
                     .ok_or_else(|| eq_round_error(round))?
                     .checked_cubic(q[0], q[1], claim, round, || {
@@ -447,12 +448,12 @@ impl<F: JoltField> ProveRounds<F> for AddressFirstKernel<F> {
                             |_, weight, sum| weight * sum,
                             |a, b| a + b,
                         )
-                    })
+                    })?)
             }
         }
     }
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

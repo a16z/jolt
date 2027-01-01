@@ -2,7 +2,7 @@ use jolt_field::JoltField;
 use jolt_lookup_tables::{InstructionLookupTable, LookupQuery};
 use jolt_riscv::{JoltInstruction, JoltTraceRow as TraceRow};
 
-use super::{decode_instruction, lookup_query, Extract, ToField, WitnessEnv};
+use super::{decode_instruction, lookup_query, Extract, ExtractContext, ToField, WitnessEnv};
 use crate::WitnessError;
 use crate::RV64_XLEN;
 
@@ -33,6 +33,11 @@ impl Extract for LookupOutput {
         Ok(Self(LookupQuery::<RV64_XLEN>::to_lookup_output(
             &lookup_query(row),
         )))
+    }
+
+    fn extract_in(context: &ExtractContext<'_>) -> Result<Self, WitnessError> {
+        let (_, _, output) = context.lookups();
+        Ok(Self(output))
     }
 }
 

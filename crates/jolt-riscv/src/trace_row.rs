@@ -44,16 +44,17 @@ const MAX_REGISTER_ID: u8 = u8::MAX - 1;
 
 const REGISTER_NONE: u8 = u8::MAX;
 
-/// Field-inline builds use 24 circuit-flag bits; base builds retain the original
-/// 16-bit layout. Seven instruction flags and the immediate sign follow them.
-const META_INSTRUCTION_FLAGS_SHIFT: u32 = if cfg!(feature = "field-inline") {
-    24
-} else {
-    16
-};
+/// The meta word holds the circuit flags in its low `NUM_CIRCUIT_FLAGS` bits (16
+/// in base builds, 26 with field-inline), then the instruction flags without
+/// `IsNoop`: the flags below `IsNoop` keep their bit and the ones above it move
+/// down one. `IsNoop` is derived from `bytecode_pc == NOOP_PC`, and the
+/// immediate's sign is control bit 7.
+const META_INSTRUCTION_FLAGS_SHIFT: u32 = NUM_CIRCUIT_FLAGS as u32;
 const META_CIRCUIT_FLAGS_MASK: u32 = (1 << META_INSTRUCTION_FLAGS_SHIFT) - 1;
-const META_INSTRUCTION_FLAGS_MASK: u32 = (1u32 << (NUM_INSTRUCTION_FLAGS as u32)) - 1;
-const META_IMM_NEGATIVE_SHIFT: u32 = META_INSTRUCTION_FLAGS_SHIFT + NUM_INSTRUCTION_FLAGS as u32;
+const IS_NOOP_BIT: u32 = InstructionFlags::IsNoop as u32;
+const META_LOW_INSTRUCTION_FLAGS: u32 = (1 << IS_NOOP_BIT) - 1;
+const META_STORED_INSTRUCTION_FLAG_BITS: u32 = NUM_INSTRUCTION_FLAGS as u32 - 1;
+const META_STORED_INSTRUCTION_FLAGS_MASK: u32 = (1 << META_STORED_INSTRUCTION_FLAG_BITS) - 1;
 
 const CAPTURE_RS1: u8 = 1;
 const CAPTURE_RS2: u8 = 1 << 1;
@@ -64,19 +65,16 @@ const INTEGER_RS2: u8 = 1 << 5;
 const INTEGER_RD: u8 = 1 << 6;
 
 const _: () = {
-    assert!(NUM_CIRCUIT_FLAGS <= META_INSTRUCTION_FLAGS_SHIFT as usize);
-    assert!(META_IMM_NEGATIVE_SHIFT < u32::BITS);
-    let instruction_mask = META_INSTRUCTION_FLAGS_MASK << META_INSTRUCTION_FLAGS_SHIFT;
-    let sign_mask = 1 << META_IMM_NEGATIVE_SHIFT;
+    assert!(META_INSTRUCTION_FLAGS_SHIFT + META_STORED_INSTRUCTION_FLAG_BITS <= u32::BITS);
+    let instruction_mask = META_STORED_INSTRUCTION_FLAGS_MASK << META_INSTRUCTION_FLAGS_SHIFT;
     assert!(META_CIRCUIT_FLAGS_MASK & instruction_mask == 0);
-    assert!((META_CIRCUIT_FLAGS_MASK | instruction_mask) & sign_mask == 0);
     let capture_mask = CAPTURE_RS1 | CAPTURE_RS2 | CAPTURE_RD;
     let integer_mask = INTEGER_RS1 | INTEGER_RS2 | INTEGER_RD;
     assert!(capture_mask.count_ones() == 3);
     assert!(integer_mask.count_ones() == 3);
     assert!(capture_mask & integer_mask == 0);
     assert!((capture_mask | integer_mask) & VIRTUAL_SEQUENCE_PRESENT == 0);
-    assert!(capture_mask | integer_mask | VIRTUAL_SEQUENCE_PRESENT == 0x7f);
+    assert!(capture_mask | integer_mask | VIRTUAL_SEQUENCE_PRESENT | IMM_NEGATIVE == u8::MAX);
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +174,7 @@ pub enum TraceRowError {
 /// [`JoltTraceRow::new`] packs them and the [`JoltTraceRow`] accessors read
 /// them back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::NoUninit))]
 #[repr(C)]
 struct TraceValueSlots {
     slot0: u64,
@@ -186,6 +185,7 @@ struct TraceValueSlots {
 
 /// Compact, copyable proof-facing trace row (balanced packed, 64 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::NoUninit))]
 #[repr(C)]
 pub struct JoltTraceRow {
     values: TraceValueSlots,
@@ -202,6 +202,122 @@ pub struct JoltTraceRow {
     rs2_id: u8,
     rd_id: u8,
     control: u8,
+}
+
+use layout::{IMM_NEGATIVE, LOAD, NOOP_PC, STORE};
+
+/// Physical offsets in the row and the logical decoding shared by native
+/// accessors and device header generators. No instruction sets both Load and
+/// Store (the `load_store_exclusive` test in `instructions` pins the flag
+/// table), so a decoder may test the two flags in either order.
+#[doc(hidden)]
+pub mod layout {
+    use super::{
+        pack_meta, CircuitFlags, InstructionFlagSet, InstructionFlags, JoltTraceRow,
+        TraceValueSlots, INTEGER_RD, INTEGER_RS1, INTEGER_RS2, META_INSTRUCTION_FLAGS_SHIFT,
+    };
+    use core::mem::offset_of;
+
+    pub const SIZE: usize = size_of::<JoltTraceRow>();
+    pub const IMM_NEGATIVE: u8 = 1 << 7;
+    pub const INTEGER_MASKS: [u8; 3] = [INTEGER_RS1, INTEGER_RS2, INTEGER_RD];
+    pub const INSTRUCTION_SHIFT: u32 = META_INSTRUCTION_FLAGS_SHIFT;
+
+    /// Bit after removing the profile-dependent offset. IsNoop is not stored.
+    pub fn instruction_mask(flag: InstructionFlags) -> u32 {
+        pack_meta(Default::default(), InstructionFlagSet::default().set(flag)) >> INSTRUCTION_SHIFT
+    }
+
+    pub const LOAD: u32 = 1 << CircuitFlags::Load as u32;
+    pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
+    pub const VIRTUAL: u32 = 1 << CircuitFlags::VirtualInstruction as u32;
+    pub const FIRST: u32 = 1 << CircuitFlags::IsFirstInSequence as u32;
+    pub const WRITE_LOOKUP_OUTPUT: u32 = 1 << CircuitFlags::WriteLookupOutputToRD as u32;
+    pub const NOOP_PC: u32 = 0;
+
+    macro_rules! fields {
+        ($($field:ident),*) => {
+            pub const FIELDS: &[(&str, usize)] = &[
+                $((stringify!($field), offset_of!(JoltTraceRow, $field)),)*
+            ];
+        };
+    }
+
+    fields!(
+        values,
+        unexpanded_pc,
+        imm_abs,
+        bytecode_pc,
+        meta,
+        jolt_tag,
+        virtual_sequence_remaining,
+        rs1_id,
+        rs2_id,
+        rd_id,
+        control
+    );
+
+    #[derive(Clone, Copy)]
+    pub struct Value {
+        pub name: &'static str,
+        pub load: Option<usize>,
+        pub store: Option<usize>,
+        pub other: Option<usize>,
+    }
+
+    macro_rules! offset {
+        (zero) => {
+            None
+        };
+        ($slot:ident) => {
+            Some(offset_of!(JoltTraceRow, values) + offset_of!(TraceValueSlots, $slot))
+        };
+    }
+    macro_rules! read {
+        ($row:ident, zero) => {
+            0
+        };
+        ($row:ident, $slot:ident) => {
+            $row.values.$slot
+        };
+    }
+
+    macro_rules! values {
+        ($($name:ident: $load:ident, $store:ident, $other:ident;)*) => {
+            pub const VALUES: &[Value] = &[$(Value {
+                name: stringify!($name),
+                load: offset!($load),
+                store: offset!($store),
+                other: offset!($other),
+            }),*];
+
+            impl JoltTraceRow {
+                $(
+                    #[inline(always)]
+                    pub fn $name(&self) -> u64 {
+                        if self.is_load() {
+                            read!(self, $load)
+                        } else if self.is_store() {
+                            read!(self, $store)
+                        } else {
+                            read!(self, $other)
+                        }
+                    }
+                )*
+            }
+        };
+    }
+
+    values! {
+        //                 Load   Store  Other
+        rs1_value:         slot0, slot0, slot0;
+        rs2_value:         zero,  slot1, slot1;
+        rd_pre_value:      slot2, zero,  slot2;
+        rd_write_value:    slot3, zero,  slot3;
+        ram_address:       slot1, slot3, zero;
+        ram_read_value:    slot3, slot2, zero;
+        ram_write_value:   slot3, slot1, zero;
+    }
 }
 
 #[cfg(feature = "serialization")]
@@ -243,7 +359,7 @@ impl Default for JoltTraceRow {
             JoltInstructionRow::default(),
             RegisterState::default(),
             RamAccess::NoOp,
-            0,
+            NOOP_PC,
         )
         .expect("the canonical no-op satisfies the checked row contract")
     }
@@ -269,7 +385,10 @@ impl JoltTraceRow {
         let circuit_flags = lowered.circuit_flags();
         let instruction_flags = lowered.instruction_flags();
         let is_noop = instruction_flags.get(InstructionFlags::IsNoop);
-        if is_noop != (bytecode_pc == 0) {
+        // `is_noop` and `instruction_flags` derive `IsNoop` from `bytecode_pc == NOOP_PC`,
+        // which this check makes exact; `new` is the only constructor (`Default`
+        // calls it).
+        if is_noop != (bytecode_pc == NOOP_PC) {
             return Err(TraceRowError::InvalidBytecodePc {
                 kind,
                 pc: bytecode_pc,
@@ -366,14 +485,15 @@ impl JoltTraceRow {
                 * VIRTUAL_SEQUENCE_PRESENT)
             | (u8::from(integer_operands.rs1.is_some()) * INTEGER_RS1)
             | (u8::from(integer_operands.rs2.is_some()) * INTEGER_RS2)
-            | (u8::from(integer_operands.rd.is_some()) * INTEGER_RD);
+            | (u8::from(integer_operands.rd.is_some()) * INTEGER_RD)
+            | (u8::from(imm < 0) * IMM_NEGATIVE);
 
         Ok(Self {
             values,
             unexpanded_pc: instruction.address as u64,
             imm_abs: imm_magnitude as u64,
             bytecode_pc,
-            meta: pack_meta(circuit_flags, instruction_flags, imm < 0),
+            meta: pack_meta(circuit_flags, instruction_flags),
             jolt_tag: kind.tag().0,
             virtual_sequence_remaining: instruction.virtual_sequence_remaining.unwrap_or(0),
             rs1_id: checked_register_id(instruction.operands.rs1)?,
@@ -381,71 +501,6 @@ impl JoltTraceRow {
             rd_id: checked_register_id(instruction.operands.rd)?,
             control,
         })
-    }
-
-    #[inline(always)]
-    pub fn rs1_value(&self) -> u64 {
-        self.values.slot0
-    }
-
-    #[inline(always)]
-    pub fn rs2_value(&self) -> u64 {
-        if self.is_load() {
-            0
-        } else {
-            self.values.slot1
-        }
-    }
-
-    #[inline(always)]
-    pub fn rd_pre_value(&self) -> u64 {
-        if self.is_store() {
-            0
-        } else {
-            self.values.slot2
-        }
-    }
-
-    #[inline(always)]
-    pub fn rd_write_value(&self) -> u64 {
-        if self.is_store() {
-            0
-        } else {
-            self.values.slot3
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_address(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot1
-        } else if self.is_store() {
-            self.values.slot3
-        } else {
-            0
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_read_value(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot3
-        } else if self.is_store() {
-            self.values.slot2
-        } else {
-            0
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_write_value(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot3
-        } else if self.is_store() {
-            self.values.slot1
-        } else {
-            0
-        }
     }
 
     /// Expanded PC (local bytecode index) as a raw integer.
@@ -490,7 +545,7 @@ impl JoltTraceRow {
     #[inline(always)]
     pub fn imm(&self) -> i128 {
         let magnitude = self.imm_abs as i128;
-        if self.meta & (1 << META_IMM_NEGATIVE_SHIFT) != 0 {
+        if self.control & IMM_NEGATIVE != 0 {
             -magnitude
         } else {
             magnitude
@@ -571,24 +626,27 @@ impl JoltTraceRow {
 
     #[inline(always)]
     pub fn instruction_flags(&self) -> InstructionFlagSet {
-        InstructionFlagSet::from_bits(
-            ((self.meta >> META_INSTRUCTION_FLAGS_SHIFT) & META_INSTRUCTION_FLAGS_MASK) as u8,
-        )
+        let stored =
+            (self.meta >> META_INSTRUCTION_FLAGS_SHIFT) & META_STORED_INSTRUCTION_FLAGS_MASK;
+        let bits = (stored & META_LOW_INSTRUCTION_FLAGS)
+            | ((stored & !META_LOW_INSTRUCTION_FLAGS) << 1)
+            | (u32::from(self.is_noop()) << IS_NOOP_BIT);
+        InstructionFlagSet::from_bits(bits as u8)
     }
 
     #[inline(always)]
     pub fn is_load(&self) -> bool {
-        self.meta & (1 << CircuitFlags::Load as u32) != 0
+        self.meta & LOAD != 0
     }
 
     #[inline(always)]
     pub fn is_store(&self) -> bool {
-        self.meta & (1 << CircuitFlags::Store as u32) != 0
+        self.meta & STORE != 0
     }
 
     #[inline(always)]
     pub fn is_noop(&self) -> bool {
-        self.meta & (1 << (META_INSTRUCTION_FLAGS_SHIFT + InstructionFlags::IsNoop as u32)) != 0
+        self.bytecode_pc == NOOP_PC
     }
 
     /// Stable final-row identity, reconstructed from the cached tag.
@@ -599,14 +657,10 @@ impl JoltTraceRow {
 }
 
 #[inline]
-fn pack_meta(
-    circuit_flags: CircuitFlagSet,
-    instruction_flags: InstructionFlagSet,
-    imm_negative: bool,
-) -> u32 {
-    circuit_flags.bits()
-        | ((instruction_flags.bits() as u32) << META_INSTRUCTION_FLAGS_SHIFT)
-        | ((imm_negative as u32) << META_IMM_NEGATIVE_SHIFT)
+fn pack_meta(circuit_flags: CircuitFlagSet, instruction_flags: InstructionFlagSet) -> u32 {
+    let bits = u32::from(instruction_flags.bits());
+    let stored = (bits & META_LOW_INSTRUCTION_FLAGS) | ((bits >> 1) & !META_LOW_INSTRUCTION_FLAGS);
+    circuit_flags.bits() | (stored << META_INSTRUCTION_FLAGS_SHIFT)
 }
 
 #[inline(always)]
@@ -972,18 +1026,81 @@ mod tests {
 
     #[test]
     fn flags_round_trip_through_meta() {
+        let stored_flags = (0..NUM_INSTRUCTION_FLAGS as u8)
+            .filter(|&bit| bit != InstructionFlags::IsNoop as u8)
+            .map(|bit| InstructionFlagSet::from_bits(1 << bit));
         for circuit_flag in CIRCUIT_FLAGS {
             let circuit_flags = CircuitFlagSet::default().set(circuit_flag);
-            let instruction_flags = InstructionFlagSet::default().set(InstructionFlags::IsNoop);
-            for imm_negative in [false, true] {
-                let row = JoltTraceRow {
-                    meta: pack_meta(circuit_flags, instruction_flags, imm_negative),
-                    imm_abs: 7,
-                    ..JoltTraceRow::default()
+            for instruction_flags in stored_flags.clone() {
+                for imm_negative in [false, true] {
+                    for bytecode_pc in [0, 1] {
+                        let row = JoltTraceRow {
+                            meta: pack_meta(circuit_flags, instruction_flags),
+                            control: if imm_negative { IMM_NEGATIVE } else { 0 },
+                            imm_abs: 7,
+                            bytecode_pc,
+                            ..JoltTraceRow::default()
+                        };
+                        let expected = if bytecode_pc == 0 {
+                            instruction_flags.set(InstructionFlags::IsNoop)
+                        } else {
+                            instruction_flags
+                        };
+                        assert_eq!(row.circuit_flags(), circuit_flags);
+                        assert_eq!(row.instruction_flags(), expected);
+                        assert_eq!(row.imm(), if imm_negative { -7 } else { 7 });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every final kind's row reports the flags its decoded instruction declares,
+    /// including the halts' `Halt`/`HaltPanic` and the sequence and compression
+    /// flags the row metadata contributes.
+    #[test]
+    fn trace_row_flags_match_the_decoded_instruction() {
+        for &kind in JoltInstructionKind::ALL {
+            let noop = kind == JoltInstructionKind::NoOp;
+            let plain = instruction(
+                kind,
+                NormalizedOperands {
+                    imm: -3,
+                    ..Default::default()
+                },
+            );
+            let sequenced = JoltInstructionRow {
+                virtual_sequence_remaining: Some(0),
+                is_first_in_sequence: true,
+                is_compressed: true,
+                ..plain
+            };
+            let sources = if noop {
+                vec![plain]
+            } else {
+                vec![plain, sequenced]
+            };
+            for source in sources {
+                let flags = JoltInstruction::from(source).circuit_flags();
+                let ram = if flags.get(CircuitFlags::Load) {
+                    RamAccess::Read(RamRead::default())
+                } else if flags.get(CircuitFlags::Store) {
+                    RamAccess::Write(RamWrite::default())
+                } else {
+                    RamAccess::NoOp
                 };
-                assert_eq!(row.circuit_flags(), circuit_flags);
-                assert_eq!(row.instruction_flags(), instruction_flags);
-                assert_eq!(row.imm(), if imm_negative { -7 } else { 7 });
+                let row =
+                    JoltTraceRow::new(source, RegisterState::default(), ram, u32::from(!noop))
+                        .unwrap();
+                let decoded = JoltInstruction::from(row.instruction());
+                assert_eq!(row.circuit_flags(), decoded.circuit_flags(), "{kind:?}");
+                assert_eq!(
+                    row.instruction_flags(),
+                    decoded.instruction_flags(),
+                    "{kind:?}"
+                );
+                assert_eq!(row.is_noop(), noop, "{kind:?}");
+                assert_eq!(row.imm(), -3, "{kind:?}");
             }
         }
     }

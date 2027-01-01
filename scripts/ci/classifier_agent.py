@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 
-MODEL = "gpt-6.1-sol"
+MODEL = "gpt-6.2-sol"
 EFFORT = "xhigh"
 MODEL_CONTEXT_WINDOW = 1_050_000
 MAX_OUTPUT_TOKENS = 128_000
@@ -78,7 +78,7 @@ def validate_verdict(answer: object, paths: set[str]) -> dict:
 
 
 def request_cost(input_tokens: int, output_tokens: int, cached: int = 0, written: int = 0, *, long_context: bool = False) -> float:
-    # https://developers.openai.com/api/docs/models/gpt-6.1-sol#pricing
+    # https://developers.openai.com/api/docs/models/gpt-6.2-sol#pricing
     input_rate, output_rate = (4, 15) if long_context or input_tokens > 272_000 else (2, 10)
     fresh = input_tokens - cached - written
     return ((fresh + cached * .05 + written * 1.25) * input_rate + output_tokens * output_rate) / 1_000_000

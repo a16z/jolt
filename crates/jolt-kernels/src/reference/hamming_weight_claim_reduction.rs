@@ -94,39 +94,35 @@ impl<F: JoltField> PrepareKernel<F, HammingWeightClaimReduction<F>> for Referenc
         let k = 1u64 << dimensions.log_k_chunk;
         let eq_at_digit_zero =
             |point: &[F]| point.iter().map(|value| F::one() - *value).product::<F>();
-        for term in &relation.symbolic().output_expression::<F>().terms {
-            for factor in &term.factors {
-                match factor {
-                    Source::Opening(_) => {}
-                    Source::Derived(id) => {
-                        if derived_tables.contains_key(id) {
-                            continue;
-                        }
-                        let table = match id {
-                            JoltDerivedId::HammingWeightClaimReduction(
-                                HammingWeightClaimReductionPublic::EqBooleanityAtDigitZero,
-                            ) => Some(vec![eq_at_digit_zero(r_address); k as usize]),
-                            JoltDerivedId::HammingWeightClaimReduction(
-                                HammingWeightClaimReductionPublic::EqVirtualizationAtDigitZero(
-                                    index,
-                                ),
-                            ) => virtualization_points
-                                .get(*index)
-                                .map(|point| vec![eq_at_digit_zero(point); k as usize]),
-                            JoltDerivedId::HammingWeightClaimReduction(
-                                HammingWeightClaimReductionPublic::GammaPow(exponent),
-                            ) => Some(vec![
-                                gamma_pow(inputs.challenges.gamma, *exponent);
-                                k as usize
-                            ]),
-                            _ => None,
-                        };
-                        if let Some(table) = table {
-                            let _ = derived_tables.insert(*id, Polynomial::new(table));
-                        }
+        for factor in relation.symbolic().output_expression::<F>().sources() {
+            match factor {
+                Source::Opening(_) => {}
+                Source::Derived(id) => {
+                    if derived_tables.contains_key(id) {
+                        continue;
                     }
-                    Source::Challenge(_) => {}
+                    let table = match id {
+                        JoltDerivedId::HammingWeightClaimReduction(
+                            HammingWeightClaimReductionPublic::EqBooleanityAtDigitZero,
+                        ) => Some(vec![eq_at_digit_zero(r_address); k as usize]),
+                        JoltDerivedId::HammingWeightClaimReduction(
+                            HammingWeightClaimReductionPublic::EqVirtualizationAtDigitZero(index),
+                        ) => virtualization_points
+                            .get(*index)
+                            .map(|point| vec![eq_at_digit_zero(point); k as usize]),
+                        JoltDerivedId::HammingWeightClaimReduction(
+                            HammingWeightClaimReductionPublic::GammaPow(exponent),
+                        ) => Some(vec![
+                            gamma_pow(inputs.challenges.gamma, *exponent);
+                            k as usize
+                        ]),
+                        _ => None,
+                    };
+                    if let Some(table) = table {
+                        let _ = derived_tables.insert(*id, Polynomial::new(table));
+                    }
                 }
+                Source::Challenge(_) => {}
             }
         }
 

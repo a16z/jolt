@@ -2,12 +2,10 @@
 
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
-use jolt_field::JoltField;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::eq::EqPolynomial;
-use crate::BindingOrder;
+use crate::{BindingOrder, EqPolynomial, MultilinearBinding, MultilinearEvaluation, PolyField};
 
 #[cfg(feature = "parallel")]
 const PAR_THRESHOLD: usize = 1024;
@@ -19,7 +17,7 @@ const IN_PLACE_SHRINK_FACTOR: usize = 8;
 /// Multilinear polynomial stored as evaluations over the Boolean hypercube $\{0,1\}^n$.
 ///
 /// Generic over the scalar type `T`:
-/// - When `T` is a [`JoltField`] type: full polynomial with in-place [`bind`](Polynomial::bind),
+/// - When `T` is a [`PolyField`] type: full polynomial with in-place [`bind`](Polynomial::bind),
 ///   [`evaluate`](Polynomial::evaluate), and arithmetic operators.
 /// - When `T` is a small type (`u8`, `bool`, `i64`, etc.): compact storage with
 ///   [`bind_to_field`](Polynomial::bind_to_field) for on-demand field promotion.
@@ -44,7 +42,7 @@ pub struct Polynomial<T> {
 /// Binds adjacent evaluation pairs in place, with `boundary` supplying the
 /// missing high entry of an odd-length prefix. The implicit suffix itself
 /// is the caller's responsibility. Returns whether backing storage shrank.
-pub fn bind_prefix_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, boundary: F) -> bool {
+pub fn bind_prefix_in_place<F: PolyField>(values: &mut Vec<F>, scalar: F, boundary: F) -> bool {
     bind_prefix_waves(values, scalar, &[boundary], |dst, src| {
         let write = |(k, out): (usize, &mut F)| {
             let lo = src[2 * k];
@@ -66,7 +64,7 @@ pub fn bind_prefix_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, bounda
 /// Row-major [`bind_prefix_in_place`]: `values` holds whole rows of
 /// `boundary.len()` columns, adjacent rows bind column-wise, and `boundary`
 /// supplies the missing high row of an odd-length prefix.
-pub fn bind_prefix_rows_in_place<F: JoltField>(
+pub fn bind_prefix_rows_in_place<F: PolyField>(
     values: &mut Vec<F>,
     scalar: F,
     boundary: &[F],
@@ -93,8 +91,8 @@ pub fn bind_prefix_rows_in_place<F: JoltField>(
 }
 
 #[cfg(feature = "parallel")]
-fn min_parallel_binds<F: JoltField>() -> usize {
-    if F::NUM_BYTES <= 16 {
+fn min_parallel_binds<F: PolyField>() -> usize {
+    if std::mem::size_of::<F>() <= 16 {
         1 << 14
     } else {
         1 << 10
@@ -102,7 +100,7 @@ fn min_parallel_binds<F: JoltField>() -> usize {
 }
 
 #[inline]
-fn bind_row<F: JoltField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
+fn bind_row<F: PolyField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
     for ((out, &lo), &hi) in out.iter_mut().zip(lo).zip(hi) {
         *out = scalar.mul_add(hi - lo, lo);
     }
@@ -113,7 +111,7 @@ fn bind_row<F: JoltField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
 ///
 /// Each wave writes below its source window, so parallel writes never
 /// overwrite an unread entry. No second field buffer is allocated.
-fn bind_prefix_waves<F: JoltField>(
+fn bind_prefix_waves<F: PolyField>(
     values: &mut Vec<F>,
     scalar: F,
     boundary: &[F],
@@ -237,7 +235,7 @@ impl<T: Copy> Polynomial<T> {
     ///
     /// When `T = F`, the `From` conversion is the identity and the compiler
     /// eliminates it, making this equivalent to an allocating bind.
-    pub fn bind_to_field<F: JoltField + From<T>>(&self, scalar: F) -> Polynomial<F> {
+    pub fn bind_to_field<F: PolyField + From<T>>(&self, scalar: F) -> Polynomial<F> {
         assert!(self.num_vars > 0, "cannot bind a zero-variable polynomial");
         let half = self.evals.len() / 2;
         let mut result = Vec::with_capacity(half);
@@ -253,11 +251,15 @@ impl<T: Copy> Polynomial<T> {
     }
 }
 
-impl<F: JoltField> Polynomial<F> {
+impl<F: PolyField> Polynomial<F> {
     /// Creates a polynomial with random evaluations.
+    ///
+    /// # Panics
+    /// Panics if the evaluation count or allocation size exceeds `Vec`'s limits.
     pub fn random(num_vars: usize, rng: &mut impl RngCore) -> Self {
-        let evals = (0..(1 << num_vars)).map(|_| F::random(rng)).collect();
-        Self { evals, num_vars }
+        jolt_utils::math::assert_shiftable_dim(num_vars);
+        let len = 1usize << num_vars;
+        Self::new((0..len).map(|_| F::random(rng)).collect())
     }
 
     /// Fixes the first (MSB) variable to `scalar` in place, halving the evaluations.
@@ -523,13 +525,13 @@ impl<F: JoltField> Polynomial<F> {
     }
 }
 
-impl<F: JoltField> From<Vec<F>> for Polynomial<F> {
+impl<F: PolyField> From<Vec<F>> for Polynomial<F> {
     fn from(evaluations: Vec<F>) -> Self {
         Self::new(evaluations)
     }
 }
 
-impl<F: JoltField> crate::MultilinearEvaluation<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearEvaluation<F> for Polynomial<F> {
     #[inline]
     fn num_vars(&self) -> usize {
         self.num_vars
@@ -545,14 +547,14 @@ impl<F: JoltField> crate::MultilinearEvaluation<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> crate::MultilinearBinding<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearBinding<F> for Polynomial<F> {
     fn bind(&mut self, scalar: F) {
         Polynomial::bind(self, scalar);
     }
 }
 
 #[inline]
-fn assert_matching_dims<F: JoltField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (usize, usize) {
+fn assert_matching_dims<F: PolyField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (usize, usize) {
     assert_eq!(
         a.num_vars, b.num_vars,
         "num_vars mismatch: {} vs {}",
@@ -561,7 +563,7 @@ fn assert_matching_dims<F: JoltField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (
     (a.num_vars, a.evals.len())
 }
 
-impl<F: JoltField> Add for Polynomial<F> {
+impl<F: PolyField> Add for Polynomial<F> {
     type Output = Self;
 
     fn add(mut self, rhs: Self) -> Self {
@@ -570,7 +572,7 @@ impl<F: JoltField> Add for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Add<&Self> for Polynomial<F> {
+impl<F: PolyField> Add<&Self> for Polynomial<F> {
     type Output = Self;
 
     fn add(mut self, rhs: &Self) -> Self {
@@ -579,13 +581,13 @@ impl<F: JoltField> Add<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> AddAssign for Polynomial<F> {
+impl<F: PolyField> AddAssign for Polynomial<F> {
     fn add_assign(&mut self, rhs: Self) {
         *self += &rhs;
     }
 }
 
-impl<F: JoltField> AddAssign<&Self> for Polynomial<F> {
+impl<F: PolyField> AddAssign<&Self> for Polynomial<F> {
     fn add_assign(&mut self, rhs: &Self) {
         let (_nv, len) = assert_matching_dims(self, rhs);
 
@@ -607,7 +609,7 @@ impl<F: JoltField> AddAssign<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Sub for Polynomial<F> {
+impl<F: PolyField> Sub for Polynomial<F> {
     type Output = Self;
 
     fn sub(mut self, rhs: Self) -> Self {
@@ -616,7 +618,7 @@ impl<F: JoltField> Sub for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Sub<&Self> for Polynomial<F> {
+impl<F: PolyField> Sub<&Self> for Polynomial<F> {
     type Output = Self;
 
     fn sub(mut self, rhs: &Self) -> Self {
@@ -625,13 +627,13 @@ impl<F: JoltField> Sub<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> SubAssign for Polynomial<F> {
+impl<F: PolyField> SubAssign for Polynomial<F> {
     fn sub_assign(&mut self, rhs: Self) {
         *self -= &rhs;
     }
 }
 
-impl<F: JoltField> SubAssign<&Self> for Polynomial<F> {
+impl<F: PolyField> SubAssign<&Self> for Polynomial<F> {
     fn sub_assign(&mut self, rhs: &Self) {
         let (_nv, len) = assert_matching_dims(self, rhs);
 
@@ -653,7 +655,7 @@ impl<F: JoltField> SubAssign<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Mul<F> for Polynomial<F> {
+impl<F: PolyField> Mul<F> for Polynomial<F> {
     type Output = Self;
 
     fn mul(mut self, rhs: F) -> Self {
@@ -675,7 +677,7 @@ impl<F: JoltField> Mul<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Mul<F> for &Polynomial<F> {
+impl<F: PolyField> Mul<F> for &Polynomial<F> {
     type Output = Polynomial<F>;
 
     fn mul(self, rhs: F) -> Polynomial<F> {
@@ -683,7 +685,7 @@ impl<F: JoltField> Mul<F> for &Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Neg for Polynomial<F> {
+impl<F: PolyField> Neg for Polynomial<F> {
     type Output = Self;
 
     fn neg(mut self) -> Self {
@@ -709,8 +711,7 @@ impl<F: JoltField> Neg for Polynomial<F> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use jolt_field::Fr;
-    use jolt_field::{Field, Ring};
+    use jolt_field::{Field, Prime128Offset6A23801F as Fp128, Ring};
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
@@ -718,8 +719,8 @@ mod tests {
     fn bind_to_field_then_evaluate_equals_direct_evaluate() {
         let mut rng = ChaCha20Rng::seed_from_u64(1);
         let n = 5;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let direct = poly.evaluate(&point);
 
@@ -731,14 +732,14 @@ mod tests {
 
     #[test]
     fn empty_polynomial() {
-        let poly = Polynomial::<Fr>::new(vec![]);
+        let poly = Polynomial::<Fp128>::new(vec![]);
         assert_eq!(poly.num_vars(), 0);
         assert!(poly.is_empty());
     }
 
     #[test]
     fn single_evaluation() {
-        let val = Fr::from_u64(42);
+        let val = Fp128::from_u64(42);
         let poly = Polynomial::new(vec![val]);
         assert_eq!(poly.num_vars(), 0);
         assert_eq!(poly.evaluate(&[]), val);
@@ -747,9 +748,9 @@ mod tests {
     #[test]
     fn serde_round_trip() {
         let mut rng = ChaCha20Rng::seed_from_u64(100);
-        let poly = Polynomial::<Fr>::random(4, &mut rng);
+        let poly = Polynomial::<Fp128>::random(4, &mut rng);
         let bytes = bincode::serde::encode_to_vec(&poly, bincode::config::standard()).unwrap();
-        let recovered: Polynomial<Fr> =
+        let recovered: Polynomial<Fp128> =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
                 .unwrap()
                 .0;
@@ -758,9 +759,9 @@ mod tests {
 
     #[test]
     fn serde_round_trip_empty() {
-        let poly = Polynomial::<Fr>::new(vec![]);
+        let poly = Polynomial::<Fp128>::new(vec![]);
         let bytes = bincode::serde::encode_to_vec(&poly, bincode::config::standard()).unwrap();
-        let recovered: Polynomial<Fr> =
+        let recovered: Polynomial<Fp128> =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
                 .unwrap()
                 .0;
@@ -772,8 +773,8 @@ mod tests {
         // n=11 -> 2048 evaluations, above PAR_THRESHOLD=1024
         let mut rng = ChaCha20Rng::seed_from_u64(201);
         let n = 11;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let scalar = Fr::random(&mut rng);
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let scalar = Fp128::random(&mut rng);
 
         let bound = poly.bind_to_field(scalar);
 
@@ -787,7 +788,7 @@ mod tests {
     fn negation() {
         let mut rng = ChaCha20Rng::seed_from_u64(503);
         let n = 4;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
 
         let neg = -poly.clone();
         for i in 0..neg.evaluations().len() {
@@ -799,9 +800,9 @@ mod tests {
     fn add_preserves_evaluation() {
         let mut rng = ChaCha20Rng::seed_from_u64(504);
         let n = 5;
-        let a = Polynomial::<Fr>::random(n, &mut rng);
-        let b = Polynomial::<Fr>::random(n, &mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let a = Polynomial::<Fp128>::random(n, &mut rng);
+        let b = Polynomial::<Fp128>::random(n, &mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let sum = a.clone() + &b;
         assert_eq!(
@@ -814,9 +815,9 @@ mod tests {
     fn sub_preserves_evaluation() {
         let mut rng = ChaCha20Rng::seed_from_u64(505);
         let n = 5;
-        let a = Polynomial::<Fr>::random(n, &mut rng);
-        let b = Polynomial::<Fr>::random(n, &mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let a = Polynomial::<Fp128>::random(n, &mut rng);
+        let b = Polynomial::<Fp128>::random(n, &mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let diff = a.clone() - &b;
         assert_eq!(
@@ -829,9 +830,9 @@ mod tests {
     fn scalar_mul_preserves_evaluation() {
         let mut rng = ChaCha20Rng::seed_from_u64(506);
         let n = 5;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let s = Fr::random(&mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let s = Fp128::random(&mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let scaled = poly.clone() * s;
         assert_eq!(scaled.evaluate(&point), poly.evaluate(&point) * s);
@@ -841,8 +842,8 @@ mod tests {
     #[should_panic(expected = "num_vars mismatch")]
     fn add_mismatched_num_vars_panics() {
         let mut rng = ChaCha20Rng::seed_from_u64(510);
-        let a = Polynomial::<Fr>::random(3, &mut rng);
-        let b = Polynomial::<Fr>::random(4, &mut rng);
+        let a = Polynomial::<Fp128>::random(3, &mut rng);
+        let b = Polynomial::<Fp128>::random(4, &mut rng);
         let _ = a + b;
     }
 
@@ -850,9 +851,9 @@ mod tests {
     fn add_assign_accumulation() {
         let mut rng = ChaCha20Rng::seed_from_u64(511);
         let n = 4;
-        let a = Polynomial::<Fr>::random(n, &mut rng);
-        let b = Polynomial::<Fr>::random(n, &mut rng);
-        let c = Polynomial::<Fr>::random(n, &mut rng);
+        let a = Polynomial::<Fp128>::random(n, &mut rng);
+        let b = Polynomial::<Fp128>::random(n, &mut rng);
+        let c = Polynomial::<Fp128>::random(n, &mut rng);
 
         let mut acc = a.clone();
         acc += &b;
@@ -866,8 +867,8 @@ mod tests {
     fn ref_scalar_mul() {
         let mut rng = ChaCha20Rng::seed_from_u64(514);
         let n = 4;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let s = Fr::random(&mut rng);
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let s = Fp128::random(&mut rng);
 
         let owned_result = poly.clone() * s;
         let ref_result = &poly * s;
@@ -875,56 +876,19 @@ mod tests {
     }
 
     #[test]
-    fn compact_i128_bind_to_field_matches_dense() {
-        let scalars: Vec<i128> = vec![-1, 0, 1, -999, i128::MIN, i128::MAX, -7, 7];
-        let compact = Polynomial::new(scalars.clone());
-        let dense_evals: Vec<Fr> = scalars.iter().map(|&s| Fr::from(s)).collect();
-        let dense = Polynomial::new(dense_evals);
-
-        let mut rng = ChaCha20Rng::seed_from_u64(60);
-        let scalar = Fr::random(&mut rng);
-
-        assert_eq!(
-            compact.bind_to_field::<Fr>(scalar),
-            dense.bind_to_field(scalar)
-        );
-    }
-
-    #[test]
-    fn compact_bind_chain_consistency() {
-        let scalars: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 70, 80];
-        let compact = Polynomial::new(scalars.clone());
-        let dense_evals: Vec<Fr> = scalars.iter().map(|&s| Fr::from(s)).collect();
-        let dense = Polynomial::new(dense_evals);
-
-        let mut rng = ChaCha20Rng::seed_from_u64(80);
-        let r1 = Fr::random(&mut rng);
-        let r2 = Fr::random(&mut rng);
-        let remaining: Vec<Fr> = (0..1).map(|_| Fr::random(&mut rng)).collect();
-
-        let mut bound = compact.bind_to_field::<Fr>(r1);
-        bound.bind(r2);
-        let result = bound.evaluate(&remaining);
-
-        let mut full_point = vec![r1, r2];
-        full_point.extend_from_slice(&remaining);
-        assert_eq!(result, dense.evaluate(&full_point));
-    }
-
-    #[test]
     fn bind_low_to_high_reusing_scratch_matches_plain_bind_across_rounds() {
         let mut rng = ChaCha20Rng::seed_from_u64(600);
         // One scratch buffer shared across every polynomial and round,
         // pre-seeded with junk to prove stale contents cannot leak through.
-        let mut scratch: Vec<Fr> = vec![Fr::from_u64(0xbad); 7];
+        let mut scratch: Vec<Fp128> = vec![Fp128::from_u64(0xbad); 7];
         // n = 12 crosses PAR_THRESHOLD on the first bind, then successive
         // rounds shrink below it, covering both the parallel and serial paths.
         for n in [1usize, 2, 5, 12] {
-            let poly = Polynomial::<Fr>::random(n, &mut rng);
+            let poly = Polynomial::<Fp128>::random(n, &mut rng);
             let mut with_scratch = poly.clone();
             let mut reference = poly;
             for round in 0..n {
-                let challenge = Fr::random(&mut rng);
+                let challenge = Fp128::random(&mut rng);
                 reference.bind_with_order(challenge, BindingOrder::LowToHigh);
                 with_scratch.bind_low_to_high_reusing_scratch(challenge, &mut scratch);
                 assert_eq!(with_scratch, reference, "n={n} round={round}");
@@ -936,8 +900,8 @@ mod tests {
     #[test]
     fn sumcheck_round_eval_with_order_equals_bound_evaluations_for_both_orders() {
         let mut rng = ChaCha20Rng::seed_from_u64(602);
-        let poly = Polynomial::<Fr>::random(6, &mut rng);
-        let point = Fr::random(&mut rng);
+        let poly = Polynomial::<Fp128>::random(6, &mut rng);
+        let point = Fp128::random(&mut rng);
 
         for order in [BindingOrder::HighToLow, BindingOrder::LowToHigh] {
             let mut bound = poly.clone();
@@ -956,8 +920,8 @@ mod tests {
     fn low_to_high_binding_produces_correct_evaluation() {
         let mut rng = ChaCha20Rng::seed_from_u64(900);
         let n = 5;
-        let poly = Polynomial::<Fr>::random(n, &mut rng);
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let poly = Polynomial::<Fp128>::random(n, &mut rng);
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         // HighToLow binds point[0] first (MSB), so binding sequentially
         // with point[0], point[1], ... should yield evaluate(point).
@@ -985,18 +949,18 @@ mod tests {
         let mut rng = ChaCha20Rng::seed_from_u64(901);
         for num_vars in 1..=10 {
             let len = 1usize << num_vars;
-            let mut poly = Polynomial::<Fr>::random(num_vars, &mut rng);
+            let mut poly = Polynomial::<Fp128>::random(num_vars, &mut rng);
             assert_eq!(poly.evals.capacity(), len);
             let mut first_release = None;
             while poly.num_vars() > 0 {
-                let released = poly.bind_low_to_high_in_place(Fr::random(&mut rng));
+                let released = poly.bind_low_to_high_in_place(Fp128::random(&mut rng));
                 if released && first_release.is_none() {
                     first_release = Some(poly.evals.capacity());
                 }
             }
             assert_eq!(
                 first_release.unwrap_or(0),
-                Polynomial::<Fr>::in_place_shrink_len(len),
+                Polynomial::<Fp128>::in_place_shrink_len(len),
                 "len {len}"
             );
         }
@@ -1006,9 +970,11 @@ mod tests {
     fn prefix_rows_binding_matches_each_column() {
         let columns = 3;
         for live in [0usize, 1, 2, 3, 7, 9, 4095, 4097] {
-            let tail: Vec<Fr> = (0..columns).map(|c| Fr::from_u64(97 + c as u64)).collect();
+            let tail: Vec<Fp128> = (0..columns)
+                .map(|c| Fp128::from_u64(97 + c as u64))
+                .collect();
             let mut rows: Vec<_> = (0..live * columns)
-                .map(|i| Fr::from_u64(13 * i as u64 + 5))
+                .map(|i| Fp128::from_u64(13 * i as u64 + 5))
                 .collect();
             let len = live.max(2).next_power_of_two();
             let mut full: Vec<_> = (0..columns)
@@ -1019,7 +985,7 @@ mod tests {
                 })
                 .collect();
             for round in 0..len.ilog2() {
-                let challenge = Fr::from_u64(u64::from(round) + 19);
+                let challenge = Fp128::from_u64(u64::from(round) + 19);
                 let _ = bind_prefix_rows_in_place(&mut rows, challenge, &tail);
                 for (c, full) in full.iter_mut().enumerate() {
                     full.bind_with_order(challenge, BindingOrder::LowToHigh);
@@ -1035,15 +1001,16 @@ mod tests {
     #[test]
     fn prefix_in_place_binding_preserves_constant_extension() {
         for live in [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 4095, 4096, 4097] {
-            for tail in [Fr::from_u64(0), Fr::from_u64(97)] {
-                let mut prefix: Vec<_> =
-                    (0..live).map(|i| Fr::from_u64(13 * i as u64 + 5)).collect();
+            for tail in [Fp128::from_u64(0), Fp128::from_u64(97)] {
+                let mut prefix: Vec<_> = (0..live)
+                    .map(|i| Fp128::from_u64(13 * i as u64 + 5))
+                    .collect();
                 let len = live.max(2).next_power_of_two();
                 let mut full = prefix.clone();
                 full.resize(len, tail);
                 let mut full = Polynomial::new(full);
                 for round in 0..len.ilog2() {
-                    let challenge = Fr::from_u64(u64::from(round) + 19);
+                    let challenge = Fp128::from_u64(u64::from(round) + 19);
                     let _ = bind_prefix_in_place(&mut prefix, challenge, tail);
                     full.bind_with_order(challenge, BindingOrder::LowToHigh);
                     assert_eq!(&full.evals()[..prefix.len()], prefix.as_slice());

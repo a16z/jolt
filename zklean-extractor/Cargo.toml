@@ -12,9 +12,6 @@ edition = "2021"
 build-fs-tree = "0.8.1"
 
 [dependencies]
-ark-std.workspace = true
-ark-serialize.workspace = true
-ark-ff.workspace = true
 clap.workspace = true
 rand_core = { workspace = true, features = ["getrandom"] }
 regex = "1.11.1"
@@ -26,7 +23,7 @@ build-fs-tree = "0.8.1"
 allocative.workspace = true
 num-bigint = "0.4"
 
-jolt-field = { workspace = true, features = ["bn254", "spongefish"] }
+jolt-field = { workspace = true, features = ["solinas", "spongefish"] }
 jolt-claims.workspace = true
 jolt-lookup-tables.workspace = true
 jolt-r1cs.workspace = true

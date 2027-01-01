@@ -7,6 +7,8 @@
 use spongefish::Encoding;
 
 use crate::CanonicalBytes;
+#[cfg(feature = "bls12-381")]
+use crate::{Bls12381Fq, Bls12381Fr};
 #[cfg(feature = "solinas")]
 use crate::{Ext2Config, Field, Fp128, Fp32, Fp64, FpExt2, FpExt4, PseudoMersenne};
 #[cfg(feature = "bn254")]
@@ -33,6 +35,9 @@ macro_rules! fixed_width {
 
 #[cfg(feature = "bn254")]
 fixed_width!([] Fr => 32, [] Fq => 32);
+
+#[cfg(feature = "bls12-381")]
+fixed_width!([] Bls12381Fr => 32, [] Bls12381Fq => 48);
 
 #[cfg(feature = "solinas")]
 fixed_width!(
@@ -79,6 +84,12 @@ mod tests {
             use crate::{Fq, Fr, Ring};
             matches_canonical_bytes(&Fr::from_u64(0x0102_0304));
             matches_canonical_bytes(&Fq::from_u64(7));
+        }
+        #[cfg(feature = "bls12-381")]
+        {
+            use crate::{Bls12381Fq, Bls12381Fr, Ring};
+            matches_canonical_bytes(&-Bls12381Fr::from_u64(1));
+            matches_canonical_bytes(&-Bls12381Fq::from_u64(1));
         }
         #[cfg(feature = "solinas")]
         {

@@ -17,7 +17,7 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 #[cfg(not(feature = "akita"))]
 use jolt_witness::JoltWitnessOracle;
 
-use crate::SumcheckKernel;
+use crate::{SumcheckKernel, SumcheckKernelError};
 
 /// Deterministic "random-looking" challenge stream for parity runs: distinct
 /// odd scalars, nothing adversarial (parity is exact for any challenges).
@@ -91,7 +91,9 @@ where
 {
     match kernel.prove_round(None, 0, F::zero()) {
         Ok(_) => F::zero(),
-        Err(SumcheckError::RoundCheckFailed { actual, .. }) => actual,
+        Err(SumcheckKernelError::Sumcheck(SumcheckError::RoundCheckFailed { actual, .. })) => {
+            actual
+        }
         Err(error) => panic!("input-claim probe failed structurally: {error}"),
     }
 }
