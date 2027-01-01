@@ -12,9 +12,10 @@ use jolt_claims::protocols::field_inline::lattice::FieldIncLayout;
 use jolt_claims::protocols::jolt::lattice::{advice_packing_plan, committed_program_packing_plan};
 use jolt_claims::protocols::jolt::{JoltAdviceKind, TracePolynomialOrder};
 use jolt_crypto::NoVectorCommitment;
-use jolt_openings::{CommitmentScheme, OpeningsError, TransparentObjectSetup};
-use jolt_program::preprocess::{compute_max_ram_k, compute_min_ram_k, JoltProgramPreprocessing};
+use jolt_openings::{CommitmentScheme, TransparentObjectSetup};
+use jolt_program::preprocess::JoltProgramPreprocessing;
 use jolt_verifier::config::MIN_PADDED_TRACE_LENGTH;
+use jolt_verifier::verifier::validate_domain_sizes;
 use jolt_verifier::{
     CommittedProgramPreprocessing, JoltVerifierPreprocessing, ProgramPreprocessing,
 };
@@ -45,7 +46,6 @@ pub fn preprocess_full_with_advice(
     untrusted_advice: bool,
     trusted_advice: bool,
 ) -> Result<AkitaProverPreprocessing, PreprocessingError> {
-    validate_trace_order(config)?;
     let (pcs_setup, verifier_setup) = grouped_setup(
         schedule_artifacts,
         &program,
@@ -76,13 +76,13 @@ pub fn preprocess_full_for_verifier(
     untrusted_advice: bool,
     trusted_advice: bool,
 ) -> Result<AkitaProverPreprocessing, PreprocessingError> {
-    validate_trace_order(config)?;
     let program = verifier
         .program
         .as_full()
         .ok_or_else(|| PreprocessingError::InvalidProgram {
             reason: "the verifier preprocessing is not for a full program".to_owned(),
         })?;
+    let _ = validate_config(program, config)?;
     let (mut pcs_setup, _) = AkitaScheme::setup(grouped_setup_params(
         schedule_artifacts,
         program,
@@ -111,6 +111,7 @@ fn grouped_setup(
     trusted_advice: bool,
     direct_program_physical_vars: &[usize],
 ) -> Result<(AkitaProverSetup, AkitaVerifierSetup), PreprocessingError> {
+    let validated = validate_config(program, config)?;
     let setup = AkitaScheme::setup(grouped_setup_params(
         schedule_artifacts,
         program,
@@ -123,7 +124,7 @@ fn grouped_setup(
         setup,
         schedule_artifacts,
         program,
-        config,
+        validated,
         untrusted_advice,
         trusted_advice,
         direct_program_physical_vars,
@@ -136,25 +137,21 @@ fn grouped_setup(
 ///
 /// Apply a one-hot override to every trace length. Otherwise, each trace
 /// length uses its default one-hot policy.
+#[expect(non_snake_case)]
 pub(crate) fn admissible_setup(
     (mut prover_setup, verifier_setup): (AkitaProverSetup, AkitaVerifierSetup),
     schedule_artifacts: &Arc<AkitaScheduleArtifacts>,
     program: &JoltProgramPreprocessing,
-    config: &ProverConfig,
+    ValidatedConfig {
+        config,
+        ram_bounds: (min_ram_K, max_ram_K),
+    }: ValidatedConfig<'_>,
     untrusted_advice: bool,
     trusted_advice: bool,
     direct_program_physical_vars: &[usize],
 ) -> Result<(AkitaProverSetup, AkitaVerifierSetup), PreprocessingError> {
     let invalid = |reason: String| PreprocessingError::InvalidConfiguration { reason };
     let max_trace_length = program.max_padded_trace_length;
-    let min_ram_k = compute_min_ram_k(
-        program.ram.min_bytecode_address,
-        program.ram.bytecode_words.len(),
-        &program.memory_layout,
-    )
-    .map_err(|error| invalid(error.to_string()))?;
-    let max_ram_k =
-        compute_max_ram_k(&program.memory_layout).map_err(|error| invalid(error.to_string()))?;
     let one_hot_override = (config.one_hot_config
         != crate::config::one_hot_config(config.trace_length.ilog2() as usize))
     .then_some(config.one_hot_config);
@@ -177,18 +174,24 @@ pub(crate) fn admissible_setup(
             .take_while(move |&n| n <= max)
     };
     for trace_length in powers_of_two(MIN_PADDED_TRACE_LENGTH, max_trace_length) {
-        for ram_k in powers_of_two(min_ram_k, max_ram_k) {
+        for ram_K in powers_of_two(min_ram_K, max_ram_K) {
+            let candidate_error = |reason: String| {
+                invalid(format!(
+                    "Akita candidate (T={trace_length}, K={ram_K}): {reason}"
+                ))
+            };
             let mut shape = ProverConfig::from_padded_dimensions::<AkitaField>(
                 trace_length,
-                ram_k,
+                ram_K,
                 max_trace_length,
             )
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| candidate_error(error.to_string()))?;
             shape.akita_chunk_profile = config.akita_chunk_profile;
             if let Some(one_hot_config) = one_hot_override {
                 shape.one_hot_config = one_hot_config;
             }
-            if !seen.insert(shape_key(&shape)?) {
+            if !seen.insert(shape_key(&shape).map_err(|error| candidate_error(error.to_string()))?)
+            {
                 continue;
             }
             let params = grouped_setup_params(
@@ -198,13 +201,12 @@ pub(crate) fn admissible_setup(
                 untrusted_advice,
                 trusted_advice,
                 direct_program_physical_vars,
-            )?;
-            match AkitaScheme::verifier_setup_shape(&params) {
-                Ok(setup) => setups.push(setup),
-                Err(OpeningsError::InvalidSetup(error)) => {
-                    tracing::debug!(trace_length, ram_k, %error, "skipping inadmissible shape");
-                }
-                Err(error) => return Err(error.into()),
+            )
+            .map_err(|error| candidate_error(error.to_string()))?;
+            if let Some(setup) = AkitaScheme::candidate_verifier_setup(&params)
+                .map_err(|error| candidate_error(error.to_string()))?
+            {
+                setups.push(setup);
             }
         }
     }
@@ -287,7 +289,6 @@ pub fn preprocess_committed_with_advice(
     trusted_advice: bool,
 ) -> Result<AkitaProverPreprocessing, PreprocessingError> {
     crate::preprocessing::validate_committed_mode(&program)?;
-    validate_trace_order(config)?;
     let metadata =
         program
             .metadata()
@@ -388,27 +389,81 @@ fn advice_physical_num_vars(
         })
 }
 
-fn validate_trace_order(config: &ProverConfig) -> Result<(), PreprocessingError> {
+pub(crate) struct ValidatedConfig<'a> {
+    config: &'a ProverConfig,
+    ram_bounds: (usize, usize),
+}
+
+pub(crate) fn validate_config<'a>(
+    program: &JoltProgramPreprocessing,
+    config: &'a ProverConfig,
+) -> Result<ValidatedConfig<'a>, PreprocessingError> {
     if config.trace_polynomial_order != TracePolynomialOrder::CycleMajor {
         return Err(PreprocessingError::InvalidConfiguration {
             reason: "Akita supports only cycle-major trace polynomials".to_owned(),
         });
     }
-    Ok(())
+    let ram_bounds = validate_domain_sizes(
+        config.trace_length,
+        config.ram_K,
+        program.max_padded_trace_length,
+        program.ram.min_bytecode_address,
+        program.ram.bytecode_words.len(),
+        &program.memory_layout,
+    )
+    .map_err(|error| PreprocessingError::InvalidConfiguration {
+        reason: error.to_string(),
+    })?;
+    Ok(ValidatedConfig { config, ram_bounds })
 }
 
 #[cfg(all(test, not(feature = "field-inline")))]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use common::jolt_device::MemoryLayout;
+    use common::jolt_device::{MemoryConfig, MemoryLayout};
     use jolt_akita::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme};
     use jolt_openings::OpeningsError;
     use jolt_program::execution::ExecutionDimensions;
     use jolt_program::preprocess::JoltProgramPreprocessing;
     use jolt_riscv::RV64IMAC_JOLT;
 
-    use super::grouped_setup_params;
-    use crate::ProverConfig;
+    use super::{grouped_setup_params, preprocess_full, preprocess_full_for_verifier};
+    use crate::{PreprocessingError, ProverConfig};
+
+    #[test]
+    fn preprocessing_checks_the_program_domains_before_setup_and_reuse() {
+        let layout = MemoryLayout::new(&MemoryConfig {
+            program_size: Some(8),
+            ..MemoryConfig::default()
+        });
+        let max_words = layout.max_ram_k().unwrap();
+        let program =
+            JoltProgramPreprocessing::new(vec![], vec![], layout, 0, 1 << 12, RV64IMAC_JOLT)
+                .unwrap();
+        let artifacts =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        let config = |trace, words| {
+            ProverConfig::from_padded_dimensions::<AkitaField>(trace, words, 1 << 13).unwrap()
+        };
+        let boundary =
+            preprocess_full(&artifacts, program.clone(), &config(1 << 12, max_words)).unwrap();
+        for invalid in [config(1 << 13, max_words), config(1 << 12, max_words * 2)] {
+            assert!(matches!(
+                preprocess_full(&artifacts, program.clone(), &invalid),
+                Err(PreprocessingError::InvalidConfiguration { .. })
+            ));
+            assert!(matches!(
+                preprocess_full_for_verifier(
+                    &artifacts,
+                    &boundary.verifier,
+                    &invalid,
+                    false,
+                    false
+                ),
+                Err(PreprocessingError::InvalidConfiguration { .. })
+            ));
+        }
+    }
 
     /// The profile's budgeted setup: production grouped parameters always
     /// carry the bounded-dense increment group, which the limit prices

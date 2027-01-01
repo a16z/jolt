@@ -50,8 +50,8 @@ with the one-hot policy for `log T`, fixes the Akita one-hot trace shape
 
 - `num_vars = log_k_chunk + log T`;
 - `num_polys`, the instruction, bytecode and RAM `ra` polynomial count. The
-  RAM count is `ceil(log K / log_k_chunk)`, so crossing a multiple of 4 in
-  `log K` adds a polynomial;
+  RAM count is `ceil(log K / log_k_chunk)`. The default uses four bits per
+  chunk. The forced 256-way policy uses eight bits per chunk.
 - the layout digest over `ra_layout`, `log T` and `log_k_chunk`;
 - the grouped schedule rows for the `FusedInc` (and `FieldInc`) groups, whose
   sizes are functions of `T`.
@@ -138,9 +138,10 @@ Abstractions introduced or changed:
 ### Invariants
 
 1. **Verification derives nothing.** No seed expansion, prefix commitment or
-   catalog decode runs inside `jolt_verifier::verify`. A setup that was not
-   prepared fails in `validate_inputs`, before any proof work, with
-   `VerifierError::PcsSetupPreparationFailed`.
+   catalog decode runs inside `jolt_verifier::verify`. For an ordinary setup,
+   `validate_inputs` can attach a matching live resource. If the setup has
+   no prepared backend and lookup cannot supply one, the verifier returns
+   `VerifierError::PcsSetupPreparationFailed` before checking the proof.
 2. **Key load is the only preparation point.** `JoltVerifierPreprocessing::new`,
    and therefore its `Deserialize` (which routes through `new`), calls
    `prepare_verifier_setup`. An application can also supply an authenticated
@@ -201,8 +202,8 @@ below.
 - [ ] A proof verified under another admitted shape's view is rejected.
 - [ ] A prover setup whose shape the merged setup does not admit fails
   `adopt_verifier_setup`.
-- [ ] `check_verifier_setup_prepared` fails on a deserialized, unprepared setup
-  and succeeds after `prepare`.
+- [ ] With no matching live resource, `check_verifier_setup_prepared` fails on
+  a deserialized bare setup and succeeds after `prepare`.
 - [ ] The forced-K=256 end-to-end test still passes, with the override applied
   to every enumerated shape.
 - [ ] All existing Akita end-to-end, `e2e_matrix`, `jolt-akita` and
@@ -213,7 +214,7 @@ below.
 New tests:
 
 - `jolt-prover/tests/akita_e2e.rs`,
-  `one_verifier_key_accepts_every_admissible_shape`: proves `muldiv` at its
+  `transported_key_verifies_two_full_program_shapes`: proves `muldiv` at its
   derived config and at `(2T, 16K)`, which changes the RAM `ra` polynomial
   count. It builds the second prover through `preprocess_full_for_verifier`,
   compares the bincode key against one built independently at `(2T, 16K)`, and
@@ -223,8 +224,8 @@ New tests:
   one-hot setups at 14 and 15 variables and checks the rest of the criteria
   above: `for_shape` rejections, adoption refusal for a 16-variable prover,
   verification through each view, cross-view rejection, and rejection of a
-  selection swapped to the other shape's row digest. The swapped selection
-  fails with "committed-group descriptors do not match the opening layout".
+  selection swapped to the other shape's row digest. The foreign row resolves
+  in the catalog but fails `validate_opening_layout` for this proof.
 - `jolt-akita` `scheme::tests`,
   `serde_transported_setup_prepares_its_backend_key_at_load`: extended with
   the `check_verifier_setup_prepared` assertions.
@@ -232,9 +233,11 @@ New tests:
 Existing suites that must pass:
 
 ```bash
-cargo test -p jolt-prover --features prover-fixtures,akita --test akita_e2e --test e2e_matrix
-cargo test -p jolt-akita-verifier -p jolt-akita
-cargo test -p jolt-verifier
+cargo nextest run -p jolt-prover --features prover-fixtures,akita --cargo-quiet -E 'binary(akita_e2e) | binary(e2e_matrix)'
+cargo nextest run -p jolt-prover --features prover-fixtures,akita,field-inline --cargo-quiet -E 'binary(e2e_matrix)'
+cargo nextest run -p jolt-akita-verifier -p jolt-akita --cargo-quiet
+cargo nextest run -p jolt-verifier --features akita --cargo-quiet
+cargo nextest run -p jolt-verifier --cargo-quiet
 cargo check -p jolt-verifier -p jolt-prover --all-targets
 cargo clippy -p jolt-akita-verifier -p jolt-akita -p jolt-openings -p jolt-verifier --all-targets -- -D warnings
 cargo clippy -p jolt-prover --features prover-fixtures,akita --all-targets -- -D warnings
@@ -301,7 +304,7 @@ preprocessing (once per program)
   admissible_setup
     for T in [2^12, T_max], K in [min_ram_k, max_ram_k], powers of two:
       shape = one_hot_trace_setup_shape(T, K)     dedup on (T, num_vars, num_polys, digest)
-      verifier_setup_shape(shape)                 skip shapes the catalog cannot prove
+      candidate_verifier_setup(shape)             skip only unsupported shapes
     prover_setup.merge_and_adopt_verifier_setups  union catalog, admitted_shapes,
                                                   prefix commitments for the union,
                                                   bind the prover to the result
@@ -316,20 +319,26 @@ prove (per execution)
                                                   adopt key.pcs_setup
 
 verify (per proof)
-  validate_inputs: check_verifier_setup_prepared  typed error if not prepared
+  validate_inputs: check_verifier_setup_prepared  reuse live state or fail if cold
   stage 8: pcs_setup.for_shape(proof's shape)     view sharing the prepared backend
            validate_one_hot_trace_metadata, verify_batch
 ```
 
-**Enumeration.** `admissible_setup` walks the same ranges
-`validate_inputs` accepts, reusing `compute_min_ram_k` and
-`compute_max_ram_k` rather than restating the bounds. Many `(T, K)` pairs give
-the same shape (the RAM count changes once per four doublings of `K`), so the
-loop deduplicates on the cheap shape key before the expensive
-`verifier_setup_shape`. The configured shape's own setup is seeded first,
-so its stored prefix commitments are reused. The one-hot policy is the default
-for each `log T`, unless the caller's config overrides it, in which case every
-shape gets the override. All shape setups are merged in one call.
+**Enumeration.** Before building or reusing a key, preprocessing calls the
+verifier's `validate_domain_sizes` to check the configured trace length and
+RAM domain against the program. The configured shape must succeed. Its
+setup supplies the initial prefix commitments.
+
+`admissible_setup` walks the program's trace lengths and the RAM bounds
+returned by that check. The RAM column count changes once per four doublings
+of `K` by default, or eight with the forced 256-way policy. The loop applies
+the configured override to every trace length and otherwise uses each
+length's default policy. It deduplicates layouts before planning.
+
+`candidate_verifier_setup` returns `Ok(None)` only for an unsupported family
+arity, an absent catalog row or a missing recursive guide. Any other error
+aborts preprocessing with the candidate's `(T, K)`. The prover merges all
+admitted setups in one call.
 
 **Per-shape catalogs.** A shape's setup holds only the base-catalog rows for
 its own final group (its scalar guide row and any grouped rows the base
@@ -369,7 +378,10 @@ layout digest would make selection ambiguous, so the merge rejects them.
 first. Stage 8 computes the one-hot trace plan from the proof's declared
 dimensions, as before, and asks the setup for the matching view. A shape the
 setup does not admit fails with "the PCS setup does not admit this proof's
-trace shape". The view then goes through the unchanged exact-shape checks.
+trace shape". The verifier borrows the current shape or builds a temporary
+view sharing the prepared backend and row payloads. Applications should
+save the full key. A temporary verification view omits the shape list and
+prefix registry.
 
 #### Soundness of the merged catalog
 
@@ -465,16 +477,10 @@ upstream separately; this spec does not depend on them.
   `VerifierPreprocessingWire` to a live key. `examples/recursion/` attaches
   the detached bodies after it reads the prepared record.
 
-Open points for review:
-
-- Shapes that `verifier_setup_shape` rejects with `InvalidSetup` are skipped with a `debug`
-  log, because a catalog miss is the only expected failure. A narrower match on
-  the "outside the admitted catalog" error would need a typed error from
-  `jolt-akita`.
-- Every `preprocess_full*` call still enumerates every shape (about 0.3 s at `2^22`
-  and 1.2 s at `2^25`).
-  Provers that preprocess repeatedly can build the verifier preprocessing once
-  and use `preprocess_full_for_verifier`.
+`preprocess_full`, `preprocess_full_with_advice`, `preprocess_committed` and
+`preprocess_committed_with_advice` enumerate shapes to build a fresh key.
+For repeated full-program proofs, `preprocess_full_for_verifier` skips
+enumeration and binds the configured prover to the existing key.
 
 ## References
 

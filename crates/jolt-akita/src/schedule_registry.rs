@@ -24,6 +24,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FormatResult};
 
 use crate::configs::{AkitaChunkProfile, JoltDenseBounded, JoltDenseFull};
+use jolt_akita_verifier::adapters::{invalid_setup, ShapeSetupError};
 use jolt_akita_verifier::one_hot_family::{with_one_hot_family, OneHotFamily, AKITA_ONE_HOT_K256};
 
 const MAX_PROVISIONED_ROWS: usize = 128;
@@ -98,7 +99,7 @@ pub trait GroupedSchedulePlanner {
         one_hot_catalog: &ValidatedScheduleCatalog,
         one_hot_k: usize,
         profile: AkitaChunkProfile,
-    ) -> Result<ValidatedScheduleCatalog, GroupedScheduleError>;
+    ) -> Result<ValidatedScheduleCatalog, ShapeSetupError>;
 
     /// Provision and audit the exact grouped rows before constructing backend matrices.
     /// Used by preprocessing and the offline grouped-schedule diagnostic.
@@ -120,9 +121,24 @@ impl GroupedSchedulePlanner for GroupedScheduleParams {
         one_hot_catalog: &ValidatedScheduleCatalog,
         one_hot_k: usize,
         profile: AkitaChunkProfile,
-    ) -> Result<ValidatedScheduleCatalog, GroupedScheduleError> {
+    ) -> Result<ValidatedScheduleCatalog, ShapeSetupError> {
         let family = OneHotFamily::from_parts(one_hot_k, profile)?;
-        let _ = scalar_guide(one_hot_catalog, one_hot_k, self.final_group())?;
+        let missing_row = |error| ShapeSetupError::Unsupported(invalid_setup(error));
+        let _ =
+            scalar_guide(one_hot_catalog, one_hot_k, self.final_group()).map_err(missing_row)?;
+        for layout in self.mandatory_dense_layouts.iter().copied().chain(
+            [self.untrusted_physical_arity, self.trusted_physical_arity]
+                .into_iter()
+                .flatten()
+                .map(|num_vars| DenseGroupLayout::Bounded { num_vars }),
+        ) {
+            let (catalog, num_vars) = match layout {
+                DenseGroupLayout::Bounded { num_vars } => (dense_catalog, num_vars),
+                DenseGroupLayout::FullWidth { num_vars } => (full_dense_catalog, num_vars),
+            };
+            let _ = dense_group_profile(catalog, PolynomialGroupLayout::singleton(num_vars))
+                .map_err(missing_row)?;
+        }
         let scoped = with_one_hot_family!(family, |Cfg| {
             one_hot_catalog.validate_binding(
                 Cfg::schedule_family_name(),
@@ -148,6 +164,12 @@ impl GroupedSchedulePlanner for GroupedScheduleParams {
             one_hot_k,
             profile,
         )
+        .map_err(|error| match error {
+            GroupedScheduleError::MissingRecursiveGuide { .. } => {
+                ShapeSetupError::Unsupported(invalid_setup(error))
+            }
+            GroupedScheduleError::Backend(error) => error.into(),
+        })
     }
 
     /// Provision and audit the exact grouped rows before constructing backend matrices.
@@ -538,8 +560,43 @@ pub fn provision_groups_for_k(
 #[expect(clippy::unwrap_used, reason = "schedule tests should fail loudly")]
 mod tests {
     use super::*;
-    use crate::AkitaScheduleArtifacts;
+    use crate::{AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams};
     use crate::{AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256};
+    use jolt_openings::OpeningsError;
+    use std::sync::Arc;
+
+    #[test]
+    fn sparse_catalog_skips_only_unsupported_candidates() {
+        let artifacts =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        let request = |arity| {
+            AkitaSetupParams::one_hot_only_grouped(
+                arity,
+                20,
+                21,
+                [0; 32],
+                AKITA_ONE_HOT_K256,
+                Some(GroupedScheduleParams::new(
+                    None,
+                    None,
+                    vec![],
+                    PolynomialGroupLayout::new(arity, 20),
+                )),
+                Arc::clone(&artifacts),
+            )
+        };
+        let candidate = AkitaScheme::candidate_verifier_setup;
+        assert!(candidate(&request(20)).unwrap().is_some());
+        assert!(candidate(&request(21)).unwrap().is_none());
+        assert!(AkitaScheme::verifier_setup_shape(&request(21)).is_err());
+
+        let mut inconsistent = request(20);
+        inconsistent.max_num_vars = 21;
+        assert!(matches!(
+            candidate(&inconsistent),
+            Err(OpeningsError::InvalidSetup(_))
+        ));
+    }
 
     #[test]
     fn provisioning_rejects_geometry_mismatch_with_and_without_advice() {

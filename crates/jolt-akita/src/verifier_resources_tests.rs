@@ -9,12 +9,13 @@ use crate::{
     AkitaSetupParams,
 };
 use akita_config::SetupRequirements;
+use akita_params::OpeningClaimsLayout;
 use jolt_akita_verifier::one_hot_family::with_one_hot_family;
 use jolt_akita_verifier::verifier_resources::{
     AkitaVerifierRequirements, Prepared, PreparedRegistry,
 };
 use jolt_field::Ring;
-use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
+use jolt_openings::{CommitmentScheme, GroupSetupMetadata, VerifierCommitmentScheme};
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512};
 use serde_json::Value;
@@ -205,9 +206,6 @@ fn one_hot_proofs_use_the_same_warm_backend_at_different_arities() {
     }
 }
 
-/// A merged setup verifies each admitted shape through its own view, refuses
-/// shapes it does not admit, and rejects a proof whose selection names another
-/// admitted shape's row.
 #[test]
 fn merged_setup_verifies_each_admitted_shape_and_only_its_own_row() {
     let artifacts = params(14).schedule_artifacts;
@@ -249,7 +247,7 @@ fn merged_setup_verifies_each_admitted_shape_and_only_its_own_row() {
             &mut transcript(),
         )
         .unwrap();
-        let view = merged.for_shape(vars, 1, [5; 32]).unwrap();
+        let view = GroupSetupMetadata::for_shape(&merged, vars, 1, [5; 32]).unwrap();
         assert_eq!(view.max_num_vars, vars);
         (commitment, point, evaluation, proof, view)
     });
@@ -272,8 +270,14 @@ fn merged_setup_verifies_each_admitted_shape_and_only_its_own_row() {
         let mut foreign_row = shape.3.clone();
         foreign_row.schedule_selection = other.3.schedule_selection;
         assert_ne!(foreign_row.schedule_selection, shape.3.schedule_selection);
-        assert!(matches!(verifies(shape, &foreign_row, &shape.4),
-            Err(OpeningsError::InvalidBatch(message)) if message.contains("committed-group descriptors do not match the opening layout")
+        let layout = OpeningClaimsLayout::new(shape.1.len(), 1).unwrap();
+        with_one_hot_family!(scheme shape.4.typed_one_hot_catalog().unwrap(), |scheme| {
+            let row = scheme.resolve_selection(foreign_row.selection()).unwrap();
+            assert!(row.validate_opening_layout(&layout).is_err());
+        });
+        assert!(matches!(
+            verifies(shape, &foreign_row, &shape.4),
+            Err(OpeningsError::InvalidBatch(_))
         ));
     }
 }

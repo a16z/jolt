@@ -42,9 +42,10 @@ pub trait GroupSetupMetadata {
     }
     fn default_layout_digest(&self) -> [u8; 32];
     fn one_hot_k(&self) -> usize;
-    /// The setup that verifies a final group of this shape, when this setup
-    /// admits several. A single-shape setup returns itself; callers still
-    /// check its shape.
+    /// A view for verifying a final group of this shape. The default returns
+    /// the original setup and leaves shape checks to the caller. Akita checks
+    /// even a singleton and may omit key-loading data from a prepared view.
+    /// Persist the original setup for later use.
     fn for_shape(
         &self,
         _num_vars: usize,

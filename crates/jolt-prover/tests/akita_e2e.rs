@@ -243,7 +243,7 @@ mod akita_tests {
     }
 
     #[test]
-    fn one_verifier_key_accepts_every_admissible_shape() {
+    fn transported_key_verifies_two_full_program_shapes() {
         let artifacts =
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
         let (short_run, short_config) = muldiv_run();
@@ -305,7 +305,7 @@ mod akita_tests {
                 &proved.proof,
                 None,
             )
-            .expect("every admissible shape verifies under the shared key");
+            .expect("both full-program shapes verify under the transported key");
         }
     }
 
@@ -409,6 +409,10 @@ mod akita_tests {
 
     #[test]
     fn muldiv_e2e_akita_forced_k256() {
+        use common::jolt_device::{MemoryConfig, MemoryLayout};
+        use jolt_program::preprocess::JoltProgramPreprocessing;
+        use jolt_riscv::RV64IMAC_JOLT;
+
         let (run, mut config) = muldiv_run();
         config.one_hot_config = JoltOneHotConfig {
             log_k_chunk: 8,
@@ -416,6 +420,46 @@ mod akita_tests {
         };
         let proved = prove_guest(run, config, false, &[]);
         verify(&proved).expect("forced-K256 proof must verify");
+
+        // The shipped K=256 catalog has only one muldiv shape. A small program
+        // with a narrow I/O region reaches both (20, 20) and (28, 18).
+        let layout = MemoryLayout::new(&MemoryConfig {
+            max_input_size: 8,
+            max_output_size: 8,
+            max_trusted_advice_size: 0,
+            max_untrusted_advice_size: 0,
+            program_size: Some(8),
+            ..MemoryConfig::default()
+        });
+        let program =
+            JoltProgramPreprocessing::new(vec![], vec![], layout, 0, 1 << 20, RV64IMAC_JOLT)
+                .expect("small program");
+        let forced = |trace_length, words| {
+            let mut shape = ProverConfig::from_padded_dimensions::<AkitaField>(
+                trace_length,
+                words,
+                program.max_padded_trace_length,
+            )
+            .expect("fixture dimensions");
+            shape.one_hot_config = config.one_hot_config;
+            shape
+        };
+        let start = forced(1 << 12, 1 << 17);
+        let (shape, digest, _) =
+            akita::one_hot_trace_setup_shape(&forced(1 << 20, 256), program.bytecode.code_size)
+                .expect("second fixture layout");
+        assert_eq!((shape.num_vars, shape.num_polys), (28, 18));
+        let setup = preprocessing::preprocess_full(
+            &AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
+            program,
+            &start,
+        )
+        .expect("forced-K256 preprocessing");
+        assert!(setup
+            .verifier
+            .pcs_setup
+            .for_shape(shape.num_vars, shape.num_polys, digest)
+            .is_some());
     }
 
     #[test]

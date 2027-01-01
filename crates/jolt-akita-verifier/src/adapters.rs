@@ -32,6 +32,8 @@ use crate::schedule_artifacts::AkitaScheduleArtifacts;
 use crate::schedule_registry::GroupedScheduleParams;
 use crate::verifier_resources::PREPARED_VERIFIER_RESOURCES;
 
+pub use crate::verifier_setup::ShapeSetupError;
+
 pub type AkitaField = Field;
 pub type AkitaConfig = JoltDenseBounded;
 pub type AkitaDenseCatalog = TrustedScheduleCatalog<AkitaConfig>;
@@ -228,7 +230,7 @@ pub struct AkitaVerifierSetup {
     pub schedule_artifacts: Arc<AkitaVerifierScheduleArtifacts>,
     /// Trusted host state for the single schedule row used by a guest.
     #[serde(default)]
-    pub(crate) prepared: Option<PreparedVerifier>,
+    pub(crate) prepared: Option<Arc<PreparedVerifier>>,
     /// Commitments to the seed-derived setup prefixes that rows within this
     /// setup's capacity fold into; `None` when no row needs one. Computing them
     /// takes the prover's commitment code, so `jolt-akita` stores them when it
@@ -469,27 +471,35 @@ impl AkitaVerifierSetup {
         }
     }
 
-    /// This setup fixed to the admitted shape whose one-hot trace group has
-    /// `num_vars` columns, `num_polys` polynomials and `layout_digest`. The
-    /// view shares the catalog and prepared backend keys.
+    /// A transportable view for the admitted one-hot trace group with
+    /// `num_polys` columns of arity `num_vars` and digest `layout_digest`.
+    /// The view shares the catalog and prepared backend keys.
     pub fn for_shape(
         &self,
         num_vars: usize,
         num_polys: usize,
         layout_digest: [u8; 32],
     ) -> Option<Self> {
-        let matches = |shape: &AkitaSetupShape| {
-            shape.max_num_vars == num_vars
-                && shape.max_num_polys_per_commitment_group == num_polys
-                && shape.default_layout_digest == layout_digest
-        };
-        if matches(&self.shape()) {
-            return Some(self.clone());
-        }
-        let shape = self.admitted_shapes.iter().find(|shape| matches(shape))?;
+        let shape = self.matching_shape(num_vars, num_polys, layout_digest)?;
         let mut view = self.clone();
-        view.select_shape(*shape);
+        view.select_shape(shape);
         Some(view)
+    }
+
+    fn matching_shape(
+        &self,
+        num_vars: usize,
+        num_polys: usize,
+        layout_digest: AkitaLayoutDigest,
+    ) -> Option<AkitaSetupShape> {
+        std::iter::once(&self.shape())
+            .chain(&self.admitted_shapes)
+            .find(|shape| {
+                shape.max_num_vars == num_vars
+                    && shape.max_num_polys_per_commitment_group == num_polys
+                    && shape.default_layout_digest == layout_digest
+            })
+            .copied()
     }
 
     fn select_shape(&mut self, shape: AkitaSetupShape) {
@@ -607,7 +617,7 @@ impl AkitaVerifierSetup {
     /// The prepared state, when this setup prepared `flavor`.
     fn prepared_for(&self, flavor: AkitaBackendFlavor) -> Option<&PreparedVerifier> {
         self.prepared
-            .as_ref()
+            .as_deref()
             .filter(|prepared| prepared.flavor == flavor)
     }
 
@@ -943,8 +953,29 @@ impl GroupSetupMetadata for AkitaVerifierSetup {
         num_polys: usize,
         layout_digest: [u8; 32],
     ) -> Option<Cow<'_, Self>> {
-        self.for_shape(num_vars, num_polys, layout_digest)
-            .map(Cow::Owned)
+        let shape = self.matching_shape(num_vars, num_polys, layout_digest)?;
+        if shape == self.shape() {
+            return Some(Cow::Borrowed(self));
+        }
+        if !matches!(self.is_prepared(), Ok(true)) {
+            return self
+                .for_shape(num_vars, num_polys, layout_digest)
+                .map(Cow::Owned);
+        }
+        // The live backend holds the prefix commitments. This verification
+        // view needs only the selected shape and cannot replace a saved key.
+        Some(Cow::Owned(Self {
+            max_num_vars: shape.max_num_vars,
+            max_num_polys_per_commitment_group: shape.max_num_polys_per_commitment_group,
+            max_total_batch_polys: shape.max_total_batch_polys,
+            default_layout_digest: shape.default_layout_digest,
+            one_hot_k: self.one_hot_k,
+            schedule_artifacts: Arc::clone(&self.schedule_artifacts),
+            prepared: self.prepared.clone(),
+            setup_prefixes: None,
+            admitted_shapes: Vec::new(),
+            backend_cache: self.backend_cache.clone(),
+        }))
     }
 
     fn max_num_polys_per_commitment_group(&self) -> usize {

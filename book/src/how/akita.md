@@ -78,9 +78,15 @@ program's key with `preprocess_full_for_verifier`.
 
 Constructing or deserializing `JoltVerifierPreprocessing` prepares the backend
 through `VerifierCommitmentScheme::prepare_verifier_setup`. Applications that
-deserialize a bare `AkitaVerifierSetup` call `prepare()` themselves. Recursion
-guests that receive detached payloads finish loading the key by attaching
-the authenticated bodies. Verification rejects an unprepared key.
+deserialize a bare `AkitaVerifierSetup` call `prepare()` themselves. During
+verification, an ordinary key can also reuse a matching live resource.
+If neither source provides a prepared backend, verification fails. For a
+detached row record, the recursion guest must attach the authenticated
+payload bodies before verification.
+
+The admitted shape list changes the bincode encoding. Discard older saved
+keys and verifier preprocessing, rerun preprocessing with compatible
+catalogs, and rebuild recursion images.
 
 Stage 8 derives the trace dimensions and layout digest from the proof's
 validated configuration and selects the corresponding view of the key.

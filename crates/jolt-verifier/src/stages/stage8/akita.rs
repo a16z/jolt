@@ -285,7 +285,6 @@ where
     let plan = ONE_HOT_TRACE_LAYOUT
         .plan(&one_hot_trace_shape)
         .map_err(batch_failed)?;
-    // A setup admitting several trace shapes is fixed here to this proof's.
     let pcs_setup = preprocessing
         .pcs_setup
         .for_shape(plan.num_vars(), plan.ids().len(), plan.layout_digest())

@@ -1395,6 +1395,7 @@ fn prove_workload(
         .transpose()?;
     let schedule_artifacts =
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+    let validated = crate::akita::preprocessing::validate_config(&program_preprocessing, &config)?;
     let params = crate::akita::preprocessing::grouped_setup_params(
         &schedule_artifacts,
         &program_preprocessing,
@@ -1402,8 +1403,7 @@ fn prove_workload(
         false,
         false,
         &[],
-    )
-    .expect("Akita setup parameters");
+    )?;
     let shared = JoltSharedPreprocessing::new(program_preprocessing).expect("shared preprocessing");
     let setup_span = tracing::info_span!("profile_pcs_setup", protocol = PROTOCOL);
     let setup_guard = setup_span.enter();
@@ -1426,7 +1426,7 @@ fn prove_workload(
         setup,
         &schedule_artifacts,
         &shared.program,
-        &config,
+        validated,
         false,
         false,
         &[],
@@ -1436,18 +1436,17 @@ fn prove_workload(
     } else {
         pcs_setup
     };
-    let setup_duration = setup_now.elapsed();
-    drop(setup_guard);
     let prover_preprocessing = JoltProverPreprocessing::<AkitaScheme, AkitaVc> {
         verifier: JoltVerifierPreprocessing::new(
             ProgramPreprocessing::Full(shared.program),
             verifier_setup,
             None,
-        )
-        .expect("Akita verifier preprocessing"),
+        )?,
         pcs_setup,
         committed_program: None,
     };
+    let setup_duration = setup_now.elapsed();
+    drop(setup_guard);
     let program_preprocessing = prover_preprocessing
         .program_arc()
         .expect("full program preprocessing");

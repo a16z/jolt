@@ -1,3 +1,4 @@
+use jolt_akita_verifier::adapters::ShapeSetupError;
 use jolt_openings::OpeningsError;
 
 use crate::adapters::invalid_setup;
@@ -21,19 +22,34 @@ impl AkitaScheme {
     pub fn verifier_setup_shape(
         params: &AkitaSetupParams,
     ) -> Result<AkitaVerifierSetup, OpeningsError> {
+        Self::plan_verifier_shape(params).map_err(|error| match error {
+            ShapeSetupError::Unsupported(error) | ShapeSetupError::Invalid(error) => error,
+        })
+    }
+
+    /// Enumerate optional shapes. The configured prover must instead require
+    /// its shape through [`Self::verifier_setup_shape`].
+    pub fn candidate_verifier_setup(
+        params: &AkitaSetupParams,
+    ) -> Result<Option<AkitaVerifierSetup>, OpeningsError> {
+        match Self::plan_verifier_shape(params) {
+            Ok(setup) => Ok(Some(setup)),
+            Err(ShapeSetupError::Unsupported(_)) => Ok(None),
+            Err(ShapeSetupError::Invalid(error)) => Err(error),
+        }
+    }
+
+    fn plan_verifier_shape(
+        params: &AkitaSetupParams,
+    ) -> Result<AkitaVerifierSetup, ShapeSetupError> {
         AkitaVerifierSetup::from_params_with(params, |base, dense| match &params.grouped_schedule {
-            Some(request) => request
-                .catalog_for_shape(
-                    dense,
-                    &params
-                        .schedule_artifacts
-                        .full_dense_catalog()
-                        .map_err(invalid_setup)?,
-                    &base,
-                    params.one_hot_k(),
-                    params.akita_chunk_profile(),
-                )
-                .map_err(invalid_setup),
+            Some(request) => request.catalog_for_shape(
+                dense,
+                &params.schedule_artifacts.full_dense_catalog()?,
+                &base,
+                params.one_hot_k(),
+                params.akita_chunk_profile(),
+            ),
             None => Ok(base),
         })
     }

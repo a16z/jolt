@@ -1085,9 +1085,7 @@ mod tests {
         }
     }
 
-    /// A serde roundtrip drops the primed key cache. Verification refuses to
-    /// re-derive it; key load (`prepare`) rebuilds a verifier-sized backend key.
-    /// Proofs verified through such keys are covered in `verifier_resources::tests`.
+    // See `verifier_resources_tests.rs` for proof verification after transport.
     #[test]
     fn serde_transported_setup_prepares_its_backend_key_at_load() {
         let artifacts =
