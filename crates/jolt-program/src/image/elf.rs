@@ -72,19 +72,14 @@ pub fn decode_elf(
         };
         // Mapping symbols are local STT_NOTYPE; a global or typed `$x...`
         // label is an ordinary symbol.
-        let mapping_name = if symbol.is_local() && symbol.kind() == SymbolKind::Unknown {
-            symbol.name().ok()
-        } else {
-            None
-        };
-        let kind = if symbol.kind() == SymbolKind::Text {
-            SequenceStart::Function
-        } else if mapping_name.is_some_and(|name| name.starts_with("$x")) {
-            SequenceStart::Code
-        } else if mapping_name.is_some_and(|name| name == "$d" || name.starts_with("$d.")) {
-            SequenceStart::Data
-        } else {
-            continue;
+        let kind = match symbol.kind() {
+            SymbolKind::Text => SequenceStart::Function,
+            SymbolKind::Unknown if symbol.is_local() => match symbol.name().ok() {
+                Some(name) if name.starts_with("$x") => SequenceStart::Code,
+                Some(name) if name == "$d" || name.starts_with("$d.") => SequenceStart::Data,
+                _ => continue,
+            },
+            _ => continue,
         };
         sequence_starts
             .entry(section)
@@ -118,12 +113,16 @@ pub fn decode_elf(
         if section.kind() == SectionKind::Text {
             text_ranges.push((start, end));
             if let Some(symbols) = sequence_starts.get_mut(&section.index()) {
-                symbols.retain(|(address, _)| (start..end).contains(address));
-                symbols.sort_unstable();
-                for (index, &(address, kind)) in symbols.iter().enumerate() {
-                    let next = symbols.get(index + 1).map_or(end, |(address, _)| *address);
-                    if address < next && kind == SequenceStart::Data {
-                        data_ranges.push((address, next));
+                if symbols.iter().any(|&(address, kind)| {
+                    kind == SequenceStart::Data && (start..end).contains(&address)
+                }) {
+                    symbols.retain(|(address, _)| (start..end).contains(address));
+                    symbols.sort_unstable();
+                    for (index, &(address, kind)) in symbols.iter().enumerate() {
+                        let next = symbols.get(index + 1).map_or(end, |(address, _)| *address);
+                        if address < next && kind == SequenceStart::Data {
+                            data_ranges.push((address, next));
+                        }
                     }
                 }
             }
