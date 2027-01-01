@@ -43,9 +43,6 @@ use amoxorw::AMOXORW;
 use and::AND;
 use andi::ANDI;
 use andn::ANDN;
-use ark_serialize::{
-    CanonicalDeserialize, CanonicalSerialize, Compress, SerializationError, Valid, Validate,
-};
 use auipc::AUIPC;
 use beq::BEQ;
 use bge::BGE;
@@ -1063,51 +1060,6 @@ macro_rules! impl_final_jolt_row_data {
 }
 
 jolt_riscv::for_each_jolt_instruction_kind!(impl_final_jolt_row_data);
-
-impl CanonicalSerialize for Instruction {
-    fn serialize_with_mode<W: ark_serialize::Write>(
-        &self,
-        mut writer: W,
-        _compress: Compress,
-    ) -> Result<(), SerializationError> {
-        let bytes = serde_json::to_vec(self).map_err(|_| SerializationError::InvalidData)?;
-        let len: u64 = bytes.len() as u64;
-        len.serialize_with_mode(&mut writer, _compress)?;
-        writer
-            .write_all(&bytes)
-            .map_err(|_| SerializationError::InvalidData)?;
-        Ok(())
-    }
-
-    fn serialized_size(&self, _compress: Compress) -> usize {
-        let bytes = serde_json::to_vec(self).expect("serialization failed");
-        bytes.len() + 8 // 8 bytes for length
-    }
-}
-
-impl CanonicalDeserialize for Instruction {
-    fn deserialize_with_mode<R: ark_serialize::Read>(
-        mut reader: R,
-        compress: Compress,
-        validate: Validate,
-    ) -> Result<Self, SerializationError> {
-        let len = u64::deserialize_with_mode(&mut reader, compress, validate)?;
-        let mut bytes = vec![0u8; len as usize];
-        reader
-            .read_exact(&mut bytes)
-            .map_err(|_| SerializationError::InvalidData)?;
-        serde_json::from_slice(&bytes).map_err(|e| {
-            println!("Deserialization error: {e}");
-            SerializationError::InvalidData
-        })
-    }
-}
-
-impl Valid for Instruction {
-    fn check(&self) -> Result<(), SerializationError> {
-        Ok(())
-    }
-}
 
 impl Instruction {
     pub fn is_real(&self) -> bool {
@@ -3016,22 +2968,6 @@ mod tests {
             }
             other => panic!("expected a RAM write, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn canonical_serialization_round_trips_instructions() {
-        let original = Instruction::decode(i_type(-4, 1, 0b010, 2, 0x03), ADDR, false).unwrap();
-        let mut bytes = Vec::new();
-        original
-            .serialize_with_mode(&mut bytes, Compress::Yes)
-            .unwrap();
-        assert_eq!(bytes.len(), original.serialized_size(Compress::Yes));
-
-        let decoded =
-            Instruction::deserialize_with_mode(bytes.as_slice(), Compress::Yes, Validate::Yes)
-                .unwrap();
-        assert_eq!(format!("{decoded:?}"), format!("{original:?}"));
-        assert!(decoded.check().is_ok());
     }
 
     #[test]

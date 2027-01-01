@@ -1,9 +1,4 @@
 #[cfg(feature = "serialization")]
-use ark_serialize::{
-    CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
-    Write,
-};
-#[cfg(feature = "serialization")]
 use serde::{de::Visitor, Deserializer, Serialize, Serializer};
 
 use crate::instructions::*;
@@ -2152,81 +2147,6 @@ impl<'de> serde::Deserialize<'de> for JoltInstructionKind {
     }
 }
 
-#[cfg(feature = "serialization")]
-impl CanonicalSerialize for SourceInstructionKind {
-    fn serialize_with_mode<W: Write>(
-        &self,
-        writer: W,
-        compress: Compress,
-    ) -> Result<(), SerializationError> {
-        self.canonical_name()
-            .as_bytes()
-            .to_vec()
-            .serialize_with_mode(writer, compress)
-    }
-
-    fn serialized_size(&self, compress: Compress) -> usize {
-        self.canonical_name()
-            .as_bytes()
-            .to_vec()
-            .serialized_size(compress)
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl CanonicalDeserialize for SourceInstructionKind {
-    fn deserialize_with_mode<R: Read>(
-        reader: R,
-        compress: Compress,
-        validate: Validate,
-    ) -> Result<Self, SerializationError> {
-        let bytes = Vec::<u8>::deserialize_with_mode(reader, compress, validate)?;
-        let name = std::str::from_utf8(&bytes).map_err(|_| SerializationError::InvalidData)?;
-        Self::from_canonical_name(name).ok_or(SerializationError::InvalidData)
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl Valid for SourceInstructionKind {
-    fn check(&self) -> Result<(), SerializationError> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl CanonicalSerialize for JoltInstructionKind {
-    fn serialize_with_mode<W: Write>(
-        &self,
-        writer: W,
-        compress: Compress,
-    ) -> Result<(), SerializationError> {
-        self.tag().0.serialize_with_mode(writer, compress)
-    }
-
-    fn serialized_size(&self, compress: Compress) -> usize {
-        self.tag().0.serialized_size(compress)
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl CanonicalDeserialize for JoltInstructionKind {
-    fn deserialize_with_mode<R: Read>(
-        reader: R,
-        compress: Compress,
-        validate: Validate,
-    ) -> Result<Self, SerializationError> {
-        let value = u16::deserialize_with_mode(reader, compress, validate)?;
-        Self::from_tag(JoltInstructionTag(value)).ok_or(SerializationError::InvalidData)
-    }
-}
-
-#[cfg(feature = "serialization")]
-impl Valid for JoltInstructionKind {
-    fn check(&self) -> Result<(), SerializationError> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{JoltInstructionKind, JoltInstructionTag, SourceInstructionKind};
@@ -2338,30 +2258,5 @@ mod tests {
         );
         assert!(serde_json::from_str::<JoltInstructionKind>("1").is_err());
         Ok(())
-    }
-
-    #[cfg(feature = "serialization")]
-    #[test]
-    fn canonical_serialization_round_trips_stable_identity() {
-        use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-
-        let mut source_bytes = Vec::new();
-        assert!(SourceInstructionKind::ADDW
-            .serialize_compressed(&mut source_bytes)
-            .is_ok());
-        assert!(matches!(
-            SourceInstructionKind::deserialize_compressed(&source_bytes[..]),
-            Ok(SourceInstructionKind::ADDW)
-        ));
-
-        let mut final_bytes = Vec::new();
-        assert!(JoltInstructionKind::ADD
-            .serialize_compressed(&mut final_bytes)
-            .is_ok());
-        assert!(matches!(
-            JoltInstructionKind::deserialize_compressed(&final_bytes[..]),
-            Ok(JoltInstructionKind::ADD)
-        ));
-        assert_eq!(final_bytes, JoltInstructionKind::ADD.tag().0.to_le_bytes());
     }
 }
