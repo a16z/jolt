@@ -1,5 +1,3 @@
-#[cfg(feature = "serialization")]
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use common::constants::{ALIGNMENT_FACTOR_BYTECODE, RAM_START_ADDRESS};
 use jolt_riscv::{
     CircuitFlags, Flags, JoltInstruction, JoltInstructionKind, JoltInstructionProfile,
@@ -13,12 +11,7 @@ use crate::preprocess::PreprocessingError;
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serialization",
-    derive(
-        CanonicalSerialize,
-        CanonicalDeserialize,
-        serde::Serialize,
-        serde::Deserialize
-    )
+    derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct BytecodePreprocessing {
     pub code_size: usize,
@@ -91,12 +84,7 @@ impl BytecodePreprocessing {
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serialization",
-    derive(
-        CanonicalSerialize,
-        CanonicalDeserialize,
-        serde::Serialize,
-        serde::Deserialize
-    )
+    derive(serde::Serialize, serde::Deserialize)
 )]
 struct PcSlot {
     first_pc: u32,
@@ -114,12 +102,7 @@ impl PcSlot {
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serialization",
-    derive(
-        CanonicalSerialize,
-        CanonicalDeserialize,
-        serde::Serialize,
-        serde::Deserialize
-    )
+    derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct BytecodePCMapper {
     slots: Vec<PcSlot>,

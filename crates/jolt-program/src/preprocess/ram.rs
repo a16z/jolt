@@ -1,5 +1,3 @@
-#[cfg(feature = "serialization")]
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use common::constants::{BYTES_PER_INSTRUCTION, RAM_START_ADDRESS, STACK_CANARY_SIZE};
 use common::jolt_device::{JoltDevice, MemoryLayout, MemoryLayoutError};
 use jolt_riscv::JoltInstructionRow;
@@ -10,12 +8,7 @@ use super::{public_io::PublicMemorySegment, PreprocessingError};
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serialization",
-    derive(
-        CanonicalSerialize,
-        CanonicalDeserialize,
-        serde::Serialize,
-        serde::Deserialize
-    )
+    derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct RAMPreprocessing {
     pub min_bytecode_address: u64,

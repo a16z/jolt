@@ -1,6 +1,4 @@
 #[cfg(feature = "serialization")]
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-#[cfg(feature = "serialization")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "field-inline")]
@@ -8,10 +6,7 @@ use crate::field_inline_operand_shape;
 use crate::JoltInstructionKind;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "serialization",
-    derive(CanonicalSerialize, CanonicalDeserialize, Serialize, Deserialize)
-)]
+#[cfg_attr(feature = "serialization", derive(Serialize, Deserialize))]
 pub struct NormalizedOperands {
     pub rs1: Option<u8>,
     pub rs2: Option<u8>,
@@ -20,10 +15,7 @@ pub struct NormalizedOperands {
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "serialization",
-    derive(CanonicalSerialize, CanonicalDeserialize, Serialize, Deserialize)
-)]
+#[cfg_attr(feature = "serialization", derive(Serialize, Deserialize))]
 pub struct SourceInlineKey {
     pub opcode: u8,
     pub funct3: u8,
@@ -38,10 +30,7 @@ impl SourceInlineKey {
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "serialization",
-    derive(CanonicalSerialize, CanonicalDeserialize, Serialize, Deserialize)
-)]
+#[cfg_attr(feature = "serialization", derive(Serialize, Deserialize))]
 pub struct SourceInstructionRow {
     pub address: usize,
     pub operands: NormalizedOperands,
@@ -69,10 +58,7 @@ impl SourceInstructionRow {
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "serialization",
-    derive(CanonicalSerialize, CanonicalDeserialize, Serialize, Deserialize)
-)]
+#[cfg_attr(feature = "serialization", derive(Serialize, Deserialize))]
 pub struct JoltInstructionRow {
     pub instruction_kind: JoltInstructionKind,
     pub address: usize,

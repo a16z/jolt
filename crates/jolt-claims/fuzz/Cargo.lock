@@ -504,7 +504,6 @@ dependencies = [
 name = "jolt-riscv"
 version = "0.1.0"
 dependencies = [
- "ark-serialize",
  "serde",
  "strum",
  "thiserror",

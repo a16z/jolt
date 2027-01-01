@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 default = ["std", "serialization"]
-serialization = ["dep:ark-serialize", "dep:serde", "jolt-riscv/serialization"]
+serialization = ["dep:serde", "jolt-riscv/serialization"]
 std = ["common/std"]
 parallel = ["dep:rayon"]
 image = ["dep:object"]
@@ -21,7 +21,6 @@ field-inline = ["jolt-riscv/field-inline"]
 page-aligned-trace = ["std"]
 
 [dependencies]
-ark-serialize = { workspace = true, optional = true }
 common = { workspace = true, default-features = false }
 jolt-riscv = { workspace = true, default-features = false }
 object = { workspace = true, optional = true }
