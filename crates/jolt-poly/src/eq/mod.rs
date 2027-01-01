@@ -80,7 +80,7 @@ impl<F: PolyField> MultilinearEvaluation<F> for EqPolynomial<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
     use jolt_field::{Field, Ring};
     use num_traits::{One, Zero};
     use rand_chacha::ChaCha20Rng;
@@ -91,32 +91,32 @@ mod tests {
         let mut rng = ChaCha20Rng::seed_from_u64(849);
         for bits in 0..9 {
             for kind in 0..3 {
-                let point: Vec<Fr> = (0..bits)
+                let point: Vec<Fp128> = (0..bits)
                     .map(|_| match kind {
-                        0 => Fr::zero(),
-                        1 => Fr::one(),
-                        _ => Fr::random(&mut rng),
+                        0 => Fp128::zero(),
+                        1 => Fp128::one(),
+                        _ => Fp128::random(&mut rng),
                     })
                     .collect();
-                let table: Vec<Fr> = EqPolynomial::evals(&point, None);
+                let table: Vec<Fp128> = EqPolynomial::evals(&point, None);
                 for index in 0..table.len() {
                     assert_eq!(
                         EqPolynomial::suffix_sum(&point, index),
-                        table[index..].iter().copied().sum::<Fr>()
+                        table[index..].iter().copied().sum::<Fp128>()
                     );
                 }
-                assert_eq!(EqPolynomial::suffix_sum(&point, table.len()), Fr::zero());
+                assert_eq!(EqPolynomial::suffix_sum(&point, table.len()), Fp128::zero());
             }
         }
     }
 
-    fn index_to_bits(idx: usize, n: usize) -> Vec<Fr> {
+    fn index_to_bits(idx: usize, n: usize) -> Vec<Fp128> {
         (0..n)
             .map(|i| {
                 if (idx >> (n - 1 - i)) & 1 == 1 {
-                    Fr::one()
+                    Fp128::one()
                 } else {
-                    Fr::zero()
+                    Fp128::zero()
                 }
             })
             .collect()
@@ -126,18 +126,18 @@ mod tests {
     fn sum_over_hypercube_is_one() {
         let mut rng = ChaCha20Rng::seed_from_u64(42);
         let n = 4;
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         let eq = EqPolynomial::new(point);
         let table = eq.evaluations();
-        let sum: Fr = table.iter().copied().sum();
-        assert_eq!(sum, Fr::one());
+        let sum: Fp128 = table.iter().copied().sum();
+        assert_eq!(sum, Fp128::one());
     }
 
     #[test]
     fn evaluations_matches_evaluate_pointwise() {
         let mut rng = ChaCha20Rng::seed_from_u64(7);
         let n = 5;
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         let eq = EqPolynomial::new(point);
         let table = eq.evaluations();
 
@@ -151,16 +151,16 @@ mod tests {
     fn evaluate_cross_verification_random_point() {
         let mut rng = ChaCha20Rng::seed_from_u64(302);
         let n = 6;
-        let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         let eq = EqPolynomial::new(r);
         let table = eq.evaluations();
 
-        let p: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let p: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         let direct = eq.evaluate(&p);
 
         let eq_p = EqPolynomial::new(p);
         let table_p = eq_p.evaluations();
-        let via_tables: Fr = table.iter().zip(table_p.iter()).map(|(&a, &b)| a * b).sum();
+        let via_tables: Fp128 = table.iter().zip(table_p.iter()).map(|(&a, &b)| a * b).sum();
         assert_eq!(direct, via_tables);
     }
 
@@ -172,7 +172,7 @@ mod tests {
                 let eq = EqPolynomial::new(bits.clone());
                 assert_eq!(
                     eq.evaluate(&bits),
-                    Fr::one(),
+                    Fp128::one(),
                     "eq(b, b) != 1 for n={n}, idx={idx}"
                 );
             }
@@ -202,9 +202,9 @@ mod tests {
     fn evals_parallel_matches_serial() {
         let mut rng = ChaCha20Rng::seed_from_u64(401);
         for n in [5, 10, 12] {
-            let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-            let serial = EqPolynomial::<Fr>::evals_serial(&r, None);
-            let parallel = EqPolynomial::<Fr>::evals_parallel(&r, None);
+            let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
+            let serial = EqPolynomial::<Fp128>::evals_serial(&r, None);
+            let parallel = EqPolynomial::<Fp128>::evals_parallel(&r, None);
             assert_eq!(serial, parallel, "serial vs parallel mismatch for n={n}");
         }
     }
@@ -213,13 +213,13 @@ mod tests {
     fn evals_cached_msb_prefix_consistency() {
         let mut rng = ChaCha20Rng::seed_from_u64(402);
         for n in 2..=10 {
-            let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-            let cached = EqPolynomial::<Fr>::evals_cached_msb(&r, None);
+            let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
+            let cached = EqPolynomial::<Fp128>::evals_cached_msb(&r, None);
             assert_eq!(cached.len(), n + 1);
-            assert_eq!(cached[0], vec![Fr::one()]);
+            assert_eq!(cached[0], vec![Fp128::one()]);
             for i in 0..=n {
                 assert_eq!(cached[i].len(), 1 << i);
-                let direct = EqPolynomial::<Fr>::evals_serial(&r[..i], None);
+                let direct = EqPolynomial::<Fp128>::evals_serial(&r[..i], None);
                 assert_eq!(cached[i], direct, "cached[{i}] mismatch for n={n}");
             }
         }
@@ -229,11 +229,11 @@ mod tests {
     fn mle_static_matches_instance_evaluate() {
         let mut rng = ChaCha20Rng::seed_from_u64(404);
         let n = 5;
-        let x: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-        let y: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let x: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
+        let y: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
 
         let via_instance = EqPolynomial::new(x.clone()).evaluate(&y);
-        let via_static = EqPolynomial::<Fr>::mle(&x, &y);
+        let via_static = EqPolynomial::<Fp128>::mle(&x, &y);
         assert_eq!(via_instance, via_static);
     }
 
@@ -241,10 +241,10 @@ mod tests {
     fn large_evaluations_match_boolean_indices() {
         let mut rng = ChaCha20Rng::seed_from_u64(500);
         let n = 17;
-        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let point: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         let table = EqPolynomial::new(point.clone()).evaluations();
         assert_eq!(table.len(), 1 << n);
-        assert_eq!(table.iter().copied().sum::<Fr>(), Fr::one());
+        assert_eq!(table.iter().copied().sum::<Fp128>(), Fp128::one());
 
         for (idx, &entry) in table.iter().enumerate() {
             assert_eq!(
@@ -259,11 +259,11 @@ mod tests {
     fn evals_with_scaling() {
         let mut rng = ChaCha20Rng::seed_from_u64(406);
         let n = 4;
-        let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-        let scale = Fr::from_u64(7);
+        let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
+        let scale = Fp128::from_u64(7);
 
-        let unscaled = EqPolynomial::<Fr>::evals_serial(&r, None);
-        let scaled = EqPolynomial::<Fr>::evals_serial(&r, Some(scale));
+        let unscaled = EqPolynomial::<Fp128>::evals_serial(&r, None);
+        let scaled = EqPolynomial::<Fp128>::evals_serial(&r, Some(scale));
 
         for (u, s) in unscaled.iter().zip(scaled.iter()) {
             assert_eq!(*u * scale, *s);

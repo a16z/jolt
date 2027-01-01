@@ -1,6 +1,6 @@
 use super::*;
 use crate::{BindingOrder, GruenSplitEqPolynomial, Point, PointRef, TensorEqTable, LOW_TO_HIGH};
-use jolt_field::{FpExt4, Fr, Prime32Offset99};
+use jolt_field::{FpExt4, Prime128Offset6A23801F as Fp128, Prime32Offset99};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 
@@ -91,8 +91,8 @@ fn builders<F: Field>() {
 }
 
 #[test]
-fn builders_respect_significance_fr() {
-    builders::<Fr>();
+fn builders_respect_significance_fp128() {
+    builders::<Fp128>();
 }
 
 #[test]
@@ -105,45 +105,45 @@ fn scalar_queries_follow_table_order_and_preserve_msb_aliasing() {
     use num_traits::{One, Zero};
     let mut rng = ChaCha20Rng::seed_from_u64(203);
     for n in 0..=8 {
-        let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         let le = PointRef::low_to_high(&r);
-        let table = EqPolynomial::<Fr>::evals(&le, None);
+        let table = EqPolynomial::<Fp128>::evals(&le, None);
         for i in 0..=table.len() {
             assert_eq!(
-                EqPolynomial::<Fr>::prefix_sum(&le, i),
+                EqPolynomial::<Fp128>::prefix_sum(&le, i),
                 table[..i].iter().copied().sum()
             );
             assert_eq!(
-                EqPolynomial::<Fr>::suffix_sum(&le, i),
+                EqPolynomial::<Fp128>::suffix_sum(&le, i),
                 table[i..].iter().copied().sum()
             );
             assert_eq!(
                 eq_index(&le, i as u128),
-                table.get(i).copied().unwrap_or(Fr::zero())
+                table.get(i).copied().unwrap_or(Fp128::zero())
             );
         }
-        assert_eq!(eq_index(&le, u128::MAX), Fr::zero());
+        assert_eq!(eq_index(&le, u128::MAX), Fp128::zero());
         assert_eq!(eq_index_msb(&r, (1 << n) as u128), eq_index_msb(&r, 0));
     }
-    assert_eq!(eq_index(&[Fr::one(); 128], u128::MAX), Fr::one());
-    let long = [Fr::one(); 129];
-    assert_eq!(eq_index(&long, u128::MAX), Fr::zero());
-    assert_eq!(eq_index::<Fr, _>(&[] as &[Fr], 0), Fr::one());
+    assert_eq!(eq_index(&[Fp128::one(); 128], u128::MAX), Fp128::one());
+    let long = [Fp128::one(); 129];
+    assert_eq!(eq_index(&long, u128::MAX), Fp128::zero());
+    assert_eq!(eq_index::<Fp128, _>(&[] as &[Fp128], 0), Fp128::one());
 }
 
 #[test]
 fn gruen_constructor_uses_significance_in_both_binding_orders() {
     let mut rng = ChaCha20Rng::seed_from_u64(206);
     for n in 0..=20 {
-        let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
         let reversed = r.iter().rev().copied().collect::<Vec<_>>();
         let le = Point::<LOW_TO_HIGH, _>::new(r);
         for order in [BindingOrder::LowToHigh, BindingOrder::HighToLow] {
-            let mut split = GruenSplitEqPolynomial::<Fr>::new(&le, order);
-            let mut expected = GruenSplitEqPolynomial::<Fr>::new(&reversed, order);
+            let mut split = GruenSplitEqPolynomial::<Fp128>::new(&le, order);
+            let mut expected = GruenSplitEqPolynomial::<Fp128>::new(&reversed, order);
             assert_eq!(split, expected);
             for _ in 0..n {
-                let challenge = Fr::random(&mut rng);
+                let challenge = Fp128::random(&mut rng);
                 assert!(split
                     .round_mut()
                     .map(|round| round.bind(challenge))
@@ -176,8 +176,8 @@ fn eq_value_le<F: Field>(point: &[F], index: usize) -> F {
 fn tensor_new_respects_owned_little_endian_points() {
     let mut rng = ChaCha20Rng::seed_from_u64(207);
     for n in 0..=8 {
-        let r: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
-        let reversed: Vec<Fr> = r.iter().rev().copied().collect();
+        let r: Vec<Fp128> = (0..n).map(|_| Fp128::random(&mut rng)).collect();
+        let reversed: Vec<Fp128> = r.iter().rev().copied().collect();
         let le = Point::<LOW_TO_HIGH, _>::new(r);
         let tensor = TensorEqTable::new(&le);
         assert_eq!(tensor, TensorEqTable::new(reversed.as_slice()));

@@ -2,7 +2,7 @@
     clippy::unwrap_used,
     reason = "tests assert successful budgeted construction"
 )]
-use jolt_field::{Field, FpExt4, Fr, Prime32Offset99};
+use jolt_field::{Field, FpExt4, Prime128Offset6A23801F as Fp128, Prime32Offset99};
 use jolt_poly::{eq_index, Budget, EqPolynomial, PointLike, PointRef, TensorEqTable};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -82,6 +82,6 @@ fn algebraic_contracts<F: Field>() {
 
 #[test]
 fn builders_obey_equality_and_prefix_identities_in_both_orders() {
-    algebraic_contracts::<Fr>();
+    algebraic_contracts::<Fp128>();
     algebraic_contracts::<FpExt4<Prime32Offset99>>();
 }

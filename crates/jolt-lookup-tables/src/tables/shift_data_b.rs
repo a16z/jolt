@@ -79,16 +79,16 @@ mod tests {
         prefix_suffix_test,
     };
     use crate::XLEN;
-    use jolt_field::Fr;
+    use jolt_field::Prime128Offset6A23801F as Fp128;
 
     #[test]
     fn mle_random() {
-        mle_random_test::<XLEN, Fr, ShiftDataBTable<XLEN>>();
+        mle_random_test::<XLEN, Fp128, ShiftDataBTable<XLEN>>();
     }
 
     #[test]
     fn prefix_suffix() {
-        prefix_suffix_test::<XLEN, Fr, ShiftDataBTable<XLEN>>();
+        prefix_suffix_test::<XLEN, Fp128, ShiftDataBTable<XLEN>>();
     }
 
     /// Two-round phases put boundaries inside the low six index bits,
@@ -96,11 +96,11 @@ mod tests {
     /// the phase window in the ShiftData/OffsetScale prefix/suffix pairs.
     #[test]
     fn prefix_suffix_small_phases() {
-        prefix_suffix_materialization_test::<XLEN, Fr, ShiftDataBTable<XLEN>>(2, 3);
+        prefix_suffix_materialization_test::<XLEN, Fp128, ShiftDataBTable<XLEN>>(2, 3);
     }
 
     #[test]
     fn mle_full_hypercube() {
-        mle_full_hypercube_test::<8, Fr, ShiftDataBTable<8>>();
+        mle_full_hypercube_test::<8, Fp128, ShiftDataBTable<8>>();
     }
 }

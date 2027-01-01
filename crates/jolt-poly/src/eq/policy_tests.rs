@@ -4,7 +4,7 @@ use crate::{
     AllocationCause, BindingOrder, Budget, EqPolynomial, EqTableError, GruenSplitEqPolynomial,
     PointRef, TensorEqTable,
 };
-use jolt_field::{Fr, Prime128Offset275, Ring};
+use jolt_field::{Prime128Offset275, Prime128Offset6A23801F as Fp128, Ring};
 use jolt_utils::alloc::ZeroAllocError;
 use std::error::Error;
 use std::num::NonZeroUsize;
@@ -21,7 +21,7 @@ const UNLIMITED: Budget = Budget {
 fn each_owned_allocation_can_fail_without_leaking() {
     let calls = AtomicUsize::new(0);
     for n in 0usize..=3 {
-        let point = vec![Fr::from_u64(2); n];
+        let point = vec![Fp128::from_u64(2); n];
         for kind in 0..8 {
             let allocations = match kind {
                 3 | 4 => n + 2,
@@ -37,12 +37,13 @@ fn each_owned_allocation_can_fail_without_leaking() {
                     budget: UNLIMITED,
                 };
                 let result = match kind {
-                    0 => EqPolynomial::<Fr>::evals_in(&point, None, policy).map(drop),
-                    1 => EqPolynomial::<Fr>::evals_mapped_in(&point, None, |x| x, policy).map(drop),
-                    2 => EqPolynomial::<Fr>::evals_prefix_in(&point, None, 1, policy).map(drop),
-                    3 => EqPolynomial::<Fr>::evals_cached_msb_in(&point, None, policy).map(drop),
-                    4 => EqPolynomial::<Fr>::evals_cached_lsb_in(&point, None, policy).map(drop),
-                    5 => TensorEqTable::from_point_in(&point, Fr::from_u64(1), n / 2, policy)
+                    0 => EqPolynomial::<Fp128>::evals_in(&point, None, policy).map(drop),
+                    1 => EqPolynomial::<Fp128>::evals_mapped_in(&point, None, |x| x, policy)
+                        .map(drop),
+                    2 => EqPolynomial::<Fp128>::evals_prefix_in(&point, None, 1, policy).map(drop),
+                    3 => EqPolynomial::<Fp128>::evals_cached_msb_in(&point, None, policy).map(drop),
+                    4 => EqPolynomial::<Fp128>::evals_cached_lsb_in(&point, None, policy).map(drop),
+                    5 => TensorEqTable::from_point_in(&point, Fp128::from_u64(1), n / 2, policy)
                         .map(drop),
                     6 | 7 => GruenSplitEqPolynomial::from_point_in(
                         &point,
@@ -72,19 +73,19 @@ fn each_owned_allocation_can_fail_without_leaking() {
         calls: &calls,
         fail: FailAt::Nth(NonZeroUsize::MIN),
         budget: Budget {
-            max_bytes: size_of::<Fr>(),
+            max_bytes: size_of::<Fp128>(),
         },
     };
     calls.store(0, Ordering::SeqCst);
     assert!(matches!(
-        TensorEqTable::from_point_in(&[Fr::from_u64(2); 3], Fr::from_u64(1), 0, policy),
+        TensorEqTable::from_point_in(&[Fp128::from_u64(2); 3], Fp128::from_u64(1), 0, policy),
         Err(EqTableError::OverBudget { .. })
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     assert!(matches!(
         GruenSplitEqPolynomial::from_point_in(
-            &[Fr::from_u64(2); 5],
+            &[Fp128::from_u64(2); 5],
             BindingOrder::LowToHigh,
             None,
             policy
@@ -98,15 +99,20 @@ fn each_owned_allocation_can_fail_without_leaking() {
         ..policy
     };
     for n in [usize::BITS as usize, usize::BITS as usize - 1] {
-        let point = vec![Fr::from_u64(2); n];
+        let point = vec![Fp128::from_u64(2); n];
         for result in [
-            EqPolynomial::<Fr>::evals_in(&point, None, policy).map(drop),
-            EqPolynomial::<Fr>::evals_mapped_in(&point, None, |x| x, policy).map(drop),
-            EqPolynomial::<Fr>::evals_prefix_in(&point, None, 1usize << (usize::BITS - 1), policy)
-                .map(drop),
-            EqPolynomial::<Fr>::evals_cached_msb_in(&point, None, policy).map(drop),
-            EqPolynomial::<Fr>::evals_cached_lsb_in(&point, None, policy).map(drop),
-            TensorEqTable::from_point_in(&point, Fr::from_u64(1), 0, policy).map(drop),
+            EqPolynomial::<Fp128>::evals_in(&point, None, policy).map(drop),
+            EqPolynomial::<Fp128>::evals_mapped_in(&point, None, |x| x, policy).map(drop),
+            EqPolynomial::<Fp128>::evals_prefix_in(
+                &point,
+                None,
+                1usize << (usize::BITS - 1),
+                policy,
+            )
+            .map(drop),
+            EqPolynomial::<Fp128>::evals_cached_msb_in(&point, None, policy).map(drop),
+            EqPolynomial::<Fp128>::evals_cached_lsb_in(&point, None, policy).map(drop),
+            TensorEqTable::from_point_in(&point, Fp128::from_u64(1), 0, policy).map(drop),
         ] {
             assert!(matches!(
                 result,
@@ -125,7 +131,7 @@ fn each_owned_allocation_can_fail_without_leaking() {
                 ..policy
             };
             let result = GruenSplitEqPolynomial::from_point_in(
-                &vec![Fr::from_u64(2); n],
+                &vec![Fp128::from_u64(2); n],
                 order,
                 None,
                 policy,
@@ -175,20 +181,20 @@ fn each_owned_allocation_can_fail_without_leaking() {
 
 #[test]
 fn budget_caps_each_family_in_requested_bytes() {
-    let point = [Fr::from_u64(2); 3];
-    let unit = size_of::<Fr>();
+    let point = [Fp128::from_u64(2); 3];
+    let unit = size_of::<Fp128>();
     for (elements, kind) in [(8, 0), (8, 1), (5, 2), (15, 3), (15, 4), (4, 5)] {
         for extra in [0, 1] {
             let budget = Budget {
                 max_bytes: elements * unit - extra,
             };
             let result = match kind {
-                0 => EqPolynomial::<Fr>::evals_in(&point, None, budget).map(drop),
-                1 => EqPolynomial::<Fr>::evals_mapped_in(&point, None, |x| x, budget).map(drop),
-                2 => EqPolynomial::<Fr>::evals_prefix_in(&point, None, 5, budget).map(drop),
-                3 => EqPolynomial::<Fr>::evals_cached_msb_in(&point, None, budget).map(drop),
-                4 => EqPolynomial::<Fr>::evals_cached_lsb_in(&point, None, budget).map(drop),
-                5 => TensorEqTable::from_point_in(&point, Fr::from_u64(1), 1, budget).map(drop),
+                0 => EqPolynomial::<Fp128>::evals_in(&point, None, budget).map(drop),
+                1 => EqPolynomial::<Fp128>::evals_mapped_in(&point, None, |x| x, budget).map(drop),
+                2 => EqPolynomial::<Fp128>::evals_prefix_in(&point, None, 5, budget).map(drop),
+                3 => EqPolynomial::<Fp128>::evals_cached_msb_in(&point, None, budget).map(drop),
+                4 => EqPolynomial::<Fp128>::evals_cached_lsb_in(&point, None, budget).map(drop),
+                5 => TensorEqTable::from_point_in(&point, Fp128::from_u64(1), 1, budget).map(drop),
                 _ => unreachable!(),
             };
             if extra == 0 {
@@ -201,15 +207,15 @@ fn budget_caps_each_family_in_requested_bytes() {
         }
     }
     assert!(matches!(
-        UNLIMITED.admit::<Fr>(usize::MAX, Location::caller()),
+        UNLIMITED.admit::<Fp128>(usize::MAX, Location::caller()),
         Err(EqTableError::SizeOverflow { .. })
     ));
     assert_eq!(
-        EqPolynomial::<Fr>::evals_prefix_in(&point, None, 0, Budget { max_bytes: 0 }).unwrap(),
+        EqPolynomial::<Fp128>::evals_prefix_in(&point, None, 0, Budget { max_bytes: 0 }).unwrap(),
         []
     );
     assert!(matches!(
-        EqPolynomial::<Fr>::evals_in(&[] as &[Fr], None, Budget { max_bytes: 0 }),
+        EqPolynomial::<Fp128>::evals_in(&[] as &[Fp128], None, Budget { max_bytes: 0 }),
         Err(EqTableError::OverBudget { .. })
     ));
 }
@@ -217,7 +223,7 @@ fn budget_caps_each_family_in_requested_bytes() {
 #[test]
 fn budget_preserves_allocator_error_causes() {
     FailingPolicy::fail_next_allocation();
-    let result = UNLIMITED.table::<Fr>(4, TableInit::Zero);
+    let result = UNLIMITED.table::<Fp128>(4, TableInit::Zero);
     assert!(matches!(
         result,
         Err(EqTableError::AllocationFailed {
@@ -226,7 +232,7 @@ fn budget_preserves_allocator_error_causes() {
         })
     ));
     FailingPolicy::fail_next_allocation();
-    let result = UNLIMITED.table(4, TableInit::Repeat(Fr::from_u64(1)));
+    let result = UNLIMITED.table(4, TableInit::Repeat(Fp128::from_u64(1)));
     assert!(matches!(
         result,
         Err(EqTableError::AllocationFailed {
@@ -235,7 +241,7 @@ fn budget_preserves_allocator_error_causes() {
         })
     ));
     FailingPolicy::fail_next_allocation();
-    let result = UNLIMITED.storage::<Vec<Fr>>(4);
+    let result = UNLIMITED.storage::<Vec<Fp128>>(4);
     assert!(matches!(
         result,
         Err(EqTableError::AllocationFailed {
@@ -245,15 +251,15 @@ fn budget_preserves_allocator_error_causes() {
     ));
 
     assert!(matches!(
-        UNLIMITED.table::<Fr>(usize::MAX, TableInit::Zero),
+        UNLIMITED.table::<Fp128>(usize::MAX, TableInit::Zero),
         Err(EqTableError::AllocationFailed {
             elements: usize::MAX,
             cause: AllocationCause::Zero(ZeroAllocError::CapacityOverflow)
         })
     ));
     for result in [
-        UNLIMITED.storage::<Fr>(usize::MAX),
-        UNLIMITED.table(usize::MAX, TableInit::Repeat(Fr::from_u64(1))),
+        UNLIMITED.storage::<Fp128>(usize::MAX),
+        UNLIMITED.table(usize::MAX, TableInit::Repeat(Fp128::from_u64(1))),
     ] {
         match result {
             Err(EqTableError::AllocationFailed {
@@ -267,29 +273,29 @@ fn budget_preserves_allocator_error_causes() {
 
 #[test]
 fn argument_errors_are_typed() {
-    let point = [Fr::from_u64(2)];
+    let point = [Fp128::from_u64(2)];
     assert!(matches!(
-        EqPolynomial::<Fr>::evals_prefix_in(&point, None, 3, UNLIMITED),
+        EqPolynomial::<Fp128>::evals_prefix_in(&point, None, 3, UNLIMITED),
         Err(EqTableError::LengthMismatch {
             expected: 2,
             got: 3
         })
     ));
     assert!(matches!(
-        EqPolynomial::<Fr>::prefix_sum_in(&point, 3, UNLIMITED),
+        EqPolynomial::<Fp128>::prefix_sum_in(&point, 3, UNLIMITED),
         Err(EqTableError::LengthMismatch {
             expected: 2,
             got: 3
         })
     ));
     assert!(matches!(
-        TensorEqTable::from_point_in(&point, Fr::from_u64(1), 2, UNLIMITED),
+        TensorEqTable::from_point_in(&point, Fp128::from_u64(1), 2, UNLIMITED),
         Err(EqTableError::InvalidSplit {
             outer_vars: 2,
             num_vars: 1
         })
     ));
-    let table = TensorEqTable::from_point_in(&point, Fr::from_u64(1), 0, UNLIMITED).unwrap();
+    let table = TensorEqTable::from_point_in(&point, Fp128::from_u64(1), 0, UNLIMITED).unwrap();
     assert!(matches!(
         table.evaluate_index_in(2, UNLIMITED),
         Err(EqTableError::IndexOutOfRange { index: 2, len: 2 })
@@ -301,15 +307,15 @@ fn admission_reports_the_external_caller() {
     #[track_caller]
     fn check_locations() {
         let expected = Location::caller();
-        let point = [Fr::from_u64(2)];
+        let point = [Fp128::from_u64(2)];
         let budget = Budget { max_bytes: 0 };
         for error in [
-            EqPolynomial::<Fr>::evals_in(&point, None, budget).unwrap_err(),
-            EqPolynomial::<Fr>::evals_mapped_in(&point, None, |x| x, budget).unwrap_err(),
-            EqPolynomial::<Fr>::evals_prefix_in(&point, None, 1, budget).unwrap_err(),
-            EqPolynomial::<Fr>::evals_cached_msb_in(&point, None, budget).unwrap_err(),
-            EqPolynomial::<Fr>::evals_cached_lsb_in(&point, None, budget).unwrap_err(),
-            TensorEqTable::from_point_in(&point, Fr::from_u64(1), 0, budget).unwrap_err(),
+            EqPolynomial::<Fp128>::evals_in(&point, None, budget).unwrap_err(),
+            EqPolynomial::<Fp128>::evals_mapped_in(&point, None, |x| x, budget).unwrap_err(),
+            EqPolynomial::<Fp128>::evals_prefix_in(&point, None, 1, budget).unwrap_err(),
+            EqPolynomial::<Fp128>::evals_cached_msb_in(&point, None, budget).unwrap_err(),
+            EqPolynomial::<Fp128>::evals_cached_lsb_in(&point, None, budget).unwrap_err(),
+            TensorEqTable::from_point_in(&point, Fp128::from_u64(1), 0, budget).unwrap_err(),
         ] {
             let EqTableError::OverBudget { at, .. } = error else {
                 panic!("wrong error")
@@ -322,14 +328,14 @@ fn admission_reports_the_external_caller() {
 
 #[test]
 fn allocation_errors_chain_the_allocator_error_once() {
-    let reserve = UNLIMITED.storage::<Fr>(usize::MAX).unwrap_err();
+    let reserve = UNLIMITED.storage::<Fp128>(usize::MAX).unwrap_err();
     let zero = UNLIMITED
-        .table::<Fr>(usize::MAX, TableInit::Zero)
+        .table::<Fp128>(usize::MAX, TableInit::Zero)
         .unwrap_err();
     for (error, allocator_error) in [
         (
             &reserve as &dyn Error,
-            Vec::<Fr>::new()
+            Vec::<Fp128>::new()
                 .try_reserve_exact(usize::MAX)
                 .unwrap_err()
                 .to_string(),
@@ -345,16 +351,19 @@ fn allocation_errors_chain_the_allocator_error_once() {
 
 #[test]
 fn over_budget_states_the_request_and_the_budget() {
-    let error =
-        EqPolynomial::<Fr>::evals_in(&[Fr::from_u64(2); 20], None, Budget { max_bytes: 1 << 20 })
-            .unwrap_err();
+    let error = EqPolynomial::<Fp128>::evals_in(
+        &[Fp128::from_u64(2); 20],
+        None,
+        Budget { max_bytes: 1 << 20 },
+    )
+    .unwrap_err();
     let EqTableError::OverBudget { at, .. } = error else {
         panic!("expected OverBudget, got {error:?}")
     };
     assert_eq!(
         error.to_string(),
         format!(
-            "eq table of 1048576 entries needs 33554432 bytes, over the 1048576-byte budget (requested at {at})"
+            "eq table of 1048576 entries needs 16777216 bytes, over the 1048576-byte budget (requested at {at})"
         )
     );
 }
@@ -379,11 +388,11 @@ fn global_panic(build: impl FnOnce() + UnwindSafe) -> (String, String) {
 
 #[test]
 fn global_panics_with_the_typed_error() {
-    let empty: &[Fr] = &[];
+    let empty: &[Fp128] = &[];
     let cases: [(Box<dyn FnOnce() + UnwindSafe>, EqTableError); 6] = [
         (
             Box::new(|| {
-                let _ = EqPolynomial::<Fr>::prefix_sum(empty, 2);
+                let _ = EqPolynomial::<Fp128>::prefix_sum(empty, 2);
             }),
             EqTableError::LengthMismatch {
                 expected: 1,
@@ -392,7 +401,7 @@ fn global_panics_with_the_typed_error() {
         ),
         (
             Box::new(|| {
-                let _ = EqPolynomial::<Fr>::evals_prefix(empty, None, 2);
+                let _ = EqPolynomial::<Fp128>::evals_prefix(empty, None, 2);
             }),
             EqTableError::LengthMismatch {
                 expected: 1,
@@ -401,7 +410,11 @@ fn global_panics_with_the_typed_error() {
         ),
         (
             Box::new(|| {
-                let _ = TensorEqTable::<Fr>::new_with_scaling_and_split(empty, Fr::from_u64(1), 1);
+                let _ = TensorEqTable::<Fp128>::new_with_scaling_and_split(
+                    empty,
+                    Fp128::from_u64(1),
+                    1,
+                );
             }),
             EqTableError::InvalidSplit {
                 outer_vars: 1,
@@ -410,15 +423,19 @@ fn global_panics_with_the_typed_error() {
         ),
         (
             Box::new(|| {
-                let table =
-                    TensorEqTable::<Fr>::new_with_scaling_and_split(empty, Fr::from_u64(1), 0);
+                let table = TensorEqTable::<Fp128>::new_with_scaling_and_split(
+                    empty,
+                    Fp128::from_u64(1),
+                    0,
+                );
                 let _ = table.evaluate_index(1);
             }),
             EqTableError::IndexOutOfRange { index: 1, len: 1 },
         ),
         (
             Box::new(|| {
-                let _ = EqPolynomial::<Fr>::evals(&[Fr::from_u64(2); usize::BITS as usize], None);
+                let _ =
+                    EqPolynomial::<Fp128>::evals(&[Fp128::from_u64(2); usize::BITS as usize], None);
             }),
             EqTableError::DimensionOverflow {
                 num_vars: usize::BITS as usize,
@@ -426,12 +443,14 @@ fn global_panics_with_the_typed_error() {
         ),
         (
             Box::new(|| {
-                let _ =
-                    EqPolynomial::<Fr>::evals(&[Fr::from_u64(2); usize::BITS as usize - 5], None);
+                let _ = EqPolynomial::<Fp128>::evals(
+                    &[Fp128::from_u64(2); usize::BITS as usize - 4],
+                    None,
+                );
             }),
             EqTableError::SizeOverflow {
-                elements: 1 << (usize::BITS - 5),
-                element_size: size_of::<Fr>(),
+                elements: 1 << (usize::BITS - 4),
+                element_size: size_of::<Fp128>(),
             },
         ),
     ];
@@ -456,38 +475,42 @@ fn gruen_budget_is_per_cache_and_reports_the_constructor_caller() {
     }
 
     for (n, elements) in [(0, 1), (1, 1), (2, 3), (3, 3), (4, 7), (5, 7), (6, 15)] {
-        let point: Vec<Fr> = (0..n).map(|i| Fr::from_u64(3 + i as u64)).collect();
+        let point: Vec<Fp128> = (0..n).map(|i| Fp128::from_u64(3 + i as u64)).collect();
         for order in [BindingOrder::LowToHigh, BindingOrder::HighToLow] {
             let budget = Budget {
-                max_bytes: elements * size_of::<Fr>(),
+                max_bytes: elements * size_of::<Fp128>(),
             };
-            let mut state =
-                GruenSplitEqPolynomial::from_point_in(&point, order, Some(Fr::from_u64(7)), budget)
-                    .unwrap();
+            let mut state = GruenSplitEqPolynomial::from_point_in(
+                &point,
+                order,
+                Some(Fp128::from_u64(7)),
+                budget,
+            )
+            .unwrap();
             assert_eq!(
                 state.merge().evaluations(),
-                EqPolynomial::<Fr>::evals(&point, Some(Fr::from_u64(7)))
+                EqPolynomial::<Fp128>::evals(&point, Some(Fp128::from_u64(7)))
             );
             for _ in 0..n {
-                state.round_mut().unwrap().bind(Fr::from_u64(1));
+                state.round_mut().unwrap().bind(Fp128::from_u64(1));
             }
             assert_eq!(
                 state.current_scalar(),
                 point
                     .iter()
-                    .fold(Fr::from_u64(7), |acc, &coordinate| acc * coordinate)
+                    .fold(Fp128::from_u64(7), |acc, &coordinate| acc * coordinate)
             );
             let low_point = PointRef::low_to_high(&point);
             let low_state = GruenSplitEqPolynomial::from_point_in(
                 &low_point,
                 order,
-                Some(Fr::from_u64(7)),
+                Some(Fp128::from_u64(7)),
                 budget,
             )
             .unwrap();
             assert_eq!(
                 low_state.merge().evaluations(),
-                EqPolynomial::<Fr>::evals(&low_point, Some(Fr::from_u64(7)))
+                EqPolynomial::<Fp128>::evals(&low_point, Some(Fp128::from_u64(7)))
             );
             let budget = Budget {
                 max_bytes: budget.max_bytes - 1,
@@ -495,7 +518,7 @@ fn gruen_budget_is_per_cache_and_reports_the_constructor_caller() {
             let (line, result) = construct_at_caller!(&point, order, budget);
             assert!(
                 matches!(result, Err(EqTableError::OverBudget { elements: admitted, bytes, max_bytes, at })
-                if admitted == elements && bytes == elements * size_of::<Fr>() && max_bytes + 1 == bytes && at.line() == line && at.file() == file!())
+                if admitted == elements && bytes == elements * size_of::<Fp128>() && max_bytes + 1 == bytes && at.line() == line && at.file() == file!())
             );
         }
     }

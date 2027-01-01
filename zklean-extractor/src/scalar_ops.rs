@@ -1,22 +1,18 @@
-//! Scalar arithmetic operations for BN254 field elements.
+//! Scalar arithmetic operations for Fp128 (`Prime128Offset6A23801F`) field elements.
 //!
-//! This module provides modular arithmetic for 256-bit scalars represented as `[u64; 4]`.
+//! This module provides modular arithmetic for scalars stored as `[u64; 4]`.
 //! These functions are used for constant folding during code generation.
 //!
-//! All operations are performed modulo the BN254 scalar field modulus:
-//! p = 21888242871839275222246405745257275088548364400416034343698204186575808495617
+//! All operations are performed modulo the `Prime128Offset6A23801F` modulus:
+//! p = 2^128 - 0x6a23801f = 340282366920938463463374607429987500001
 
+use jolt_field::{CanonicalEncoding, Prime128Offset6A23801F};
 use num_bigint::BigUint;
 
 use crate::mle_ast::Scalar;
 
-/// BN254 scalar field modulus: 21888242871839275222246405745257275088548364400416034343698204186575808495617
-pub const BN254_MODULUS: [u64; 4] = [
-    0x43E1F593F0000001,
-    0x2833E84879B97091,
-    0xB85045B68181585D,
-    0x30644E72E131A029,
-];
+/// `Prime128Offset6A23801F` modulus: `2^128 - 0x6a23801f`.
+pub const FP128_MODULUS: Scalar = Prime128Offset6A23801F::CHALLENGE_SET_LIMBS;
 
 pub const SCALAR_ZERO: Scalar = [0, 0, 0, 0];
 
@@ -29,9 +25,9 @@ pub fn scalar_to_decimal_string(limbs: &Scalar) -> String {
     scalar_to_biguint(limbs).to_string()
 }
 
-/// Add two 256-bit numbers with modular reduction.
+/// Add two scalars with modular reduction.
 ///
-/// Computes (a + b) mod p where p is the BN254 scalar field modulus.
+/// Computes `(a + b) mod p` where `p` is `FP128_MODULUS`.
 pub fn scalar_add_mod(a: Scalar, b: Scalar) -> Scalar {
     let mut result = [0u64; 4];
     let mut carry = 0u128;
@@ -42,16 +38,16 @@ pub fn scalar_add_mod(a: Scalar, b: Scalar) -> Scalar {
         carry = sum >> 64;
     }
 
-    if carry > 0 || scalar_ge(&result, &BN254_MODULUS) {
-        scalar_sub_assuming_ge(&result, &BN254_MODULUS)
+    if carry > 0 || scalar_ge(&result, &FP128_MODULUS) {
+        scalar_sub_assuming_ge(&result, &FP128_MODULUS)
     } else {
         result
     }
 }
 
-/// Subtract two 256-bit numbers with modular reduction.
+/// Subtract two scalars with modular reduction.
 ///
-/// Computes (a - b) mod p where p is the BN254 scalar field modulus.
+/// Computes `(a - b) mod p` where `p` is `FP128_MODULUS`.
 pub fn scalar_sub_mod(a: Scalar, b: Scalar) -> Scalar {
     let neg_b = scalar_neg_mod(b);
     scalar_add_mod(a, neg_b)
@@ -62,18 +58,15 @@ pub fn scalar_neg_mod(a: Scalar) -> Scalar {
     if a == SCALAR_ZERO {
         return SCALAR_ZERO;
     }
-    scalar_sub_assuming_ge(&BN254_MODULUS, &a)
+    scalar_sub_assuming_ge(&FP128_MODULUS, &a)
 }
 
-/// Multiply two 256-bit numbers with modular reduction.
+/// Multiply two scalars with modular reduction.
 ///
-/// Computes (a * b) mod p where p is the BN254 scalar field modulus.
-///
-/// Note: This uses BigUint for simplicity. For performance-critical code,
-/// Montgomery multiplication would be more efficient.
+/// Computes `(a * b) mod p` where `p` is `FP128_MODULUS`.
 pub fn scalar_mul_mod(a: Scalar, b: Scalar) -> Scalar {
     let result =
-        (scalar_to_biguint(&a) * scalar_to_biguint(&b)) % scalar_to_biguint(&BN254_MODULUS);
+        (scalar_to_biguint(&a) * scalar_to_biguint(&b)) % scalar_to_biguint(&FP128_MODULUS);
     biguint_to_scalar(result)
 }
 
@@ -154,7 +147,7 @@ mod tests {
     fn test_scalar_neg() {
         let a = [1, 0, 0, 0];
         let neg_a = scalar_neg_mod(a);
-        let expected = scalar_sub_assuming_ge(&BN254_MODULUS, &a);
+        let expected = scalar_sub_assuming_ge(&FP128_MODULUS, &a);
         assert_eq!(neg_a, expected);
 
         let sum = scalar_add_mod(a, neg_a);
@@ -174,7 +167,7 @@ mod tests {
         assert_eq!(result, [2, 0, 0, 0]);
 
         let result = scalar_sub_mod(SCALAR_ZERO, SCALAR_ONE);
-        let expected = scalar_sub_assuming_ge(&BN254_MODULUS, &SCALAR_ONE);
+        let expected = scalar_sub_assuming_ge(&FP128_MODULUS, &SCALAR_ONE);
         assert_eq!(result, expected);
     }
 
@@ -191,7 +184,7 @@ mod tests {
 
     #[test]
     fn test_add_overflow_reduces_mod_p() {
-        let p_minus_1 = scalar_sub_assuming_ge(&BN254_MODULUS, &SCALAR_ONE);
+        let p_minus_1 = scalar_sub_assuming_ge(&FP128_MODULUS, &SCALAR_ONE);
         let result = scalar_add_mod(p_minus_1, SCALAR_ONE);
         assert_eq!(result, SCALAR_ZERO);
 
@@ -201,31 +194,25 @@ mod tests {
 
     #[test]
     fn test_mul_large_values() {
-        let p_minus_1 = scalar_sub_assuming_ge(&BN254_MODULUS, &SCALAR_ONE);
+        let p_minus_1 = scalar_sub_assuming_ge(&FP128_MODULUS, &SCALAR_ONE);
         let result = scalar_mul_mod(p_minus_1, p_minus_1);
         assert_eq!(result, SCALAR_ONE);
 
         let result = scalar_mul_mod([2, 0, 0, 0], p_minus_1);
-        let expected = scalar_sub_assuming_ge(&BN254_MODULUS, &[2, 0, 0, 0]);
+        let expected = scalar_sub_assuming_ge(&FP128_MODULUS, &[2, 0, 0, 0]);
         assert_eq!(result, expected);
     }
 
     #[test]
     fn test_modulus_decimal_string() {
-        let p_str = scalar_to_decimal_string(&BN254_MODULUS);
-        assert_eq!(
-            p_str,
-            "21888242871839275222246405745257275088548364400416034343698204186575808495617"
-        );
+        let p_str = scalar_to_decimal_string(&FP128_MODULUS);
+        assert_eq!(p_str, "340282366920938463463374607429987500001");
     }
 
     #[test]
     fn test_large_value_decimal_string() {
-        let p_minus_1 = scalar_sub_assuming_ge(&BN254_MODULUS, &SCALAR_ONE);
+        let p_minus_1 = scalar_sub_assuming_ge(&FP128_MODULUS, &SCALAR_ONE);
         let s = scalar_to_decimal_string(&p_minus_1);
-        assert_eq!(
-            s,
-            "21888242871839275222246405745257275088548364400416034343698204186575808495616"
-        );
+        assert_eq!(s, "340282366920938463463374607429987500000");
     }
 }

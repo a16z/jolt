@@ -98,13 +98,13 @@ unsafe fn raw_zeroed<T: Zero>(len: usize) -> Result<Vec<T>, ZeroAllocError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Prime128Offset6A23801F as Fp128, Ring};
 
     #[test]
     fn zero_vec_field_elements() {
-        let table: Vec<Fr> = unsafe_allocate_zero_vec(1 << 10);
-        assert_eq!(table, vec![Fr::from_u64(0); 1 << 10]);
-        assert_eq!(unsafe_allocate_zero_vec::<Fr>(0), [] as [Fr; 0]);
+        let table: Vec<Fp128> = unsafe_allocate_zero_vec(1 << 10);
+        assert_eq!(table, vec![Fp128::from_u64(0); 1 << 10]);
+        assert_eq!(unsafe_allocate_zero_vec::<Fp128>(0), [] as [Fp128; 0]);
     }
 
     #[test]
