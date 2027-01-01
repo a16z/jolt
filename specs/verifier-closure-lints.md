@@ -21,12 +21,15 @@
 > `jolt-akita`. CI checks its normal dependency graph with and without default
 > features to keep prover code and entropy out of the verifier crate.
 
-> **Addendum (2027-01-01):** Counted from crate-root attributes, the closure is now
-> **21 crates**, and **16** of them carry `#![forbid(unsafe_code)]`. Since 2026-10-06,
-> #2279 renamed `jolt-field` to `jolt-algebra`, #2400 split `jolt-claim-expr` out of
-> `jolt-claims`, #2570 split `jolt-akita-verifier` out of `jolt-akita`, and #2677 removed
-> `jolt-hyperkzg`. `jolt-field` is now a re-export shim of `jolt-algebra` that carries only
-> `#![forbid(unsafe_code)]` and is not counted. The 21 crates are `common`, `jolt-akita`,
+> **Addendum (2027-01-01):** Counted from crate-root attributes, **21 crates** carry the
+> closure's crate-root lints, and **16** of them carry `#![forbid(unsafe_code)]`. Since
+> 2026-10-06, #2279 renamed `jolt-field` to `jolt-algebra`, #2400 split `jolt-claim-expr`
+> out of `jolt-claims`, #2570 split `jolt-akita-verifier` out of `jolt-akita`, and #2677
+> removed `jolt-hyperkzg`. `jolt-field` is now a re-export shim of `jolt-algebra` that
+> carries only `#![forbid(unsafe_code)]` and is not counted. `jolt-utils` (a normal
+> dependency of `jolt-algebra`, `jolt-claims`, and `jolt-poly`) and `jolt-platform` (a
+> normal dependency of `jolt-akita-verifier`) contain unsafe code, carry none of these
+> lints, and are not counted. The 21 crates are `common`, `jolt-akita`,
 > `jolt-akita-verifier`, `jolt-algebra`, `jolt-claim-expr`, `jolt-claims`,
 > `jolt-claims-derive`, `jolt-crypto`, `jolt-dory`, `jolt-lookup-tables`, `jolt-openings`,
 > `jolt-poly`, `jolt-program`, `jolt-r1cs`, `jolt-riscv`, `jolt-spartan-verifier`,
