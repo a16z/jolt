@@ -10,6 +10,7 @@ mod support;
 use support::fs_mutations::cancel_dory_final_opening_commitments;
 #[cfg(not(feature = "zk"))]
 use support::fs_mutations::equivocate_stage1_clear;
+#[cfg(any(not(feature = "akita"), not(feature = "zk")))]
 use support::fs_transcript::{record_challenges, replay_challenges, AuditTranscript};
 
 #[cfg(all(not(feature = "akita"), not(feature = "zk")))]
@@ -287,7 +288,7 @@ fn dory_zk_final_opening_batch_requires_commitment_binding() {
     );
 }
 
-#[cfg(feature = "akita")]
+#[cfg(all(feature = "akita", not(feature = "zk")))]
 #[test]
 fn akita_clear_preprocessing_digest_requires_fiat_shamir_binding() {
     use jolt_akita::{AkitaField, AkitaScheme};
@@ -343,7 +344,7 @@ fn akita_clear_preprocessing_digest_requires_fiat_shamir_binding() {
     );
 }
 
-#[cfg(feature = "akita")]
+#[cfg(all(feature = "akita", not(feature = "zk")))]
 #[test]
 fn akita_clear_stage1_sumcheck_requires_fiat_shamir_challenges() {
     use jolt_akita::{AkitaField, AkitaScheme};
@@ -398,4 +399,44 @@ fn akita_clear_stage1_sumcheck_requires_fiat_shamir_challenges() {
         tape.first_value_divergence(&mutated_tape).is_some(),
         "stage-1 equivocation did not alter a production challenge"
     );
+}
+
+#[cfg(all(feature = "akita", feature = "zk", not(feature = "field-inline")))]
+#[test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture construction and verification must succeed"
+)]
+fn akita_zk_binds_public_inputs_before_stage_one() {
+    use jolt_akita::{AkitaField, AkitaVerifierTranscript};
+    use jolt_prover::akita::zk::AkitaZkOpening;
+    use jolt_transcript::{FieldTranscript, VerifierInit};
+    use jolt_verifier::{stages::zk::akita_zk::AkitaZkContext, JOLT_SESSION};
+    use jolt_zk::masking::MaskedGroupOpening;
+    use support::akita_fixtures::whiteout::Guest;
+
+    let case = Guest::Muldiv.prove();
+    case.verify(&case.public_io).expect("valid Whiteout proof");
+    let challenge = |io| -> AkitaField {
+        let context = AkitaZkContext::new(&case.preprocessing, &case.proof.statement, io, None)
+            .expect("valid statement");
+        let shape = case
+            .verifier
+            .prepare_shape(&context.groups.shape())
+            .expect("opening shape");
+        let mut transcript =
+            AkitaVerifierTranscript::init(&JOLT_SESSION, &context.statement(), &case.proof.narg);
+        context.absorb_commitments(&mut transcript);
+        let _pads =
+            AkitaZkOpening::receive_pads(&shape, case.schedule.layout.clone(), &mut transcript)
+                .expect("pad commitment");
+        transcript
+            .challenge()
+            .expect("challenge after pad commitment")
+    };
+    let original = challenge(&case.public_io);
+    let mut changed = case.public_io.clone();
+    changed.inputs[0] ^= 1;
+    assert_ne!(original, challenge(&changed));
+    assert!(case.verify(&changed).is_err());
 }

@@ -8,9 +8,9 @@ This quickstart uses Dory, the default backend. The generated SDK project
 currently supports Dory; to run Akita from a Jolt checkout, see the
 [profiling commands](./profiling/zkvm_profiling.md).
 
-Dory supports optional zero-knowledge proofs through the `zk` feature and
-BlindFold. Jolt's Akita integration currently supports non-zero-knowledge
-proofs only; the `akita` and `zk` features are mutually exclusive.
+The `zk` feature selects BlindFold with Dory. In `jolt-prover` and
+`jolt-verifier`, enabling both `akita` and `zk` selects
+[Whiteout](../how/akita.md) for Akita.
 
 Dory runs over BN254 by default. The `bls12-381` feature of `jolt-sdk` runs
 it over BLS12-381 instead, with or without `zk`. It cannot be combined with

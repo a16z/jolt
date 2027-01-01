@@ -10,6 +10,7 @@ on:
       - "crates/*/Cargo.toml"
       - "crates/*/src/**"
       - "crates/jolt-verifier/tests/**"
+      - "crates/jolt-prover/tests/**"
       - "crates/jolt-verifier-derive/**"
       - "scripts/ci/fs-soundness.sh"
       - ".github/workflows/fs-soundness.yml"
@@ -22,6 +23,7 @@ on:
       - "crates/*/Cargo.toml"
       - "crates/*/src/**"
       - "crates/jolt-verifier/tests/**"
+      - "crates/jolt-prover/tests/**"
       - "crates/jolt-verifier-derive/**"
       - "scripts/ci/fs-soundness.sh"
       - ".github/workflows/fs-soundness.yml"
@@ -63,15 +65,8 @@ jobs:
           --test fs_obligations
           --features fs-audit
           --cargo-quiet
-      - name: Probe Akita ZK support
-        shell: bash
-        run: |
-          set -euo pipefail
-          if cargo check -p jolt-verifier --lib --features akita,fs-audit,zk 2>akita-zk.log; then
-            echo "Akita+ZK now builds; add it to the Fiat-Shamir fixture matrix."
-            exit 1
-          fi
-          grep -q "features are mutually exclusive" akita-zk.log
+      - name: Check Akita ZK builds with the Fiat-Shamir audit
+        run: cargo check -p jolt-verifier --lib --features akita,fs-audit,zk
 
   fs-attacks-smoke:
     name: FS attacks (${{ matrix.instance }})
@@ -86,6 +81,8 @@ jobs:
             features: fs-audit,prover-fixtures,zk
           - instance: akita-clear
             features: akita,fs-audit,prover-fixtures
+          - instance: akita-zk
+            features: akita,zk,fs-audit,prover-fixtures
           - instance: akita-field-inline-committed
             features: akita,field-inline,fs-audit,prover-fixtures
     steps:
@@ -124,4 +121,38 @@ jobs:
           -p jolt-verifier
           --test fs_attacks
           --features ${{ matrix.features }}
+          --cargo-quiet
+      - name: Check Whiteout retries and protocol selection
+        if: matrix.instance == 'akita-zk'
+        run: >
+          cargo nextest run --cargo-profile ci -p jolt-prover -p jolt-verifier
+          --features akita,zk --lib --cargo-quiet
+          -E 'test(fresh_coin_runs_retry_only_exhaustion) | test(protocol_wire_format_is_explicit)
+          | test(statement_binds_each_field_the_verifier_reads)
+          | test(masked_openings_reject_duplicate_ids_and_aliases)
+          | test(akita_zk_admits_preprocessing_without_blindfold_generators)'
+      - name: Run Whiteout proofs with direct completion
+        if: matrix.instance == 'akita-zk'
+        run: >
+          cargo nextest run --cargo-profile ci -p jolt-prover
+          --features akita,zk,prover-fixtures --test akita_zk_e2e --test akita_e2e --test e2e_matrix
+          --test-threads 1 --cargo-quiet
+      - name: Verify Whiteout fixtures and entry admission
+        if: matrix.instance == 'akita-zk'
+        run: >
+          cargo nextest run --cargo-profile ci -p jolt-verifier
+          --features akita,zk,prover-fixtures --test completeness --test soundness
+          --test-threads 1 --cargo-quiet
+      - name: Check the Whiteout profiling diagnostic
+        if: matrix.instance == 'akita-zk'
+        run: >
+          cargo nextest run --cargo-profile ci -p jolt-prover
+          --features akita,zk,profiling --test profiling_smoke
+          -E 'test(whiteout_profile_exits_with_clear_build_instructions)' --cargo-quiet
+      - name: Check Whiteout field-inline layout and schedule caching
+        if: matrix.instance == 'akita-zk'
+        run: >
+          cargo nextest run --cargo-profile ci -p jolt-verifier
+          --features akita,zk,field-inline --lib
+          -E 'test(akita_zk_pad_schedule_cache_misses_on_statement_changes)'
           --cargo-quiet

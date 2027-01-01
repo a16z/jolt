@@ -141,11 +141,17 @@ fn streamed_ring_switch_reaches_every_backend_and_survives_a_larger_domain() {
     assert_eq!(limit(streamed.dense_backend().expect("dense backend").1), 0);
     let (one_hot, backend) = streamed.one_hot_backend().expect("one-hot backend");
     assert_eq!(limit(backend), 0);
+    let old_len = one_hot.expanded.descriptor().num_field_elements;
+    let new_len = (old_len + 1)
+        .checked_next_power_of_two()
+        .expect("small fixture domain");
     let grown = streamed
         .clone()
-        .with_setup_domain(2 * one_hot.expanded.descriptor().num_field_elements)
+        .with_setup_domain(new_len)
         .expect("larger domain");
-    assert_eq!(limit(grown.one_hot_backend().expect("grown backend").1), 0);
+    let (grown_key, grown_backend) = grown.one_hot_backend().expect("grown backend");
+    assert_eq!(grown_key.expanded.descriptor().num_field_elements, new_len);
+    assert_eq!(limit(grown_backend), 0);
 
     // A full-width group that commits on the one-hot backend keeps doing so.
     let shared = full_width_setup(AkitaSetupParams::one_hot_only_grouped(

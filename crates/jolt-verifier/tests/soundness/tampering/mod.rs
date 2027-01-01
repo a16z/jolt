@@ -17,6 +17,7 @@
 #[cfg(all(
     feature = "prover-fixtures",
     feature = "akita",
+    not(feature = "zk"),
     not(feature = "field-inline")
 ))]
 pub mod akita;

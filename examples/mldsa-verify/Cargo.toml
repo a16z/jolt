@@ -14,6 +14,7 @@ ml-dsa = "0.1.2"
 
 [dev-dependencies]
 hex.workspace = true
+mldsa-verifier = { path = "verifier" }
 rand = { workspace = true, features = ["std", "std_rng"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["std"] }

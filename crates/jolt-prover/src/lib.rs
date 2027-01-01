@@ -19,10 +19,9 @@
 //!   `OneHotTrace` commitment group, the fused-increment relation changes,
 //!   and one native grouped opening (`akita::prove`).
 //!
-//! Like `jolt-verifier`, one compiled prover proves exactly one protocol:
-//! the `akita` feature swaps the shared wire types to the Akita envelope,
-//! so exactly one of the two path modules compiles into any given build,
-//! and the `zk` feature swaps the shared recorders to the committed flavor.
+//! The `akita` feature selects the lattice backend. With `akita,zk`, the
+//! crate exports `akita::zk::prove` as `prove`. Its Whiteout proofs require
+//! `akita::zk::verify_akita_zk`. The explicit `akita::prove` API stays clear.
 //! The `dory` path takes its curve as a type parameter; `dory::Curve` says
 //! what the `bls12-381` feature selects.
 //!
@@ -31,12 +30,6 @@
 //! [`driver`]: StageProver
 //! [`error`]: ProverError
 //! [`recorder`]: ProofMode
-
-// The Akita protocol is transparent-only: its native openings have no
-// hiding mode and the BlindFold tail has no Akita plumbing (the same
-// exclusion enforced by the public prover configuration).
-#[cfg(all(feature = "akita", feature = "zk"))]
-compile_error!("the `akita` and `zk` features are mutually exclusive");
 
 // BLS12-381 replaces only the Dory curve. Akita proves over its own lattice
 // field, and the tracer fixes the field-inline unit's modulus to BN254's
@@ -48,7 +41,7 @@ compile_error!("the `bls12-381` and `field-inline` features are mutually exclusi
 
 #[cfg(feature = "akita")]
 pub mod akita;
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "akita")))]
 mod blindfold;
 mod boundary;
 mod config;
@@ -63,8 +56,10 @@ pub mod profile;
 mod recorder;
 pub mod stages;
 
-#[cfg(feature = "akita")]
+#[cfg(all(feature = "akita", not(feature = "zk")))]
 pub use akita::prove;
+#[cfg(all(feature = "akita", feature = "zk"))]
+pub use akita::zk::prove;
 pub use config::{CommittedProgramCandidates, ProverConfig};
 #[cfg(not(feature = "akita"))]
 pub use dory::prove;
