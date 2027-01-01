@@ -852,17 +852,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ark-bls12-381"
-version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
-dependencies = [
- "ark-ec",
- "ark-ff 0.5.0",
- "ark-serialize 0.5.0",
- "ark-std 0.5.0",
-]
-
-[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
@@ -2348,7 +2337,6 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5000015c337323c27819f7aabe6683850d6c0d2465340a142500924577e04fb2"
 dependencies = [
- "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff 0.5.0",
@@ -3480,7 +3468,6 @@ name = "jolt-algebra"
 version = "0.1.0"
 dependencies = [
  "allocative 0.4.0",
- "ark-bls12-381",
  "ark-bn254",
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
@@ -3550,7 +3537,6 @@ dependencies = [
 name = "jolt-crypto"
 version = "0.1.0"
 dependencies = [
- "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff 0.5.0",
@@ -3559,7 +3545,6 @@ dependencies = [
  "bincode 2.0.1",
  "criterion",
  "jolt-field",
- "jolt-optimizations",
  "jolt-poly",
  "jolt-transcript",
  "num-bigint",
@@ -3570,8 +3555,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "sha2 0.11.1",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3600,7 +3583,6 @@ dependencies = [
  "akita-params",
  "akita-pcs",
  "akita-types",
- "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-serialize 0.5.0",
@@ -3699,20 +3681,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracer",
  "tracing",
-]
-
-[[package]]
-name = "jolt-hyperkzg"
-version = "0.1.0"
-dependencies = [
- "bincode 2.0.1",
- "jolt-crypto",
- "jolt-field",
- "jolt-openings",
- "jolt-poly",
- "jolt-transcript",
- "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4161,15 +4129,14 @@ version = "0.1.0"
 dependencies = [
  "bincode 2.0.1",
  "jolt-crypto",
- "jolt-dory",
  "jolt-field",
- "jolt-hyperkzg",
  "jolt-openings",
  "jolt-poly",
  "jolt-r1cs",
  "jolt-spartan-verifier",
  "jolt-sumcheck",
  "jolt-transcript",
+ "serde",
 ]
 
 [[package]]

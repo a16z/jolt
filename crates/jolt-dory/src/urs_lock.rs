@@ -1,10 +1,7 @@
 //! Cross-process lock serializing dory-pcs's URS disk-cache critical section.
 //!
-//! Every Dory caller shares this lock through `jolt-dory`, on every curve.
-//! dory-pcs names its URS files per curve (`dory_N.urs` for BN254,
-//! `dory_bls12_381_N.urs` for BLS12-381) in one directory, so the curves never
-//! overwrite each other's files; one shared lock only serializes setups that
-//! could have run in parallel, and no setup takes it twice.
+//! Every Dory caller shares this lock through `jolt-dory`, and no setup takes
+//! it twice.
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;

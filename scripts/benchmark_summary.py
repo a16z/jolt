@@ -12,7 +12,6 @@ BENCHMARK_LABELS = ['Fibonacci', 'SHA2-chain', 'SHA3-chain', 'BTreeMap']
 # crates/jolt-prover/src/profile.rs).
 PROTOCOL_ROW_SUFFIXES = {
     'dory': '',
-    'dory-bls12-381': '_bls12_381',
     'akita': '_akita',
 }
 

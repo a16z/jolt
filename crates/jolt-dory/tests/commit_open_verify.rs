@@ -26,14 +26,6 @@ macro_rules! per_curve_tests {
                 super::$name::<jolt_crypto::Bn254>();
             })*
         }
-
-        #[cfg(feature = "bls12-381")]
-        mod bls12_381 {
-            $(#[test]
-            fn $name() {
-                super::$name::<jolt_crypto::Bls12381>();
-            })*
-        }
     };
 }
 
@@ -1004,39 +996,4 @@ fn bn254_bytes_match_frozen_digests() {
         digest(&serde_json::to_vec(&proof).unwrap()),
         "b1c63922fc68a0de9d991d827c8d6e5ea26e11f35f5eab9d77ebd8ffdf4e966d"
     );
-}
-
-/// Opens and verifies a fresh polynomial over `C`, returning the serialized
-/// prover setup it used.
-#[cfg(all(feature = "bn254", feature = "bls12-381"))]
-fn setup_bytes_after_round_trip<C: DoryCurve>(num_vars: usize, seed: u64) -> Vec<u8> {
-    round_trip::<C, _>(
-        |label| prover_transcript::<Blake2b512>(&protocol_tag(label), b""),
-        num_vars,
-        seed,
-        b"two-curves",
-    );
-    serde_json::to_vec(&DorySchemeOf::<C>::setup_prover(num_vars)).unwrap()
-}
-
-/// BN254 and BLS12-381 setups of the same size coexist in one process: each
-/// curve's setup loads identically before and after the other curve's runs,
-/// and concurrent proofs on both curves verify.
-#[cfg(all(feature = "bn254", feature = "bls12-381"))]
-#[test]
-fn bn254_and_bls12_381_setups_do_not_interfere() {
-    use jolt_crypto::{Bls12381, Bn254};
-
-    let num_vars = 8;
-    let bn254_before = setup_bytes_after_round_trip::<Bn254>(num_vars, 1900);
-    let bls_before = setup_bytes_after_round_trip::<Bls12381>(num_vars, 1901);
-    assert_ne!(bn254_before, bls_before);
-
-    let (bn254_after, bls_after) = std::thread::scope(|scope| {
-        let bn254 = scope.spawn(|| setup_bytes_after_round_trip::<Bn254>(num_vars, 1902));
-        let bls = scope.spawn(|| setup_bytes_after_round_trip::<Bls12381>(num_vars, 1903));
-        (bn254.join().unwrap(), bls.join().unwrap())
-    });
-    assert_eq!(bn254_before, bn254_after);
-    assert_eq!(bls_before, bls_after);
 }

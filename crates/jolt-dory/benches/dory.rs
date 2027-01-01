@@ -7,16 +7,13 @@
     reason = "benchmarks and tests unwrap successful PCS operations"
 )]
 
-//! Dory benchmarks. BN254 groups keep their historical names; BLS12-381
-//! groups (feature `bls12-381`) carry a `bls12_381_` prefix.
+//! Dory benchmarks.
 //!
 //! `DORY_BENCH_LOG_SIZES` (comma-separated `log2` sizes, default `4,8,12`)
 //! sets the polynomial sizes of the size-indexed groups.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::Bls12381;
 #[cfg(feature = "bn254")]
 use jolt_crypto::Bn254;
 use jolt_crypto::HomomorphicCommitment;
@@ -384,8 +381,6 @@ fn bench_curve<C: DoryCurve>(c: &mut Criterion, prefix: &str) {
 fn bench_all(c: &mut Criterion) {
     #[cfg(feature = "bn254")]
     bench_curve::<Bn254>(c, "");
-    #[cfg(feature = "bls12-381")]
-    bench_curve::<Bls12381>(c, "bls12_381_");
 }
 
 criterion_group!(benches, bench_all);

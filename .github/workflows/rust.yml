@@ -118,9 +118,7 @@ jobs:
       - name: Test parallel Solinas backend and device byte views
         run: cargo nextest run -p jolt-algebra --no-default-features --features solinas,parallel,bytemuck --cargo-quiet
       - name: Check combined backends
-        run: cargo check -p jolt-algebra --no-default-features --features bn254,bls12-381,solinas
-      - name: Test BLS12-381 backend
-        run: cargo nextest run -p jolt-algebra --no-default-features --features bls12-381 --cargo-quiet
+        run: cargo check -p jolt-algebra --no-default-features --features bn254,solinas
 
   clippy:
     runs-on: ubuntu-latest
@@ -144,12 +142,6 @@ jobs:
       # that no workspace consumer enables together, so lint them all here.
       - name: cargo clippy -p jolt-transcript --all-features
         run: cargo clippy -p jolt-transcript --all-targets --all-features
-      # jolt-dory's BLS12-381 instance, next to BN254 and on its own (the build
-      # without ark-bn254, which no workspace consumer selects).
-      - name: cargo clippy -p jolt-dory --features bls12-381
-        run: |
-          cargo clippy -p jolt-dory --all-targets --features bls12-381
-          cargo clippy -p jolt-dory --all-targets --no-default-features --features bls12-381,parallel
       # --all-features also selects Keccak-256 digests and every sponge; lint the
       # default sponge with the nonce search on its own.
       - name: cargo clippy -p jolt-transcript --features bn254,solinas,binary,prover-grinding
@@ -296,31 +288,6 @@ jobs:
           --features host,field-inline
           --
           -D warnings
-      # No default build or workspace-wide invocation enables jolt-crypto's
-      # bls12-381 feature, so the workspace-wide runs above never build the
-      # BLS12-381 code.
-      - name: cargo clippy -p jolt-crypto --features bls12-381
-        run: cargo clippy -p jolt-crypto --all-targets --features bls12-381 -- -D warnings
-      - name: cargo clippy -p jolt-crypto --no-default-features --features bls12-381
-        run: cargo clippy -p jolt-crypto --all-targets --no-default-features --features bls12-381 -- -D warnings
-      - name: cargo clippy -p jolt-prover --features bls12-381,prover-fixtures
-        run: cargo clippy -p jolt-prover --all-targets --features bls12-381,prover-fixtures -- -D warnings
-      - name: cargo clippy -p jolt-prover --features bls12-381,prover-fixtures,zk
-        run: cargo clippy -p jolt-prover --all-targets --features bls12-381,prover-fixtures,zk -- -D warnings
-      - name: cargo clippy -p jolt-prover --features bls12-381,profiling
-        run: cargo clippy -p jolt-prover --all-targets --features bls12-381,profiling -- -D warnings
-      - name: cargo clippy -p jolt-verifier --features bls12-381
-        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381 -- -D warnings
-      - name: cargo clippy -p jolt-verifier --features bls12-381,fs-audit,prover-fixtures
-        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381,fs-audit,prover-fixtures -- -D warnings
-      - name: cargo clippy -p jolt-verifier --features bls12-381,fs-audit,prover-fixtures,zk
-        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381,fs-audit,prover-fixtures,zk -- -D warnings
-      - name: cargo clippy -p jolt-sdk --features host,bls12-381
-        run: cargo clippy -p jolt-sdk --all-targets --features host,bls12-381 -- -D warnings
-      - name: cargo clippy -p jolt-sdk --features host,bls12-381,zk
-        run: cargo clippy -p jolt-sdk --all-targets --features host,bls12-381,zk -- -D warnings
-      - name: cargo clippy -p jolt-sdk --features guest-verifier,bls12-381
-        run: cargo clippy -p jolt-sdk --features guest-verifier,bls12-381 -- -D warnings
 
   machete:
     runs-on: ubuntu-latest
@@ -500,61 +467,6 @@ jobs:
           tool: nextest
       - name: Run jolt-prover tests with zk feature
         run: cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,zk
-
-  test-prover-bls12-381:
-    runs-on: ubuntu-latest
-    name: Test jolt-prover (bls12-381)
-    # Dory on BLS12-381. The unit-test step builds jolt-prover's unit tests
-    # with the feature: the Dory preprocessing tests and the profile harness's
-    # tests (which pin its artifact names) follow the curve, and no other unit
-    # test depends on it. Then representative guests. Clear: plain (fibonacci),
-    # hashing (sha2), a full padded domain (exact_domain), trusted and
-    # untrusted advice (advice_consumer), and a committed program
-    # (backend_contract's committed streaming proof). ZK: all of zk_e2e
-    # (reference backend, BlindFold tampering, committed program) and
-    # advice_consumer. The BN254 lanes run every guest.
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with:
-          components: rust-src
-          cache: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: release-tests
-          save-if: false
-          cache-directories: ~/.cache/dory
-      - name: Cache ZeroOS musl toolchain
-        id: cache-zeroos-musl
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ~/.zeroos/musl
-          key: zeroos-musl-toolchain-musl-1.2.3-gcc-9.4.0-Linux-x86_64
-      - name: Install ZeroOS musl toolchain
-        if: steps.cache-zeroos-musl.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL https://github.com/LayerZero-Labs/ZeroOS/releases/download/musl-toolchain-musl-1.2.3-gcc-9.4.0/zeroos-musl-toolchain-musl-1.2.3-gcc-9.4.0-Linux-x86_64.tar.gz -o /tmp/zeroos-musl.tar.gz
-          mkdir -p ~/.zeroos
-          tar -xzf /tmp/zeroos-musl.tar.gz -C ~/.zeroos
-      - name: Build and install jolt CLI
-        run: cargo install --path . --locked --force --profile ci --target-dir target
-      - name: Install nextest
-        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
-        with:
-          tool: nextest
-      - name: Run jolt-prover unit tests with bls12-381
-        run: cargo nextest run --cargo-profile ci -p jolt-prover --lib --features bls12-381,profiling --cargo-quiet
-      - name: Run BLS12-381 clear end-to-end tests
-        run: >-
-          cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,bls12-381
-          --test e2e_matrix --test backend_contract --cargo-quiet
-          -E '(binary(e2e_matrix) & test(/::clear::(fibonacci|sha2|exact_domain|advice_consumer)$/))
-          | (binary(backend_contract) & test(=tests::streaming_kernels_reproduce_the_default_committed_proof))'
-      - name: Run BLS12-381 ZK end-to-end tests
-        run: >-
-          cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,bls12-381,zk
-          --test zk_e2e --test e2e_matrix --cargo-quiet
-          -E 'binary(zk_e2e) | (binary(e2e_matrix) & test(/::zk::advice_consumer$/))'
 
   test-prover-akita:
     runs-on: ubuntu-latest
@@ -1186,7 +1098,7 @@ jobs:
       # skips the known answers pinned for the default SHA3-256 digests.
       - name: Test jolt-transcript with every sponge and SHA3-256 digests
         if: matrix.shard == 0
-        run: cargo nextest run -p jolt-transcript --features bn254,bls12-381,solinas,binary,transcript-blake2b,test-utils --cargo-quiet
+        run: cargo nextest run -p jolt-transcript --features bn254,solinas,binary,transcript-blake2b,test-utils --cargo-quiet
       - name: Test jolt-transcript with sequential grinding
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-transcript --features bn254,solinas,binary,prover-grinding --cargo-quiet
@@ -1201,15 +1113,6 @@ jobs:
       - name: Test jolt-utils with parallel
         if: matrix.shard == 2
         run: cargo nextest run -p jolt-utils --features parallel --cargo-quiet
-      - name: Test jolt-crypto with bls12-381
-        if: matrix.shard == 1
-        run: |
-          cargo nextest run -p jolt-crypto --features bls12-381 --cargo-quiet
-          cargo nextest run -p jolt-crypto --no-default-features --features bls12-381 --cargo-quiet
-          cargo nextest run -p jolt-crypto --no-default-features --features bls12-381,parallel --cargo-quiet
-      - name: Test jolt-dory with bls12-381
-        if: matrix.shard == 1
-        run: cargo nextest run -p jolt-dory --features bls12-381 --cargo-quiet
       - name: Test jolt-sumcheck with committed proofs
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-sumcheck --features committed,prover --cargo-quiet
