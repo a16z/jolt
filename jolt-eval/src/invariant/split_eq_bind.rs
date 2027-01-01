@@ -2,18 +2,18 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 
-use jolt_field::Fr;
+use jolt_field::{Prime128Offset6A23801F, Ring};
 use jolt_poly::{BindingOrder, EqPolynomial, GruenSplitEqPolynomial, Polynomial};
 
 use super::{CheckError, Invariant, InvariantViolation};
 
-type Challenge = Fr;
+type Challenge = Prime128Offset6A23801F;
 
 /// Input for the split-eq bind invariants.
 ///
 /// `w` are the initial eq-polynomial challenges, `rs` are the binding
 /// round challenges. Stored as `u128` for serde/Arbitrary compatibility;
-/// converted to `Challenge` via `From<u128>` in the check methods.
+/// converted to `Challenge` via `Ring::from_u128` in the check methods.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct SplitEqBindInput {
     pub w: Vec<u128>,
@@ -37,7 +37,7 @@ impl<'a> Arbitrary<'a> for SplitEqBindInput {
 }
 
 fn to_challenges(vals: &[u128]) -> Vec<Challenge> {
-    vals.iter().copied().map(Challenge::from).collect()
+    vals.iter().copied().map(Challenge::from_u128).collect()
 }
 
 #[jolt_eval_macros::invariant(Test, Fuzz, RedTeam)]
@@ -68,8 +68,8 @@ impl Invariant for SplitEqBindLowHighInvariant {
         let rs = to_challenges(&input.rs);
         let num_vars = w.len();
 
-        let mut regular_eq = Polynomial::<Fr>::new(EqPolynomial::evals(&w, None));
-        let mut split_eq = GruenSplitEqPolynomial::<Fr>::new(&w, BindingOrder::LowToHigh);
+        let mut regular_eq = Polynomial::<Challenge>::new(EqPolynomial::evals(&w, None));
+        let mut split_eq = GruenSplitEqPolynomial::<Challenge>::new(&w, BindingOrder::LowToHigh);
 
         let merged = split_eq.merge();
         if regular_eq.evals() != merged.evals() {
@@ -146,8 +146,8 @@ impl Invariant for SplitEqBindHighLowInvariant {
         let rs = to_challenges(&input.rs);
         let num_vars = w.len();
 
-        let mut regular_eq = Polynomial::<Fr>::new(EqPolynomial::evals(&w, None));
-        let mut split_eq = GruenSplitEqPolynomial::<Fr>::new(&w, BindingOrder::HighToLow);
+        let mut regular_eq = Polynomial::<Challenge>::new(EqPolynomial::evals(&w, None));
+        let mut split_eq = GruenSplitEqPolynomial::<Challenge>::new(&w, BindingOrder::HighToLow);
 
         let merged = split_eq.merge();
         if regular_eq.evals() != merged.evals() {

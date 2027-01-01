@@ -4,7 +4,7 @@
 //! verifier challenges.
 
 use arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
-use jolt_field::{CanonicalBytes, CanonicalEncoding, Fr as JFr};
+use jolt_field::{CanonicalBytes, CanonicalEncoding, Prime128Offset6A23801F as Fp128, Ring};
 use spongefish::instantiations::Keccak;
 use spongefish::{DuplexSpongeInit, VerificationError};
 
@@ -23,12 +23,12 @@ const INSTANCE_DIGEST: [u8; 32] = [0u8; 32];
 pub enum Op {
     /// Both sides absorb the same public bytes.
     PublicBytes(Vec<u8>),
-    /// Both sides absorb the same public BN254 `Fr` scalar.
-    PublicScalar(#[schemars(with = "[u8; 32]")] JFr),
+    /// Both sides absorb the same public `Fp128` scalar.
+    PublicScalar(#[schemars(with = "[u8; 16]")] Fp128),
     /// Prover absorbs + emits bytes; verifier reads them back from the NARG.
     ProverBytes(Vec<u8>),
-    /// Prover absorbs + emits a BN254 `Fr` scalar; verifier reads it back.
-    ProverScalar(#[schemars(with = "[u8; 32]")] JFr),
+    /// Prover absorbs + emits an `Fp128` scalar; verifier reads it back.
+    ProverScalar(#[schemars(with = "[u8; 16]")] Fp128),
     /// Both sides squeeze a verifier challenge.
     Challenge,
 }
@@ -63,9 +63,9 @@ fn arb_bytes(u: &mut Unstructured<'_>) -> ArbitraryResult<Vec<u8>> {
     (0..len).map(|_| u.arbitrary()).collect()
 }
 
-fn arb_scalar(u: &mut Unstructured<'_>) -> ArbitraryResult<JFr> {
-    let bytes: [u8; 32] = u.arbitrary()?;
-    Ok(JFr::from_bytes_le_reduced(&bytes))
+fn arb_scalar(u: &mut Unstructured<'_>) -> ArbitraryResult<Fp128> {
+    let bytes: [u8; 16] = u.arbitrary()?;
+    Ok(Fp128::from_bytes_le_reduced(&bytes))
 }
 
 fn run_check<H>(input: &Input) -> Result<(), CheckError>
@@ -109,9 +109,9 @@ where
                 }
             }
             Op::ProverScalar(expected) => {
-                let got: [u8; 32] = verifier
+                let got: [u8; 16] = verifier
                     .prover_message()
-                    .map_err(|e| violation("prover_message<[u8; 32]>", op_idx, e))?;
+                    .map_err(|e| violation("prover_message<[u8; 16]>", op_idx, e))?;
                 if got != scalar_bytes(*expected) {
                     return Err(mismatch("ProverScalar round-trip", op_idx));
                 }
@@ -132,8 +132,8 @@ where
     Ok(())
 }
 
-fn scalar_bytes(value: JFr) -> [u8; 32] {
-    let mut out = [0u8; 32];
+fn scalar_bytes(value: Fp128) -> [u8; 16] {
+    let mut out = [0u8; 16];
     value.to_bytes_le(&mut out);
     out
 }
@@ -153,14 +153,14 @@ fn mismatch(what: &str, op_idx: usize) -> CheckError {
 }
 
 fn seed_corpus_shared() -> Vec<Input> {
-    let scalar = JFr::from_bytes_le_reduced(&[0xABu8; 32]);
+    let scalar = Fp128::from_bytes_le_reduced(&[0xABu8; 16]);
     let mut mixed_1k = Vec::with_capacity(1000);
     for i in 0..1000u64 {
         mixed_1k.push(match i % 5 {
             0 => Op::PublicBytes(vec![i as u8; (i % 13) as usize]),
-            1 => Op::PublicScalar(JFr::from(i)),
+            1 => Op::PublicScalar(Fp128::from_u64(i)),
             2 => Op::ProverBytes(vec![(i ^ 0x5A) as u8; (i % 11) as usize]),
-            3 => Op::ProverScalar(JFr::from(i.wrapping_mul(2_654_435_761))),
+            3 => Op::ProverScalar(Fp128::from_u64(i.wrapping_mul(2_654_435_761))),
             _ => Op::Challenge,
         });
     }
@@ -191,7 +191,7 @@ fn seed_corpus_shared() -> Vec<Input> {
                 Op::Challenge,
                 Op::PublicScalar(scalar),
                 Op::Challenge,
-                Op::ProverScalar(JFr::from(42u64)),
+                Op::ProverScalar(Fp128::from_u64(42)),
                 Op::Challenge,
                 Op::PublicBytes(vec![]),
             ],
