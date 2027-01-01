@@ -3701,20 +3701,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jolt-hyperkzg"
-version = "0.1.0"
-dependencies = [
- "bincode 2.0.1",
- "jolt-crypto",
- "jolt-field",
- "jolt-openings",
- "jolt-poly",
- "jolt-transcript",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "jolt-inlines-bigint"
 version = "0.1.0"
 dependencies = [
@@ -4160,15 +4146,14 @@ version = "0.1.0"
 dependencies = [
  "bincode 2.0.1",
  "jolt-crypto",
- "jolt-dory",
  "jolt-field",
- "jolt-hyperkzg",
  "jolt-openings",
  "jolt-poly",
  "jolt-r1cs",
  "jolt-spartan-verifier",
  "jolt-sumcheck",
  "jolt-transcript",
+ "serde",
 ]
 
 [[package]]
