@@ -511,5 +511,10 @@ mod wire_tests {
         rejects::<AkitaBatchProof>(&[0; SCHEDULE_SELECTION_BYTES]);
         // The `Some` tag.
         rejects::<PreparedBytes>(&[1]);
+        // Valid AkitaVerifierSetup prefix with `setup_prefixes: Some(...)`.
+        rejects::<AkitaVerifierSetup>(&[
+            2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 1,
+        ]);
     }
 }

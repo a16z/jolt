@@ -235,10 +235,11 @@ mod setup_prefix_bytes {
     use akita_serialization::{AkitaDeserialize, AkitaSerialize, Compress};
     use serde::de::Error as _;
     use serde::ser::Error as _;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use serde_bytes::{ByteBuf, Bytes};
+    use serde::{Deserializer, Serialize, Serializer};
+    use serde_bytes::Bytes;
 
     use super::AkitaSetupPrefixes;
+    use crate::byte_string;
 
     #[expect(
         clippy::ref_option,
@@ -264,7 +265,7 @@ mod setup_prefix_bytes {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<AkitaSetupPrefixes>, D::Error> {
-        Option::<ByteBuf>::deserialize(deserializer)?
+        byte_string::deserialize_option(deserializer)?
             .map(|bytes| {
                 AkitaSetupPrefixes::deserialize_uncompressed_exact(&bytes, &())
                     .map_err(D::Error::custom)
