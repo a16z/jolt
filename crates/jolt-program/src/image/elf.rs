@@ -79,7 +79,13 @@ pub fn decode_elf(
                 Some(name) if name == "$d" || name.starts_with("$d.") => SequenceStart::Data,
                 _ => continue,
             },
-            _ => continue,
+            SymbolKind::Unknown
+            | SymbolKind::Data
+            | SymbolKind::Section
+            | SymbolKind::File
+            | SymbolKind::Label
+            | SymbolKind::Tls
+            | _ => continue,
         };
         sequence_starts
             .entry(section)
