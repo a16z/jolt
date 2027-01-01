@@ -6,6 +6,9 @@ Just One Lookup Table.
 
 Jolt is a zkVM (zero-knowledge virtual machine) for RISC-V, built to be the simplest, fastest, and most extensible general-purpose of its kind. This repository currently contains an implementation of Jolt for the RISC-V 64-bit Base Integer Instruction Set + M Standard Extension for Integer Multiplication and Division + A Standard Extension for Atomic Operations + C Standard Extension for Compressed Instructions (RV64IMAC). _Contributors are welcome!_
 
+> [!WARNING]
+> **Elliptic-curve and pairing cryptography are deprecated.** Jolt is migrating to prove exclusively with the post-quantum Akita lattice PCS and Whiteout zero knowledge, tracked in [a16z/jolt#2675](https://github.com/a16z/jolt/issues/2675). The December 30, 2026 USG Follow-Up Joint Statement on Post-Quantum Cryptography (ODNI, ONCD, NSA, CISA, and NIST) advises immediate mitigation of pairing-based cryptography and deprecation of elliptic curves below 384 bits. NIST's accelerated transition schedule ("Accelerating Cryptographic Algorithm Transition Timelines") reinforces this shift. Dory (BN254 and BLS12-381), HyperKZG, the elliptic-curve modules of `jolt-crypto`, and BlindFold are scheduled for removal. Use the [Akita](./book/src/how/akita.md) backend (`akita` Cargo feature) for new work.
+
 ## Resources
 
 ### Docs

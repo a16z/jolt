@@ -1,5 +1,24 @@
 //! Zero knowledge for Jolt: generic BlindFold claim, protocol, layout and
 //! verifier-equation types, and the masking front end ([`masking`]).
+//!
+//! # Deprecation
+//!
+//! The BlindFold and elliptic-curve zero-knowledge components in this crate
+//! (gated behind the `blindfold` and `prover` Cargo features, including
+//! `protocol`, `r1cs`, `BlindFoldProof`, `BlindFoldProtocol`, and the
+//! BlindFold prover and verifier) are deprecated and scheduled for removal in
+//! [a16z/jolt#2675](https://github.com/a16z/jolt/issues/2675). The
+//! December 30, 2026 USG Follow-Up Joint Statement on Post-Quantum
+//! Cryptography (ODNI, ONCD, NSA, CISA, and NIST) advises immediate mitigation
+//! of pairing-based cryptography and deprecation of elliptic curves below
+//! 384 bits, alongside NIST's accelerated transition schedule ("Accelerating
+//! Cryptographic Algorithm Transition Timelines"). Jolt is migrating to prove
+//! exclusively with the post-quantum Akita lattice PCS and Whiteout zero
+//! knowledge.
+//!
+//! The [`masking`] and [`secret`] modules (and the `masking-prover` feature)
+//! are **not** deprecated. They are retained for Whiteout zero knowledge over
+//! Akita.
 
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).

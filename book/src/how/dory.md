@@ -1,5 +1,7 @@
 # Dory
 
+> **Deprecated:** Dory (over both BN254 and BLS12-381) is deprecated and scheduled for removal in [a16z/jolt#2675](https://github.com/a16z/jolt/issues/2675). The December 30, 2026 USG Follow-Up Joint Statement on Post-Quantum Cryptography (ODNI, ONCD, NSA, CISA, and NIST) advises immediate mitigation of pairing-based cryptography and deprecation of elliptic curves below 384 bits, alongside NIST's accelerated transition schedule ("Accelerating Cryptographic Algorithm Transition Timelines"). Jolt is migrating to prove exclusively with the post-quantum [Akita](./akita.md) lattice PCS and Whiteout zero knowledge. This chapter documents the legacy pairing-based backend for existing callers.
+
 Dory is Jolt's default elliptic curve [polynomial commitment backend](./appendix/pcs.md). It uses pairings over BN254 and its scalar field, or over BLS12-381 with the `bls12-381` Cargo feature. It is based on the scheme described in [Lee21](https://eprint.iacr.org/2020/1274) and implemented in the [`a16z/dory`](https://github.com/a16z/dory/) repository. Jolt also supports the lattice-based [Akita](./akita.md) backend.
 
 Dory supports both ordinary proofs and zero-knowledge proofs via [BlindFold](./blindfold.md), selected with the `zk` Cargo feature. The matrix layout, group operations, and homomorphic batching described in this chapter apply to Dory.
