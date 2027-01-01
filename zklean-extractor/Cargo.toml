@@ -13,7 +13,7 @@ build-fs-tree = "0.8.1"
 
 [dependencies]
 ark-std.workspace = true
-ark-serialize.workspace = true
+ark-serialize = { workspace = true, features = ["std"] }
 ark-ff.workspace = true
 clap.workspace = true
 rand_core = { workspace = true, features = ["getrandom"] }
