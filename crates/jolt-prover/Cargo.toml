@@ -23,6 +23,7 @@ parallel = [
   "jolt-crypto/parallel",
   "jolt-kernels/parallel",
   "jolt-sumcheck/parallel",
+  "jolt-verifier/parallel",
   "dep:rayon",
 ]
 prover-fixtures = ["dep:jolt-host"]
@@ -48,7 +49,7 @@ field-inline = [
 # prover proves exactly one protocol: this feature swaps the proof shape to
 # the Akita envelope, so the Dory (elliptic-curve) path `src/dory` is
 # compiled out and the Akita (lattice) path `src/akita` replaces it.
-# Mutually exclusive with `zk` (compile error on the combination).
+# With `zk`, the native opening uses Whiteout.
 akita = [
   "dep:jolt-akita",
   "dep:akita-params",
@@ -62,15 +63,15 @@ akita = [
   # same weak edge the field-inline feature uses).
   "tracer?/fp128-field-inline",
 ]
-# Compile-time ZK mode: committed sumcheck recorders, hiding witness
-# commitments and stage-8 opening, and the BlindFold tail. One compiled
-# prover produces exactly one protocol — there is no runtime mode flag.
+# Select BlindFold for Dory or Whiteout for Akita.
 zk = [
   "jolt-verifier/zk",
   "jolt-kernels/zk",
   "jolt-kernels-cuda?/zk",
   "dep:jolt-zk",
   "jolt-zk/blindfold",
+  "jolt-zk/masking-prover",
+  "jolt-akita?/zk",
   "jolt-zk/parallel",
   "dep:rand_core",
   "jolt-sumcheck/committed",

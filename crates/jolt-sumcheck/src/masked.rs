@@ -112,6 +112,10 @@ impl<F: Field> BatchedMaskedRounds<F> {
         })
     }
 
+    pub fn into_rounds(self) -> Vec<MaskedRound<F>> {
+        self.rounds
+    }
+
     pub fn rounds(&self) -> &[MaskedRound<F>] {
         &self.rounds
     }

@@ -1,4 +1,5 @@
-//! End-to-end acceptance: one guest table per instruction profile, across all modes.
+//! End-to-end acceptance: guest tables for Dory, BlindFold and clear Akita.
+//! Whiteout uses the packaged layouts in `akita_zk_e2e.rs`.
 //!
 //! Table cases check native expected output and the halt that ends the run,
 //! prove with the optimized backend, and verify through the public verifier
@@ -15,10 +16,13 @@
 //! trace commitment. Specialized suites retain tampering,
 //! reference-backend parity, committed programs, and other mode-specific checks.
 
-#[cfg(feature = "prover-fixtures")]
+#![cfg(all(
+    feature = "prover-fixtures",
+    not(all(feature = "akita", feature = "zk"))
+))]
+
 mod support;
 
-#[cfg(feature = "prover-fixtures")]
 #[expect(clippy::expect_used, reason = "end-to-end fixtures fail loudly")]
 mod matrix {
     // Host-side inline registrations for the hashing guests.

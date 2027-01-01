@@ -177,17 +177,22 @@ jobs:
         run: |
           cargo clippy -p jolt-akita-verifier --lib
           cargo clippy -p jolt-akita-verifier --lib --no-default-features
+          cargo clippy -p jolt-akita-verifier --lib --features zk
+          cargo clippy -p jolt-akita-verifier --lib --no-default-features --features zk
       - name: Check the Akita verifier graph excludes prover dependencies
         shell: bash
         run: |
           set -euo pipefail
-          forbidden='^(akita-(prover|planner|pcs|setup|constant-time)|prover-entropy|prover-grinding|yolocrypto|getrandom) v|feature "(prover-entropy|prover-grinding|yolocrypto)"'
-          for mode in default no-default; do
+          forbidden='^(jolt-akita|akita-(prover|planner|pcs|setup|cpu-backend|constant-time|zk-prover|zk)|prover-entropy|prover-grinding|yolocrypto|getrandom) v|feature "(prover|prover-entropy|prover-grinding|yolocrypto|masking-prover)"'
+          for mode in default no-default default-zk no-default-zk; do
             args=()
-            if [[ "$mode" == no-default ]]; then
+            if [[ "$mode" == no-default* ]]; then
               args+=(--no-default-features)
             fi
-            tree=$(cargo tree -p jolt-akita-verifier "${args[@]}" -e normal,features --prefix none)
+            if [[ "$mode" == *-zk ]]; then
+              args+=(--features zk)
+            fi
+            tree=$(cargo tree --locked -p jolt-akita-verifier "${args[@]}" -e normal,features --prefix none)
             if grep -E "$forbidden" <<<"$tree"; then
               echo "jolt-akita-verifier pulls in prover dependencies ($mode features)" >&2
               exit 1
@@ -753,6 +758,15 @@ jobs:
       # 1 GB each, so it gets every runner CPU.
       - name: Run jolt-akita with field-inline
         run: AKITA_SCHEDULE_GEN_JOBS=$(nproc) cargo nextest run --cargo-profile ci -p jolt-akita --features field-inline
+      - name: Test masked group openings
+        run: |
+          cargo nextest run --locked --cargo-profile ci -p jolt-akita --features zk --test akita_zk_masked_opening
+          cargo nextest run --locked --cargo-profile ci -p jolt-akita --no-default-features --features zk --test akita_zk_masked_opening
+          cargo nextest run --locked --cargo-profile ci -p jolt-akita --features zk --lib -E 'test(zk::)'
+      - name: Test isolated Whiteout verifier setup
+        run: |
+          cargo nextest run --locked --cargo-profile ci -p jolt-akita-verifier --features zk -E 'test(zk::)'
+          cargo nextest run --locked --cargo-profile ci -p jolt-akita-verifier --no-default-features --features zk -E 'test(zk::)'
 
   # The three jobs below run unit suites that build no guest, so they skip the
   # guest toolchain and the jolt CLI: jolt-kernels has no dependency path to

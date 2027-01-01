@@ -1,11 +1,9 @@
 //! Verifier-selected protocol configuration.
 //!
-//! Every protocol axis is fixed at compile time — the `zk` feature selects
-//! BlindFold, the `akita` feature selects Akita commitments, the
-//! `field-inline` feature enables the native
-//! field-register extension — so one compiled verifier runs exactly one
-//! protocol. A proof self-describes its axes and [`validate_proof_config`]
-//! rejects a mismatch fail-closed.
+//! The `akita` feature selects Akita commitments and `field-inline` enables
+//! the field-register extension. The `zk` feature selects BlindFold with
+//! Dory or Whiteout with Akita. [`validate_proof_config`] rejects proofs
+//! whose protocol differs from the compiled verifier's configuration.
 //!
 //! The Dory curve is not one of these axes. It arrives as the caller's `PCS`
 //! type parameter and no proof field names it. The `bls12-381` feature
@@ -27,12 +25,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::VerifierError;
 
-#[cfg(all(feature = "zk", feature = "akita"))]
-compile_error!(
-    "the `zk` and `akita` features are mutually exclusive: no zk protocol exists over the \
-     Akita commitment axis (a lattice-friendly hiding commitment is a future workstream)"
-);
-
 // BLS12-381 replaces only the Dory curve. Akita proves over its own lattice
 // field, and the tracer fixes the field-inline unit's modulus to BN254's
 // scalar field on the Dory path.
@@ -45,6 +37,8 @@ compile_error!("the `bls12-381` and `field-inline` features are mutually exclusi
 pub enum ZkConfig {
     Transparent,
     BlindFold,
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    Whiteout,
 }
 
 /// The commitment axis of the protocol: how committed polynomials are
@@ -70,7 +64,7 @@ impl JoltProtocolConfig {
     pub const fn for_zk(zk: bool) -> Self {
         Self {
             zk: if zk {
-                ZkConfig::BlindFold
+                ZK_PROTOCOL
             } else {
                 ZkConfig::Transparent
             },
@@ -90,8 +84,13 @@ pub const JOLT_VERIFIER_INSTRUCTION_PROFILE: JoltInstructionProfile = RV64IMAC_J
 #[cfg(not(feature = "field-inline"))]
 pub const JOLT_VERIFIER_INSTRUCTION_PROFILE: JoltInstructionProfile = RV64IMAC_JOLT;
 
+#[cfg(all(feature = "akita", feature = "zk"))]
+const ZK_PROTOCOL: ZkConfig = ZkConfig::Whiteout;
+#[cfg(not(all(feature = "akita", feature = "zk")))]
+const ZK_PROTOCOL: ZkConfig = ZkConfig::BlindFold;
+
 #[cfg(feature = "zk")]
-pub const SELECTED_ZK_CONFIG: ZkConfig = ZkConfig::BlindFold;
+pub const SELECTED_ZK_CONFIG: ZkConfig = ZK_PROTOCOL;
 
 #[cfg(not(feature = "zk"))]
 pub const SELECTED_ZK_CONFIG: ZkConfig = ZkConfig::Transparent;
@@ -159,6 +158,9 @@ mod tests {
             protocol
         );
         assert!(postcard::from_bytes::<JoltProtocolConfig>(&[0, 0, 0]).is_err());
+        assert_eq!(postcard::to_stdvec(&ZkConfig::BlindFold).unwrap(), [1]);
+        #[cfg(all(feature = "akita", feature = "zk"))]
+        assert_eq!(postcard::to_stdvec(&ZkConfig::Whiteout).unwrap(), [2]);
         let akita_protocol = JoltProtocolConfig {
             commitment: CommitmentConfig::Akita,
             ..protocol

@@ -30,8 +30,8 @@ pub use channels::{
     FinishedMaskedSession, MaskedProver, MaskedReader, MaskedSession, MaskedVerifier,
 };
 pub use lowering::{
-    lower_factored, sumcheck_rows, LoweringDomain, OperandShapeDomain, ProductMemo, ProductSum,
-    RoundFormat, RowsDomain, ValuesDomain,
+    lower_factored, lower_sumcheck, sumcheck_rows, LoweringDomain, OperandShapeDomain, ProductMemo,
+    ProductSum, RoundFormat, RowsDomain, ValuesDomain,
 };
 pub use opening::{
     DenseSource, MaskedGroupClaim, MaskedGroupOpening, MaskedOpeningShape, PadPayload,

@@ -5,12 +5,13 @@
 //! rather than drifting.
 //!
 //! Scale 2^13 — fibonacci's minimum guest scale. Label coverage is
-//! scale-independent. Compiled with the `akita` feature the same run drives
+//! scale-independent. With clear Akita the same run drives
 //! the Akita prover and asserts its presence set (and the `_akita`-suffixed
 //! artifact names); compiled with `bls12-381` it asserts the
 //! `_bls12_381`-suffixed names.
 //!
-//! NOT wired into CI yet: the reference backend's naive RAM kernels retain
+//! The Whiteout job checks that the CLI rejects profiling before guest work.
+//! The artifact test runs locally because the reference RAM kernels retain
 //! ~18 GiB regardless of trace length (`ram_K` is priced off the guest's
 //! default 32 MB heap, not the trace), which exceeds hosted-runner memory.
 //! Hook up a dedicated `rust.yml` job with the guest toolchain and jolt CLI
@@ -25,16 +26,36 @@
 //! locally and in CI's Tesla T4 job.
 
 #![cfg(feature = "profiling")]
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(
+    not(all(feature = "akita", feature = "zk")),
+    expect(clippy::unwrap_used, clippy::expect_used)
+)]
 
-#[cfg(feature = "akita")]
+#[cfg(all(feature = "akita", feature = "zk"))]
+use std::io::Result;
+
+#[cfg(all(feature = "akita", feature = "zk"))]
+#[test]
+fn whiteout_profile_exits_with_clear_build_instructions() -> Result<()> {
+    use std::process::Command;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_jolt-prover"))
+        .args(["profile", "--name", "fibonacci"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("omit zk"), "{stderr}");
+    Ok(())
+}
+
+#[cfg(all(feature = "akita", not(feature = "zk")))]
 use jolt_akita::AkitaChunkProfile;
+#[cfg(not(all(feature = "akita", feature = "zk")))]
 use jolt_profiling::summary::ProfileSummary;
-use jolt_profiling::taxonomy;
-use jolt_profiling::taxonomy::{CONFIG_DERIVATION_SPAN, ROOT_SPAN, TAXONOMY_VERSION};
+#[cfg(not(all(feature = "akita", feature = "zk")))]
 use jolt_prover::profile::{BackendKind, OutputFormat, ProfileArgs, Workload};
-use serde_json::Value;
 
+#[cfg(not(all(feature = "akita", feature = "zk")))]
 fn fibonacci() -> ProfileArgs {
     ProfileArgs {
         name: Workload::Fibonacci,
@@ -53,8 +74,12 @@ fn fibonacci() -> ProfileArgs {
     }
 }
 
+#[cfg(not(all(feature = "akita", feature = "zk")))]
 #[test]
 fn profile_run_emits_conformant_artifacts() {
+    use jolt_profiling::taxonomy::{self, CONFIG_DERIVATION_SPAN, ROOT_SPAN, TAXONOMY_VERSION};
+    use serde_json::Value;
+
     let artifacts = jolt_prover::profile::run(&fibonacci()).unwrap();
     let trace_path = artifacts.trace_path.expect("trace path");
     let summary_path = artifacts.summary_path.expect("summary path");
@@ -169,7 +194,7 @@ fn profile_run_emits_conformant_artifacts() {
     }));
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "cuda", not(all(feature = "akita", feature = "zk"))))]
 mod gpu {
     use jolt_profiling::summary::KernelRecord;
 

@@ -12,7 +12,7 @@
 //! `validate_derived_tables` → typed extraction into the stage's
 //! `OutputClaims` aggregate → per-member `park_residue` (cross-batch residues
 //! into the session; consumes the kernels, so it follows the borrowing
-//! extraction) → [`curate_opening_values`](StageProver::curate_opening_values)
+//! extraction) → [`curate_openings`](StageProver::curate_openings)
 //! (default: the derive-generated canonical absorb order; curated stages
 //! override at the invocation site) → shape validation → the
 //! `expected_final_claim` hard self-check → `recorder.finish`. The recorder
@@ -59,10 +59,7 @@ pub trait StageProver<F: JoltField>: Sized {
     type OutputPoints;
     type Kernels;
 
-    /// Prove this stage's batch on `transcript`, recorder-generically: the
-    /// recorder type decides clear vs. committed recording, never a runtime
-    /// flag. Returns the [`Proved`] carrier (recorded proof, typed output
-    /// claims, derived points, hard-checked final claim).
+    /// Prove the batch on `transcript` with a clear, committed or masked recorder.
     #[expect(
         clippy::too_many_arguments,
         reason = "the driver's fixed protocol signature: upstream carriers in, recorded proof out"
@@ -92,6 +89,17 @@ pub trait StageProver<F: JoltField>: Sized {
         &self,
         claims: &Self::OutputClaims,
         points: &Self::OutputPoints,
+    ) -> Result<Vec<F>, ProverError<F>> {
+        self.curate_openings(claims, points, false)
+    }
+
+    /// Whiteout keeps aliased values in the public pad schedule even when
+    /// stage 6b opening points coincide. Replay checks their equality.
+    fn curate_openings(
+        &self,
+        claims: &Self::OutputClaims,
+        points: &Self::OutputPoints,
+        keep_aliases: bool,
     ) -> Result<Vec<F>, ProverError<F>>;
 }
 
@@ -458,7 +466,7 @@ macro_rules! __stage_shape_check {
 /// jolt_verifier::stage3_sumchecks_members!(impl_stage_prover);
 /// // a curated stage passes its absorb-order override ahead of the list
 /// // (the first closure parameter binds the batch, i.e. `&self`):
-/// jolt_verifier::stage6b_sumchecks_members!(impl_stage_prover curate = |batch, claims, points| { .. },);
+/// jolt_verifier::stage6b_sumchecks_members!(impl_stage_prover curate = |batch, claims, points, keep_aliases| { .. },);
 /// ```
 macro_rules! impl_stage_prover {
     // Uncurated stage: default to the derive-generated canonical absorb order.
@@ -467,14 +475,14 @@ macro_rules! impl_stage_prover {
     // the main arm's method signature introduces.
     (batch = $($rest:tt)*) => {
         $crate::driver::impl_stage_prover! {
-            curate = |__batch, __claims, __points| {
+            curate = |__batch, __claims, __points, __keep_aliases| {
                 ::core::result::Result::Ok(__batch.opening_values(__claims))
             },
             batch = $($rest)*
         }
     };
     (
-        curate = |$curate_batch:ident, $curate_claims:ident, $curate_points:ident| $curate_body:block,
+        curate = |$curate_batch:ident, $curate_claims:ident, $curate_points:ident, $keep_aliases:ident| $curate_body:block,
         batch = $batch:ident,
         label = $label:literal,
         aggregates = {
@@ -573,8 +581,12 @@ macro_rules! impl_stage_prover {
                 };
                 $($crate::driver::__stage_member!(park $presence $member, kernels);)+
 
+                #[cfg(all(feature = "akita", feature = "zk"))]
+                let __keep_aliases = recorder.retains_scheduled_width();
+                #[cfg(not(all(feature = "akita", feature = "zk")))]
+                let __keep_aliases = false;
                 let __opening_values =
-                    self.curate_opening_values(&__output_claims, &__output_points)?;
+                    self.curate_openings(&__output_claims, &__output_points, __keep_aliases)?;
                 $crate::driver::__stage_shape_check!($shape, self, __output_claims);
 
                 let __expected = self.expected_final_claim(
@@ -609,13 +621,14 @@ macro_rules! impl_stage_prover {
                 })
             }
 
-            fn curate_opening_values(
+            fn curate_openings(
                 &self,
                 $curate_claims: &Self::OutputClaims,
                 $curate_points: &Self::OutputPoints,
+                $keep_aliases: bool,
             ) -> ::core::result::Result<::std::vec::Vec<F>, $crate::ProverError<F>> {
                 let $curate_batch = self;
-                let _ = ($curate_batch, $curate_points);
+                let _ = ($curate_batch, $curate_points, $keep_aliases);
                 $curate_body
             }
 

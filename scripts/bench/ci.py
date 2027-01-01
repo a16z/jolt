@@ -30,6 +30,15 @@ def git_file(revision, name):
     return subprocess.check_output(['git', 'show', f'{revision}:{name}'], cwd=bench.ROOT)
 
 
+def planned_schedules(revision):
+    # Match the clear benchmark builder's top-level *.aks glob. Offload reuses direct filenames.
+    paths = bench.capture(['git', 'ls-tree', '--name-only', revision,
+                           '--', 'crates/jolt-akita/schedules/']).splitlines()
+    return [{'path': f'akita-schedules/{Path(path).name}',
+             'sha256': hashlib.sha256(git_file(revision, path)).hexdigest()}
+            for path in paths if Path(path).suffix == '.aks']
+
+
 def manifest_digest(manifest):
     return hashlib.sha256(json.dumps(manifest, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
@@ -190,8 +199,6 @@ def plan(args):
                     continue
                 if not re.fullmatch('[0-9a-f]{40}', revision):
                     raise ValueError('invalid planned revision')
-                schedules = bench.capture(['git', 'ls-tree', '-r', '--name-only', revision,
-                                           '--', 'crates/jolt-akita/schedules']).splitlines()
                 plan['expected_builds'][revision] = {
                     'revision': revision, 'harness_revision': harness, 'status': 'complete',
                     'target_cpu': TARGET_CPU, 'rustflags': f'-C target-cpu={TARGET_CPU}',
@@ -204,9 +211,7 @@ def plan(args):
                                'sha256': hashlib.sha256(git_file(harness, 'scripts/bench/run.py')).hexdigest()},
                     'calibration_helper': {'path': 'scripts/bench/calibration.py',
                         'sha256': hashlib.sha256(git_file(harness, 'scripts/bench/calibration.py')).hexdigest()},
-                    'akita_schedules': [{'path': f'akita-schedules/{Path(path).name}',
-                                        'sha256': hashlib.sha256(git_file(revision, path)).hexdigest()}
-                                       for path in schedules if Path(path).suffix == '.aks'],
+                    'akita_schedules': planned_schedules(revision),
                 }
                 if tier == 'pr':
                     plan.setdefault('own_harness_files', {})[revision] = bench.harness_files(revision)

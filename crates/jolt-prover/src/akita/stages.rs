@@ -4,9 +4,11 @@ use jolt_field::JoltField;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
-use jolt_verifier::stages::pow::{PowSite, StagePowNonces};
+use jolt_verifier::{
+    stages::pow::{PowSite, StagePowNonces},
+    CheckedInputs,
+};
 
-use super::stage0::Stage0Output;
 use crate::stages::stage1::{prove_stage1, Stage1ProverOutput};
 use crate::stages::stage2::{prove_stage2, Stage2ProverOutput};
 use crate::stages::stage3::{prove_stage3, Stage3ProverOutput};
@@ -49,26 +51,40 @@ impl<F: JoltField, C> Stages<F, C> {
     }
 }
 
-impl<F, PCS, T> Stage0Output<PCS, T>
+/// Inputs to stages 1 through 7 that the clear and ZK provers share once their
+/// witness commitments are absorbed into `transcript`.
+pub(super) struct StageInputs<'a, PCS, VC, T>
+where
+    PCS: CommitmentScheme,
+    VC: VectorCommitment<Field = PCS::Field>,
+{
+    pub(super) checked: &'a CheckedInputs,
+    pub(super) config: &'a ProverConfig,
+    pub(super) public_io: &'a JoltDevice,
+    pub(super) preprocessing: &'a JoltProverPreprocessing<PCS, VC>,
+    pub(super) transcript: &'a mut T,
+}
+
+impl<F, PCS, VC, T> StageInputs<'_, PCS, VC, T>
 where
     F: JoltField,
     PCS: CommitmentScheme<Field = F>,
+    VC: VectorCommitment<Field = F>,
     T: FieldTranscript<F> + ProverTranscript,
 {
     #[expect(non_snake_case)]
-    pub(super) fn prove_stages<VC>(
-        &mut self,
+    pub(super) fn prove_stages(
+        self,
         backend: &mut KernelContext<'_, F, JoltBackend<F, PCS>>,
         mode: &ProofMode<'_, VC>,
-        config: &ProverConfig,
-        public_io: &JoltDevice,
-        preprocessing: &JoltProverPreprocessing<PCS, VC>,
-    ) -> Result<Stages<F, VC::Output>, ProverError<F>>
-    where
-        VC: VectorCommitment<Field = F>,
-    {
-        let checked = &self.checked;
-        let transcript = &mut self.transcript;
+    ) -> Result<Stages<F, VC::Output>, ProverError<F>> {
+        let Self {
+            checked,
+            config,
+            public_io,
+            preprocessing,
+            transcript,
+        } = self;
         let log_T = config.trace_length.ilog2() as usize;
         let stage1 = prove_stage1::<F, PCS, VC, T>(backend, mode, log_T, transcript)?;
         finish_stage("stage1", log_T, backend.session(), &stage1.clear_output);

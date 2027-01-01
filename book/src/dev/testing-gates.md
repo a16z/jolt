@@ -144,9 +144,16 @@ the observed rejection maps to a later phase than documented.
 
 The `fs-obligations` and `fs-attacks-smoke` jobs protect the Fiat-Shamir
 soundness of `jolt-verifier`. The attack tests run independently for BN254
-Dory clear, BN254 Dory ZK, Akita clear, and Akita with field-inline. Akita ZK
-is compile-probed and must be added to the matrix as soon as that verifier
-combination becomes supported.
+Dory clear, BN254 Dory ZK, Akita clear, and Akita with field-inline.
+
+The `akita-zk` job also runs a live Whiteout binding check in `fs_attacks`.
+It verifies an offloaded proof, checks that a public input change alters the
+challenge after the pad commitment and requires the verifier to reject the
+changed statement. This fixture uses the production transcript throughout.
+The separate `akita_zk_e2e` target exercises direct completion, committed
+programs, both advice kinds, wrong modes and tampering. Packaged schedules
+cover the ordinary instruction profile. The field-inline check uses on-demand
+setup to test the public pad layout and cache, without an end-to-end proof.
 
 An attack test is valid only when all four steps hold:
 

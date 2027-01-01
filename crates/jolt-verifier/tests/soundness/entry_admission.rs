@@ -61,7 +61,7 @@ fn padding_entries_are_rejected() {
     check(standard_field_inline_eqpoly_case());
 }
 
-#[cfg(all(feature = "zk", not(feature = "field-inline")))]
+#[cfg(all(feature = "zk", not(feature = "akita"), not(feature = "field-inline")))]
 #[test]
 fn zk_padding_entries_are_rejected() {
     use crate::support::verifier_fixtures::{
@@ -76,7 +76,7 @@ fn zk_padding_entries_are_rejected() {
     check(zk_committed_muldiv_case());
 }
 
-#[cfg(feature = "akita")]
+#[cfg(all(feature = "akita", not(feature = "zk")))]
 #[test]
 fn akita_padding_entries_are_rejected() {
     use crate::support::akita_fixtures::AkitaFixtureCase;
@@ -88,6 +88,7 @@ fn akita_padding_entries_are_rejected() {
     use crate::support::akita_fixtures::{akita_committed_muldiv_case, akita_muldiv_case};
 
     let check = |case: &AkitaFixtureCase| {
+        case.verify().unwrap();
         let rekeyed = AkitaFixtureCase {
             preprocessing: with_padding_entry(&case.preprocessing),
             public_io: case.public_io.clone(),
@@ -105,5 +106,18 @@ fn akita_padding_entries_are_rejected() {
     {
         check(akita_field_inline_eqpoly_case());
         check(akita_committed_field_inline_eqpoly_case());
+    }
+}
+
+#[cfg(all(feature = "akita", feature = "zk", not(feature = "field-inline")))]
+#[test]
+fn akita_zk_padding_entries_are_rejected() {
+    use crate::support::akita_fixtures::whiteout::Guest;
+
+    for guest in [Guest::Muldiv, Guest::CommittedAdvice] {
+        let mut case = guest.prove();
+        case.verify(&case.public_io).unwrap();
+        case.preprocessing = with_padding_entry(&case.preprocessing);
+        assert_rejects_the_entry(case.verify(&case.public_io));
     }
 }

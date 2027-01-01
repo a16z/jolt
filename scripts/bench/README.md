@@ -239,8 +239,7 @@ it does not execute an Ethereum block. Its host input generator uses
 `rand::rng()`. The tracked guest inventory contains no full Ethereum execution
 guest, so this suite makes no block-execution claim. A future transaction-shaped
 case must pin serialized signed transactions instead of regenerating them.
-`akita,zk` is rejected by the compile-time feature gate in
-`crates/jolt-prover/src/lib.rs`; this suite does not claim that combination.
+This suite profiles clear Akita. Whiteout coverage runs in the `akita,zk` integration tests.
 
 ## Measurement boundaries
 
