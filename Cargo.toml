@@ -43,7 +43,6 @@ members = [
   "crates/jolt-witness",
   "crates/jolt-witness-derive",
   "crates/jolt-dory",
-  "crates/jolt-hyperkzg",
   "crates/jolt-spartan-verifier",
   "crates/jolt-spartan-prover",
   "crates/jolt-riscv",
@@ -478,7 +477,6 @@ jolt-crypto = { path = "./crates/jolt-crypto", default-features = false }
 jolt-cuda = { path = "./crates/jolt-cuda" }
 jolt-cuda-build = { path = "./crates/jolt-cuda-build" }
 jolt-dory = { path = "./crates/jolt-dory" }
-jolt-hyperkzg = { path = "./crates/jolt-hyperkzg" }
 jolt-spartan-verifier = { path = "./crates/jolt-spartan-verifier" }
 jolt-spartan-prover = { path = "./crates/jolt-spartan-prover" }
 jolt-algebra = { path = "./crates/jolt-algebra", default-features = false }
