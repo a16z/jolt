@@ -1,4 +1,4 @@
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bn254")]
 macro_rules! curve_group_law_tests {
     ($mod_name:ident, $curve:ty, $g1:ty, $g2:ty, $fr:ty) => {
         mod $mod_name {
@@ -278,8 +278,8 @@ macro_rules! curve_group_law_tests {
 
             // 0, ±1, ±2, 2^k and 2^k - 1 at the top bits of both scalar
             // fields, then random full-width scalars. -1 is r - 1, the
-            // canonical upper edge (its low 28 bits on BN254 and 32 bits on
-            // BLS12-381 are zero); the canonical 2^k - 1 cases exercise carry
+            // canonical upper edge (its low 28 bits on BN254 are zero); the
+            // canonical 2^k - 1 cases exercise carry
             // chains through lower signed windows (top digit holds final carry).
             fn edge_full_width_scalars(rng: &mut ChaCha20Rng, len: usize) -> Vec<$fr> {
                 let one = <$fr>::from_u64(1);
@@ -606,74 +606,3 @@ use jolt_crypto::{Bn254, Bn254G1, Bn254G2};
 use jolt_field::Fr;
 #[cfg(feature = "bn254")]
 curve_group_law_tests!(bn254, Bn254, Bn254G1, Bn254G2, Fr);
-
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::{Bls12381, Bls12381G1, Bls12381G2};
-#[cfg(feature = "bls12-381")]
-use jolt_field::Bls12381Fr;
-#[cfg(feature = "bls12-381")]
-curve_group_law_tests!(bls12_381, Bls12381, Bls12381G1, Bls12381G2, Bls12381Fr);
-
-#[cfg(feature = "bls12-381")]
-mod bls12_381_glv_differential {
-    use ark_bls12_381::{Fr as ArkFr, G1Projective, G2Projective};
-    use jolt_crypto::ec::bls12_381::glv;
-    use jolt_crypto::{Bls12381, Bls12381G1, Bls12381G2, JoltGroup};
-    use jolt_field::{Bls12381Fr, Field, Ring};
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
-
-    fn edge_and_random_scalars(rng: &mut ChaCha20Rng) -> Vec<Bls12381Fr> {
-        let mut scalars = vec![
-            Bls12381Fr::from_u64(0),
-            Bls12381Fr::from_u64(1),
-            -Bls12381Fr::from_u64(1),
-        ];
-        let mut power = Bls12381Fr::from_u64(1);
-        for _ in 0..255 {
-            scalars.push(power);
-            power = power + power;
-        }
-        scalars.extend((0..32).map(|_| Bls12381Fr::random(rng)));
-        scalars
-    }
-
-    #[test]
-    fn scalar_mul_and_glv_wrappers_match_ark_mul() {
-        let mut rng = ChaCha20Rng::seed_from_u64(3810);
-        let scalars = edge_and_random_scalars(&mut rng);
-        let g1 = Bls12381::random_g1(&mut rng);
-        let g2 = Bls12381::g2_generator().scalar_mul(&Bls12381Fr::random(&mut rng));
-        let g1_ark: G1Projective = g1.into_inner();
-        let g2_ark: G2Projective = g2.into_inner();
-
-        let fixed_g1 = glv::fixed_base_vector_msm_g1(&g1, &scalars);
-        assert_eq!(fixed_g1.len(), scalars.len());
-
-        for (idx, (scalar, fixed_res)) in scalars.iter().zip(&fixed_g1).enumerate() {
-            let ark_s = ArkFr::from(*scalar);
-            let expected_g1 = Bls12381G1::from(g1_ark * ark_s);
-            let expected_g2 = Bls12381G2::from(g2_ark * ark_s);
-
-            assert_eq!(
-                g1.scalar_mul(scalar),
-                expected_g1,
-                "G1 scalar_mul mismatch at scalar index {idx}"
-            );
-            assert_eq!(
-                *fixed_res, expected_g1,
-                "G1 fixed_base_vector_msm_g1 mismatch at scalar index {idx}"
-            );
-            assert_eq!(
-                g2.scalar_mul(scalar),
-                expected_g2,
-                "G2 scalar_mul mismatch at scalar index {idx}"
-            );
-            assert_eq!(
-                glv::glv_four_scalar_mul(*scalar, &[g2]),
-                vec![expected_g2],
-                "G2 glv_four_scalar_mul mismatch at scalar index {idx}"
-            );
-        }
-    }
-}

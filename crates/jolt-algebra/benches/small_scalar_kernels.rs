@@ -2,8 +2,6 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
-#[cfg(feature = "bls12-381")]
-use jolt_algebra::Bls12381Fr;
 use jolt_algebra::{Accumulator, Field, Fr, WithAccumulator};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -120,8 +118,6 @@ fn bench_field<F: Field + WithAccumulator>(criterion: &mut Criterion, name: &str
 
 fn fields(criterion: &mut Criterion) {
     bench_field::<Fr>(criterion, "bn254_small");
-    #[cfg(feature = "bls12-381")]
-    bench_field::<Bls12381Fr>(criterion, "bls12-381_small");
 }
 
 criterion_group! {

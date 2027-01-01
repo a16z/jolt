@@ -14,31 +14,6 @@ const EMPTY_GENERATORS_MSG: &str = "Pedersen setup requires at least one message
 /// This provides a blanket `VectorCommitment` implementation for any group
 /// that implements `JoltGroup`, pinning `VectorCommitment::Field` to
 /// `G::ScalarField` so mismatched curve/field pairs are rejected at compile time.
-#[cfg_attr(
-    all(feature = "bn254", feature = "bls12-381"),
-    doc = r"
-```
-use jolt_crypto::{Bls12381G1, Bn254G1, Pedersen, VectorCommitment};
-fn assert_vc<V: VectorCommitment<Field = F>, F>() {}
-assert_vc::<Pedersen<Bn254G1>, jolt_field::Fr>();
-assert_vc::<Pedersen<Bls12381G1>, jolt_field::Bls12381Fr>();
-```
-
-```compile_fail,E0271
-use jolt_crypto::{Bls12381G1, Pedersen, VectorCommitment};
-fn assert_vc<V: VectorCommitment<Field = F>, F>() {}
-assert_vc::<Pedersen<Bls12381G1>, jolt_field::Fr>();
-```
-
-```compile_fail,E0308
-use jolt_crypto::{Bls12381, Bls12381G1, PairingGroup, Pedersen, PedersenSetup, VectorCommitment};
-use jolt_field::Ring;
-let g = Bls12381::g1_generator();
-let setup = PedersenSetup::new(vec![g], g);
-let _ = Pedersen::<Bls12381G1>::commit(&setup, &[jolt_field::Fr::from_u64(1)], &jolt_field::Fr::from_u64(1));
-```
-"
-)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct Pedersen<G: JoltGroup> {

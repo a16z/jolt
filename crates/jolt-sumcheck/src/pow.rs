@@ -17,8 +17,8 @@
 //!
 //! Only clear proofs grind. Committed (zero-knowledge) proofs carry no
 //! nonces: they check with [`require_no_pow`](jolt_transcript::require_no_pow)
-//! that the field's challenges need no proof of work, which holds for the
-//! scalar fields of BN254 and BLS12-381.
+//! that the field's challenges need no proof of work, which holds for BN254's
+//! scalar field.
 
 use jolt_field::Field;
 #[cfg(feature = "prover")]

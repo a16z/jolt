@@ -8,9 +8,6 @@ use std::{
 
 #[cfg(feature = "host")]
 use common::constants::RAM_START_ADDRESS;
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::Bls12381;
-#[cfg(not(feature = "bls12-381"))]
 use jolt_crypto::Bn254;
 #[cfg(feature = "host")]
 use jolt_crypto::PedersenSetup;
@@ -50,15 +47,8 @@ use tracer::TracerInlineExpansionProvider;
 #[cfg(feature = "host")]
 pub use jolt_host as host;
 
-/// The curve of the Dory instantiation: BN254 by default, BLS12-381 under the
-/// `bls12-381` feature. The SDK passes it to jolt-prover's Dory helpers as a
-/// type parameter and names none of that crate's curve aliases, so
-/// `jolt-prover/bls12-381` enabled by another crate changes only the
-/// re-exported `jolt_prover::dory` aliases, never the SDK's own types.
-#[cfg(not(feature = "bls12-381"))]
+/// The curve of the Dory instantiation (BN254).
 type Curve = Bn254;
-#[cfg(feature = "bls12-381")]
-type Curve = Bls12381;
 
 type DoryCurveScheme = DorySchemeOf<Curve>;
 type DoryCurveCommitment = DoryCommitmentOf<Curve>;

@@ -30,8 +30,8 @@ pub(crate) const READ_RAF_ADDRESS_ROUND_DEGREE: usize = 2;
 ///
 /// The identity-RAF leg ties the committed `2^(2·XLEN)`-cell address to the
 /// right lookup operand only *modulo* the field characteristic, so it is
-/// injective exactly when `p >= 2^(2·XLEN)`. Dory's scalar fields clear
-/// `2^128`, BN254's by 126 bits and BLS12-381's by 127, and an aliased
+/// injective exactly when `p >= 2^(2·XLEN)`. BN254's scalar field clears
+/// `2^128` by 126 bits, and an aliased
 /// address `k + p > 2^253` is not even representable in 128 one-hot address
 /// variables. The Akita fp128 field is `p = 2^128 - 1780711455`, which falls
 /// short of `2^128` by 1_780_711_455, giving every honest index below that

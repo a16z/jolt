@@ -4,7 +4,6 @@
 # dory-pcs comes from crates.io; these patches build its arkworks dependencies
 # from the same fork as jolt-dory.
 [patch.crates-io]
-ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
@@ -21,9 +20,7 @@ cargo-fuzz = true
 
 [package.metadata.jolt-fuzz.targets.deser_commitment]
 focus = "defensive"
-cargo-features = ["bls12-381"]
-# A serialized verifier setup and a BLS12-381 proof are longer than the
-# runner's 4096-byte default.
+# A serialized verifier setup is longer than the runner's 4096-byte default.
 max-len = 8192
 pr-seconds = 15
 daily-seconds = 300
@@ -60,9 +57,6 @@ rand_chacha = "0.3"
 
 [dev-dependencies]
 jolt-crypto = { path = "../../jolt-crypto" }
-
-[features]
-bls12-381 = ["jolt-dory/bls12-381"]
 
 [[bin]]
 name = "deser_commitment"

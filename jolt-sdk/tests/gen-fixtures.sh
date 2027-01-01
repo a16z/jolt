@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Arguments go to cargo: fixtures are proofs for one proof system, so pass
-# the features the test will run with (`--features jolt-sdk/bls12-381`).
+# the features the test will run with.
 echo "Generating fixtures files..."
 cargo run --profile build-fast -p fibonacci "$@" -- --save
 
