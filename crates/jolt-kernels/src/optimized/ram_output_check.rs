@@ -140,11 +140,24 @@ impl OptimizedBackend {
         inputs: ProverInputs<'_, F, RamOutputCheck<F>>,
         build: impl FnOnce(RamOutputColumns<'_, F>) -> Result<Tables<F, S>, KernelError<F>>,
     ) -> Result<OutputCheckKernelBox<F>, KernelError<F>> {
-        let relation = inputs.relation;
-        let output_address_challenges = &inputs.challenges.output_address;
-        let ram_log_k = output_address_challenges.len();
-        let dimensions = relation.read_write_dimensions();
-        if dimensions.log_k() != ram_log_k {
+        let val_final = Self::ram_output_final(session, witness, &inputs)?;
+        Self::ram_output_kernel(
+            inputs.relation,
+            &inputs.challenges.output_address,
+            val_final,
+            build,
+        )
+    }
+
+    /// The final image over the checked address domain: the read-write
+    /// kernel's carry, else one witness read.
+    fn ram_output_final<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RamOutputCheck<F>>,
+    ) -> Result<Vec<F>, KernelError<F>> {
+        let ram_log_k = inputs.challenges.output_address.len();
+        if inputs.relation.read_write_dimensions().log_k() != ram_log_k {
             return Err(KernelError::InvariantViolation {
                 reason: "RAM output challenges do not match the address dimensions",
             });
@@ -164,6 +177,53 @@ impl OptimizedBackend {
                 reason: "RAM final image has the wrong address domain",
             });
         }
+        Ok(val_final)
+    }
+
+    /// [`PrepareKernel::prepare`] for the output check, split after it takes
+    /// the final values: the returned job builds the active-range state and
+    /// the kernel. This member's rounds are the batch's last `log K`, so a
+    /// caller that runs the job on another thread keeps that setup off the
+    /// batch's first round.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn ram_output_check_later<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RamOutputCheck<F>>,
+    ) -> Result<
+        impl FnOnce() -> Result<OutputCheckKernelBox<F>, KernelError<F>> + Send + 'static,
+        KernelError<F>,
+    > {
+        let val_final = Self::ram_output_final(session, witness, inputs)?;
+        let relation = inputs.relation.clone();
+        let output_address_challenges = inputs.challenges.output_address.clone();
+        Ok(move || {
+            Self::ram_output_kernel(
+                &relation,
+                &output_address_challenges,
+                val_final,
+                |columns| {
+                    let range = columns.io_mask;
+                    Ok(Tables::<F, Infallible>::Dense(Dense::new(
+                        range,
+                        columns.val_final,
+                    )))
+                },
+            )
+        })
+    }
+
+    /// The kernel over `val_final`, which [`Self::ram_output_final`] checked
+    /// against the address domain of `output_address_challenges`.
+    fn ram_output_kernel<F: JoltField, S: RamOutputScanner<F>>(
+        relation: &RamOutputCheck<F>,
+        output_address_challenges: &[F],
+        val_final: Vec<F>,
+        build: impl FnOnce(RamOutputColumns<'_, F>) -> Result<Tables<F, S>, KernelError<F>>,
+    ) -> Result<OutputCheckKernelBox<F>, KernelError<F>> {
+        let ram_log_k = output_address_challenges.len();
+        let dimensions = relation.read_write_dimensions();
+        let addresses = val_final.len();
         let public_memory = relation.public_memory();
         let io_start = usize::try_from(public_memory.io_mask_start)
             .unwrap_or(addresses)
@@ -195,10 +255,7 @@ impl OptimizedBackend {
             ActiveSlice::empty()
         };
 
-        let gruen = GruenSplitEqPolynomial::new(
-            output_address_challenges.as_slice(),
-            BindingOrder::LowToHigh,
-        );
+        let gruen = GruenSplitEqPolynomial::new(output_address_challenges, BindingOrder::LowToHigh);
         let tables = build(RamOutputColumns {
             val_final,
             io_mask: io_start..io_end,

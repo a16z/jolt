@@ -125,30 +125,47 @@ impl<const D: usize> OneHotNtt<D> {
     }
 
     /// Transform the binary ring with ones at `shifts`, each `window * row +
-    /// value` with at most one shift per row, into `out` in lane order.
-    pub(super) fn transform(&self, shifts: &[usize], out: &mut [MontCoeff<i32>; D]) {
+    /// value` with at most one shift per row, into `out` in lane order with
+    /// centered residues in `[-(p - 1) / 2, (p - 1) / 2]`.
+    pub(super) fn transform_centered(&self, shifts: &[usize], out: &mut [MontCoeff<i32>; D]) {
         // Every lane stays in [0, 2p): additions reach at most 4p < 2^32,
         // Shoup products accept any u32 and return [0, 2p).
         if D == 256 {
-            self.transform_fixed::<16>(shifts, out);
+            self.transform_fixed_centered::<16>(shifts, out);
         } else {
-            self.transform_fixed::<32>(shifts, out);
+            self.transform_fixed_centered::<32>(shifts, out);
         }
     }
 
-    fn transform_fixed<const ROWS: usize>(&self, shifts: &[usize], out: &mut [MontCoeff<i32>; D]) {
+    fn transform_fixed_centered<const ROWS: usize>(
+        &self,
+        shifts: &[usize],
+        out: &mut [MontCoeff<i32>; D],
+    ) {
         let window = D / ROWS;
         let mut lanes = [0u32; D];
         let (lane_chunks, _) = lanes.as_chunks_mut::<ROWS>();
         let (term_chunks, _) = self.row_terms.as_chunks::<ROWS>();
         let log_window = window.trailing_zeros();
         let value_mask = window - 1;
+        let mut active_buckets: u16 = 0;
         for &shift in shifts {
             let value = shift & value_mask;
+            active_buckets |= 1u16 << value;
             let row = shift >> log_window;
             self.add_terms(&mut lane_chunks[value], &term_chunks[value * ROWS + row]);
         }
-        let mut half = window / 2;
+        {
+            let half = window / 2;
+            let (lo, hi) = lane_chunks.split_at_mut(half);
+            for (j, (a, b)) in lo.iter_mut().zip(hi).enumerate() {
+                if ((active_buckets >> j) & 1 == 0) && ((active_buckets >> (j + half)) & 1 == 0) {
+                    continue;
+                }
+                self.butterfly(a, b, self.twiddles[j]);
+            }
+        }
+        let mut half = window / 4;
         while half > 1 {
             let stride = window / (2 * half);
             for block in lane_chunks.chunks_exact_mut(2 * half) {
@@ -166,7 +183,7 @@ impl<const D: usize> OneHotNtt<D> {
             .iter()
             .zip(out_chunks.as_chunks_mut::<2>().0)
         {
-            self.final_butterfly(a, b, out_a, out_b);
+            self.final_butterfly_centered(a, b, out_a, out_b);
         }
     }
 
@@ -208,19 +225,26 @@ impl<const D: usize> OneHotNtt<D> {
         }
     }
 
-    /// The last DIF stage has unit twiddles and emits canonical residues.
+    /// The last DIF stage has unit twiddles and emits centered residues.
     #[inline(never)]
-    fn final_butterfly<const N: usize>(
+    fn final_butterfly_centered<const N: usize>(
         &self,
         a: &[u32; N],
         b: &[u32; N],
         out_a: &mut [MontCoeff<i32>; N],
         out_b: &mut [MontCoeff<i32>; N],
     ) {
-        let (p, p2) = (self.p, 2 * self.p);
+        let (p, p2, half) = (self.p, 2 * self.p, self.p / 2);
+        let center = |v: u32| {
+            MontCoeff::from_raw(if v > half {
+                v.wrapping_sub(p) as i32
+            } else {
+                v as i32
+            })
+        };
         for ((&x, &y), (out_a, out_b)) in a.iter().zip(b).zip(out_a.iter_mut().zip(out_b)) {
-            *out_a = MontCoeff::from_raw(reduce(reduce(x + y, p2), p) as i32);
-            *out_b = MontCoeff::from_raw(reduce(reduce(x + p2 - y, p2), p) as i32);
+            *out_a = center(reduce(reduce(x + y, p2), p));
+            *out_b = center(reduce(reduce(x + p2 - y, p2), p));
         }
     }
 
@@ -325,21 +349,22 @@ mod tests {
         }
         for shifts in cases {
             let expected = library(&shifts, &params, &lut);
-            let mut actual = [MontCoeff::from_raw(0); D];
-            ntt.transform(&shifts, &mut actual);
-            for (lane, &value) in actual.iter().enumerate() {
+            let mut centered = [MontCoeff::from_raw(0); D];
+            ntt.transform_centered(&shifts, &mut centered);
+            let half = p / 2;
+            for (lane, &value) in centered.iter().enumerate() {
                 assert!(
-                    (0..p).contains(&value.raw()),
-                    "lane {lane} is not canonical"
+                    (-half..=half).contains(&value.raw()),
+                    "lane {lane} is not centered: {}",
+                    value.raw()
                 );
             }
-            ntt.to_library_order(&mut actual);
-            for (slot, (&expected, actual)) in expected.iter().zip(actual).enumerate() {
-                let actual = actual.raw();
+            ntt.to_library_order(&mut centered);
+            for (slot, (&expected, actual)) in expected.iter().zip(centered).enumerate() {
                 assert_eq!(
-                    (expected - actual).rem_euclid(p),
+                    (expected - actual.raw()).rem_euclid(p),
                     0,
-                    "slot {slot} for {shifts:?}"
+                    "centered slot {slot} for {shifts:?}"
                 );
             }
         }

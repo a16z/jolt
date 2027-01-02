@@ -1,6 +1,12 @@
 use common::jolt_device::JoltDevice;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use jolt_kernels::optimized::instruction_ra_virtualization::InstructionRaSeed;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use jolt_kernels::optimized::instruction_read_raf::InstructionReadRafSeed;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use jolt_kernels::optimized::BytecodePushforwardSeed;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
@@ -82,6 +88,14 @@ where
             transcript,
         )?;
         finish_stage("stage2", log_T, backend.session(), &stage2.clear_output);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        backend.park(InstructionReadRafSeed {
+            reduction_point: stage2
+                .clear_output
+                .output_points
+                .instruction_claim_reduction_point()
+                .to_vec(),
+        });
         let stage3 = prove_stage3::<F, PCS, VC, T>(
             backend,
             mode,
@@ -91,6 +105,33 @@ where
             transcript,
         )?;
         finish_stage("stage3", log_T, backend.session(), &stage3.clear_output);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let cycle_suffix = |p: &[F]| p.get(p.len().saturating_sub(log_T)..).map(<[F]>::to_vec);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            let s2 = &stage2.clear_output.output_points;
+            backend.park(BytecodePushforwardSeed {
+                base: [
+                    stage1
+                        .clear_output
+                        .cycle_binding()
+                        .map(|b| b.iter().rev().copied().collect()),
+                    Some(s2.product_remainder_point().to_vec()),
+                    Some(
+                        stage3
+                            .clear_output
+                            .output_points
+                            .shift_opening_point()
+                            .to_vec(),
+                    ),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                weighted: cycle_suffix(s2.ram_read_write.inc()).into_iter().collect(),
+            });
+            backend.begin_metal_stage4_head_starts();
+        }
         let stage4 = prove_stage4::<F, PCS, VC, T>(
             backend,
             mode,
@@ -102,6 +143,21 @@ where
             transcript,
         )?;
         finish_stage("stage4", log_T, backend.session(), &stage4.clear_output);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            let stage4_points = &stage4.clear_output.output_points;
+            let register_read_write = cycle_suffix(stage4_points.registers_read_write_point());
+            backend.park(BytecodePushforwardSeed {
+                base: register_read_write.clone().into_iter().collect(),
+                weighted: [
+                    cycle_suffix(stage4_points.ram_val_check.ram_inc()),
+                    register_read_write,
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            });
+        }
         let stage5 = prove_stage5::<F, PCS, VC, T>(
             backend,
             mode,
@@ -113,6 +169,15 @@ where
             transcript,
         )?;
         finish_stage("stage5", log_T, backend.session(), &stage5.clear_output);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        backend.park(InstructionRaSeed {
+            address: stage5.clear_output.output_points.instruction_r_address(),
+            cycle: stage5
+                .clear_output
+                .output_points
+                .instruction_r_cycle()
+                .to_vec(),
+        });
         let stage6a = prove_stage6a::<F, PCS, VC, T>(
             backend,
             mode,

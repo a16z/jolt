@@ -214,7 +214,8 @@ use layout::{IMM_NEGATIVE, LOAD, NOOP_PC, STORE};
 pub mod layout {
     use super::{
         pack_meta, CircuitFlags, InstructionFlagSet, InstructionFlags, JoltTraceRow,
-        TraceValueSlots, INTEGER_RD, INTEGER_RS1, INTEGER_RS2, META_INSTRUCTION_FLAGS_SHIFT,
+        TraceValueSlots, INTEGER_RD, INTEGER_RS1, INTEGER_RS2, IS_NOOP_BIT,
+        META_INSTRUCTION_FLAGS_SHIFT,
     };
     use core::mem::offset_of;
 
@@ -234,6 +235,42 @@ pub mod layout {
     pub const FIRST: u32 = 1 << CircuitFlags::IsFirstInSequence as u32;
     pub const WRITE_LOOKUP_OUTPUT: u32 = 1 << CircuitFlags::WriteLookupOutputToRD as u32;
     pub const NOOP_PC: u32 = 0;
+
+    /// The row as the `u64` words a little-endian device reads in place. A
+    /// flag's bit below is its position in the word that holds its field,
+    /// word `offset / 8`.
+    pub const WORDS: usize = SIZE / size_of::<u64>();
+
+    const fn shift_in_word(offset: usize) -> u32 {
+        (offset % size_of::<u64>()) as u32 * u8::BITS
+    }
+
+    const META_SHIFT: u32 = shift_in_word(offset_of!(JoltTraceRow, meta));
+    pub const LOAD_BIT: u32 = META_SHIFT + LOAD.trailing_zeros();
+    pub const STORE_BIT: u32 = META_SHIFT + STORE.trailing_zeros();
+    pub const IMM_NEGATIVE_BIT: u32 =
+        shift_in_word(offset_of!(JoltTraceRow, control)) + IMM_NEGATIVE.trailing_zeros();
+
+    pub const fn circuit_flag_bit(flag: CircuitFlags) -> u32 {
+        META_SHIFT + flag as u32
+    }
+
+    /// `None` for `IsNoop`, which the row does not store.
+    pub const fn instruction_flag_bit(flag: InstructionFlags) -> Option<u32> {
+        let bit = flag as u32;
+        if bit == IS_NOOP_BIT {
+            None
+        } else if bit < IS_NOOP_BIT {
+            Some(META_SHIFT + META_INSTRUCTION_FLAGS_SHIFT + bit)
+        } else {
+            Some(META_SHIFT + META_INSTRUCTION_FLAGS_SHIFT + bit - 1)
+        }
+    }
+
+    #[cfg(feature = "bytemuck")]
+    pub fn words(row: &JoltTraceRow) -> [u64; WORDS] {
+        bytemuck::must_cast(*row)
+    }
 
     macro_rules! fields {
         ($($field:ident),*) => {

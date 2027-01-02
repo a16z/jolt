@@ -57,6 +57,8 @@ use jolt_cuda::{
 use jolt_field::solinas::Prime128Offset6A23801F as Scalar;
 #[cfg(not(feature = "akita"))]
 use jolt_field::Fr as Scalar;
+use jolt_kernels::__device::DeviceSlot;
+pub use jolt_kernels::__device::Policy;
 use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
@@ -83,15 +85,8 @@ use reg_rw::RegRw;
 use registers::Registers;
 use resident::Runtime;
 use shift::{Shift, IMAGE as SHIFT_IMAGE};
-use slot::{DeviceKernel, DeviceSlot};
+use slot::{DeviceKernel, Planned};
 use value::{RamVal, RegVal};
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Policy {
-    #[default]
-    Fallback,
-    Strict,
-}
 
 #[derive(Debug, Clone)]
 pub struct CudaConfig {
@@ -226,10 +221,13 @@ impl CudaBackend {
         fallback: Box<dyn PrepareKernel<Scalar, R>>,
     ) -> Box<dyn PrepareKernel<Scalar, R>> {
         Box::new(DeviceSlot {
-            device,
+            device: Planned {
+                device,
+                config: self.config.clone(),
+                runtime: Arc::clone(&self.runtime),
+            },
             fallback,
-            config: self.config.clone(),
-            runtime: Arc::clone(&self.runtime),
+            policy: self.config.policy,
         })
     }
 }

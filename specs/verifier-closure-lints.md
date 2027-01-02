@@ -21,6 +21,17 @@
 > `jolt-akita`. CI checks its normal dependency graph with and without default
 > features to keep prover code and entropy out of the verifier crate.
 
+> **Addendum (2026-12-17):** two closure crates admit feature-gated unsafe code for
+> the Metal prover. `jolt-program` forbids `unsafe_code` except under
+> `page-aligned-trace`, and `jolt-akita` except under `metal` on macOS; with its
+> feature on (and, for `jolt-akita`, a macOS target), each crate denies
+> `unsafe_code` and `unsafe_op_in_unsafe_fn` instead, so every
+> unsafe site carries `#[expect(unsafe_code)]`. Only the `metal` features of
+> `jolt-kernels` and `jolt-prover` turn these features on, and no `jolt-verifier`
+> feature does, so verifier builds keep both crates under `#![forbid(unsafe_code)]`.
+> No lint confines the sites to a module: review keeps `jolt-program`'s in
+> `execution::trace::page_aligned`.
+
 > **Addendum (2027-01-01):** Counted from crate-root attributes, **21 crates** carry the
 > closure's crate-root lints, and **16** of them carry `#![forbid(unsafe_code)]`. Since
 > 2026-10-06, #2279 renamed `jolt-field` to `jolt-algebra`, #2400 split `jolt-claim-expr`
@@ -41,7 +52,6 @@
 > `jolt-algebra`, `jolt-crypto`, `jolt-dory`, `jolt-lookup-tables`, and `jolt-poly`. Like
 > `jolt-claims` and the two proc-macro crates, `jolt-claim-expr` omits
 > `wildcard_enum_match_arm`.
-
 ## Summary
 
 `jolt-verifier` is the protocol-defining crate and consumes untrusted proof bytes; in WASM and embedded deployments a panic is a denial of service. The workspace lints already deny `panic!`/`unwrap`/`expect`/`todo!`/`unimplemented!` and undocumented unsafe, but leave the remaining panic and UB sources unconstrained: slice indexing (`a[i]`), `unreachable!`, silently wrapping release-mode arithmetic, and `unsafe` itself. This spec adds mechanically enforced, per-crate lint discipline over the verifier's runtime crate set, and fixes or explicitly justifies every existing violation. Survey (2026-07-26, clippy 1.95, lib targets only):

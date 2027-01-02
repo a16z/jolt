@@ -1,11 +1,10 @@
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Module, Stream, Violation};
 use jolt_field::Zero;
-use jolt_kernels::__device::LazyBind;
+use jolt_kernels::__device::{Decline, LazyBind};
 
 use crate::abi::{OneHotKernels, SelectorMode};
 use crate::prefix::dimension;
 use crate::rounds::{self, dense_rows, Buffer, LastRound, THREADS};
-use crate::slot::Decline;
 use crate::Scalar;
 
 pub(crate) type Kernels = OneHotKernels<Scalar>;

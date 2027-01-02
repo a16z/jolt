@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
 use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Stream, Violation};
+use jolt_kernels::__device::Decline;
 use jolt_kernels::KernelError;
 use jolt_witness::JoltWitnessPlane;
 
@@ -12,7 +13,7 @@ use crate::prefix::dimension;
 use crate::ram_rw::RamWorker;
 use crate::resident::DeviceRows;
 use crate::rounds::{state_error, THREADS};
-use crate::slot::{Decline, Plan, PlanContext};
+use crate::slot::{Plan, PlanContext};
 use crate::Scalar;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -5,8 +5,8 @@ use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::{One, Zero};
 use jolt_kernels::__device::{
-    BoundRegister, OptimizedRegistersReadWrite, RegisterDestinations, RegisterGroup, RegisterScan,
-    RegisterScanner,
+    BoundRegister, Decline, OptimizedRegistersReadWrite, RegisterDestinations, RegisterGroup,
+    RegisterScan, RegisterScanner,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::EqPolynomial;
@@ -20,7 +20,7 @@ use crate::rounds::{
     download, download_at, endpoint_terms, split_endpoints, Buffer, LastRound, RoundPlan,
     RoundScratch, TERMS, THREADS,
 };
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RegRw;

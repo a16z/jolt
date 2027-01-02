@@ -90,6 +90,7 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafAddressPhase<F>>
             prefix,
             |row| row.bytecode_pc.0,
             row_weight,
+            None,
         )?))
     }
 }

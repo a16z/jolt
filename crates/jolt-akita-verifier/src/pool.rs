@@ -25,7 +25,8 @@ const BACKEND_WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
     clippy::panic,
     reason = "a pool that cannot spawn threads on a threaded platform is an unrecoverable environment failure"
 )]
-fn build_backend_pool(name: &'static str, num_threads: Option<usize>) -> Option<ThreadPool> {
+#[doc(hidden)]
+pub fn build_backend_pool(name: &'static str, num_threads: Option<usize>) -> Option<ThreadPool> {
     let mut builder = ThreadPoolBuilder::new()
         .thread_name(move |index| format!("{name}-{index}"))
         .stack_size(BACKEND_WORKER_STACK_BYTES);
@@ -47,7 +48,8 @@ fn build_backend_pool(name: &'static str, num_threads: Option<usize>) -> Option<
 }
 
 #[cfg(feature = "parallel")]
-fn backend_pool() -> Option<&'static ThreadPool> {
+#[doc(hidden)]
+pub fn backend_pool() -> Option<&'static ThreadPool> {
     static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| build_backend_pool("jolt-akita", None))
         .as_ref()
@@ -141,8 +143,14 @@ pub fn host_parallel_verifier_threads() -> usize {
 /// (the bridge splitter re-splits whenever a job migrates to a stealing
 /// worker, and the fold kernels carry large frames), which overflows rayon's
 /// default 2 MiB worker stacks nondeterministically — observed as SIGABRT in
-/// the Akita prover at trace-scale shapes. Every backend setup/commit/
-/// prove/verify entry funnels through this pool. Nested calls reuse it.
+/// the Akita prover at trace-scale shapes. Backend setup, commit, prove and
+/// verify calls run on this pool, with three exceptions in `jolt-akita`: once
+/// `AkitaScheme::predict_bounded_object_profile` has cached a profile, the
+/// last auxiliary commitment runs on its beside pool; in `metal` builds on
+/// macOS, recursive folds from the third on run on its small-fold pool (both pools
+/// come from `build_backend_pool`, with the same worker stacks); and
+/// `AkitaProverSetup::with_resident_ntt_caches` prewarms transforms on scoped
+/// threads outside any backend pool. Nested calls on this pool run inline.
 ///
 /// Without `parallel` (a single-core zkVM guest) `f` runs inline. Where the
 /// platform cannot spawn threads (wasm32), no dedicated pool can exist: `f`

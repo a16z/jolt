@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jolt_kernels::__device::{ClaimReductionScanner, OptimizedRegistersClaimReduction};
+use jolt_kernels::__device::{ClaimReductionScanner, Decline, OptimizedRegistersClaimReduction};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage3::registers_claim_reduction::RegistersClaimReduction;
@@ -8,7 +8,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::claim_reduction::Reduction;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::slot::{Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct Registers;

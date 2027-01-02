@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
 use jolt_field::{One, Zero};
-use jolt_kernels::__device::RamRafScanner;
+use jolt_kernels::__device::{Decline, RamRafScanner};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs};
 use jolt_poly::{EqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage2::ram_raf_evaluation::RamRafEvaluation;
@@ -12,7 +12,7 @@ use crate::abi::RafKernels;
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, upload, Buffer, BUCKET_SLOTS, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct Raf;

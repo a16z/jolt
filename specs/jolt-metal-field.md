@@ -62,7 +62,12 @@ Key abstractions:
   unsafe because reflection cannot establish shader access bounds or aliasing.
   Its pieces are `Device`, `ShaderLibrary` (source assembly and
   explicit template instantiation), `Pipeline`, `DeviceBuffer<T>`, `Batch`
-  (encode, commit, wait, classify errors), and `MetalError`.
+  (encode, commit, wait, classify errors), and `MetalError`. Read-only
+  zero-copy views of page-aligned host memory, `BorrowedReadOnlyBuffer<'a, T>`
+  and `PinnedReadOnlyBuffer<T>`, bind only through the `Binding::read_only_*`
+  constructors, and dropping one while a batch that bound it has unconfirmed
+  completion aborts the process. `DeviceBuffer::attach_residency` returns a
+  `BufferResidency` handle on macOS 15 and later.
 
 ### Invariants
 
@@ -74,7 +79,15 @@ Key abstractions:
 2. **One arithmetic.** The Solinas reduction, the extension multiplication
    tables, and the lazy accumulators are defined once, in `jolt-metal`.
    Consumers include the headers and do not redefine them. Deleting the
-   per-kernel copies in #1848 is part of adopting this crate.
+   per-kernel copies in #1848 is part of adopting this crate. Exception until
+   the `jolt-kernels` Metal kernels move onto `jolt-metal` (#2637):
+   `crates/jolt-kernels/src/metal/solinas/fp128.metal` is a second copy of the
+   Solinas `Fp128` arithmetic, and `simd_reduce.metal` beside it a second copy
+   of the simdgroup sums. The `jolt-kernels` Metal kernels compile against
+   both, and `jolt-akita`'s relation-prefix and digit-range kernels
+   (`solinas_library_spec` in `crates/jolt-akita/src/metal/relation_prefix.rs`)
+   compile `fp128.metal` in place of the `jolt-metal` field headers. A
+   change to `jolt-metal`'s field headers does not reach them.
 3. **Verifier isolation.** `jolt-metal` is never a dependency, direct or
    transitive, of `jolt-verifier`, `akita-verifier`, or `jolt-field`. It is a
    separate crate, not a feature of `jolt-field`, because Cargo feature
@@ -92,14 +105,23 @@ Key abstractions:
    `exception` feature) and maps a caught exception to a `Fault`. Without
    this, an uncaught Objective-C exception unwinding into Rust aborts the
    process. The `catch-all` feature is not used, because it converts
-   exceptions into Rust panics.
+   exceptions into Rust panics. One failure is not a typed error: dropping a
+   `BorrowedReadOnlyBuffer` or `PinnedReadOnlyBuffer` while a batch that bound
+   it has unconfirmed completion calls `std::process::abort`, because the GPU
+   may still read the host pages its owner is about to free.
 6. **Checked read-back.** A device buffer becomes `&[F]` or `Vec<F>` only
    through a conversion that verifies canonical form. The check costs one
    comparison per element. Unchecked reinterpretation is not public API.
-   Host views and further submissions are rejected for bound buffers when GPU
-   completion is uncertain, including after a caught submission exception.
-   This restriction is enforced by buffer state, even if the caller ignores
-   the error.
+   When GPU completion is uncertain, including after a caught submission
+   exception, a buffer the batch bound exclusively refuses host views and
+   every further binding; a buffer it bound only read-only refuses host views
+   and exclusive bindings but stays bindable read-only. Buffer state enforces
+   this even if the caller ignores the error. A buffer bound with a
+   `Binding::read_only_*` constructor, which a dispatch accepts only on
+   arguments that pipeline reflection reports read-only, may be held by
+   several batches at once and stays bindable read-only while such a batch
+   is pending; host views and exclusive bindings are rejected until every one
+   of them is confirmed complete.
 7. **Accumulator capacity.** Every accumulator's `CAPACITY` is checked by a
    test at exactly `CAPACITY` worst-case terms (all inputs `p − 1`, or
    `u64::MAX` for scalar terms). Any kernel that accumulates more terms than
@@ -166,10 +188,9 @@ Key abstractions:
       `unwrap(`, `expect(`, `panic!`, `assert!`, or `unreachable!`, except in
       `const fn`s evaluated only in constants, where a failure is a build
       error (`field.rs` spells MSL type names from `P` this way).
-- [ ] #1848's `solinas/fp128.metal`, `simd_reduce.metal`, `deferred_sum.metal`,
-      and the per-kernel wide accumulators are deleted in favour of
-      `jolt-metal` headers. This is tracked in #1848's rebase, not in this
-      crate's PRs.
+- [ ] `jolt-kernels`' `metal/solinas/fp128.metal` and `simd_reduce.metal`, and
+      the per-kernel wide accumulators, are deleted in favour of `jolt-metal`
+      headers. This is tracked in #2637, not in this crate's PRs.
 
 ### Testing Strategy
 
@@ -526,6 +547,8 @@ allocators can be evaluated later behind the same runtime types.
 
 **Bindings.** `objc2-metal` (0.3.x), which `wgpu-hal` and #1733 also use.
 `metal-rs` describes itself as deprecated in favour of `objc2-metal`.
+`jolt-kernels` calls Metal through the `metal` 0.33 crate until its kernels
+move onto `jolt-metal` (see invariant 2).
 Nearly all `objc2-metal` calls are `unsafe`. Each `unsafe` block in
 `runtime/` carries a `// SAFETY:` comment naming the validated precondition.
 
@@ -561,6 +584,10 @@ buffer completes. It therefore never produces a `MetalError`. The local
 report sets `MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1` so a validation fault
 fails the test that caused it.
 
+Dropping a `BorrowedReadOnlyBuffer` or `PinnedReadOnlyBuffer` while a batch
+that bound it has unconfirmed completion is the one failure outside these
+classes: it aborts the process (invariant 5).
+
 This crate does not decide fallback. The consumer spec (Akita's Metal
 backend) must decide:
 
@@ -595,7 +622,8 @@ backend) must decide:
 - **Keeping the runtime per consumer.** Rejected. #1848 (`metal-rs`) and
   #1733 (`objc2-metal`) already diverge on bindings and error handling. The
   runtime is where panics, unsafe code, and error classification live, so it
-  should be audited once.
+  should be audited once. `jolt-kernels` still violates this until its
+  kernels move onto `jolt-metal` (see invariant 2).
 
 ## Documentation
 

@@ -250,6 +250,11 @@ struct Fp128 {
     static Fp128 one() { return Fp128{uint4(1u, 0u, 0u, 0u)}; }
     static Fp128 from_u64(ulong v) { return Fp128{fp128_detail::from_u64(v)}; }
     static Fp128 from_i64(long v) { return Fp128{fp128_detail::from_i64<C>(v)}; }
+    // The residue of `low + carries * 2^128` for any 128-bit `low`: a sum of
+    // elements kept as its low 128 bits and its count of carries out of them.
+    static Fp128 from_carried_sum(uint4 low, ulong carries) {
+        return Fp128{fp128_detail::fold2_canonicalize<C>(low, carries)};
+    }
 
     friend Fp128 operator+(Fp128 a, Fp128 b) {
         return Fp128{fp128_detail::add<C>(a.limb, b.limb)};

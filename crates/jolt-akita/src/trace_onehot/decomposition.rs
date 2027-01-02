@@ -7,6 +7,12 @@ use akita_pcs::custom_source::{fill_rotated_challenge, DecomposeFoldWitness};
 use rayon::prelude::*;
 use tracing::field::Empty;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use super::metal::{
+    self,
+    commit::{ONE_HOT_K, RING_D},
+    fold::FoldShape,
+};
 use super::source::TraceOneHotColumn;
 use super::traversal::{
     row_is_committed, validate_block_geometry, visit_segment_ring_range,
@@ -777,6 +783,32 @@ fn fill_compact_rotation_table<const D: usize>(table: &mut [[i16; D]], dense: &[
     }
 }
 
+fn finish_compressed_output<const D: usize>(
+    compressed: Vec<[i32; D]>,
+    num_positions: usize,
+    num_chunks: usize,
+    num_digits: usize,
+) -> Vec<DecomposeFoldWitness> {
+    let expanded = if num_chunks == 1 && num_digits == 1 {
+        vec![compressed]
+    } else {
+        let mut expanded = (0..num_chunks)
+            .map(|_| Vec::with_capacity(num_positions.saturating_mul(num_digits)))
+            .collect::<Vec<_>>();
+        for position in compressed.chunks_exact(num_chunks) {
+            for (expanded, &coeffs) in expanded.iter_mut().zip(position) {
+                expanded.push(coeffs);
+                expanded.extend((1..num_digits).map(|_| [0i32; D]));
+            }
+        }
+        expanded
+    };
+    expanded
+        .into_iter()
+        .map(DecomposeFoldWitness::from_centered_rows::<D>)
+        .collect()
+}
+
 pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
     source: &TraceOneHotColumn,
     challenges: &[SparseChallenge],
@@ -827,6 +859,41 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
         }
     }
     let blocks_per_column = (segment_rings >= num_positions).then(|| segment_rings / num_positions);
+    let compressed_len = num_positions.checked_mul(num_chunks).ok_or_else(|| {
+        AkitaError::InvalidInput("chunked decompose fold size overflow".to_string())
+    })?;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let mut preallocated: Option<Vec<[i32; D]>> = None;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if rotation_mode == DecomposeRotationMode::Auto
+        && metal::commit::enabled()
+        && D == RING_D
+        && source.one_hot_k == ONE_HOT_K
+    {
+        if let Some(blocks) = blocks_per_column {
+            let mut compressed = vec![[0i32; D]; compressed_len];
+            if metal::fold::try_fold_all_cycle_rows_direct(
+                source,
+                challenges,
+                FoldShape {
+                    blocks,
+                    block_positions: num_positions,
+                    num_chunks,
+                },
+                compressed.as_flattened_mut(),
+            )?
+            .is_some()
+            {
+                return Ok(finish_compressed_output(
+                    compressed,
+                    num_positions,
+                    num_chunks,
+                    num_digits,
+                ));
+            }
+            preallocated = Some(compressed);
+        }
+    }
     let rotation_blocks = blocks_per_column.map_or(challenges.len(), |blocks_per_column| {
         blocks_per_column * source.rows.num_columns()
     });
@@ -895,9 +962,12 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
             local_rotation_bytes,
         )
         .entered();
-        let compressed_len = num_positions.checked_mul(num_chunks).ok_or_else(|| {
-            AkitaError::InvalidInput("chunked decompose fold size overflow".to_string())
-        })?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let mut compressed = match preallocated.take() {
+            Some(compressed) => compressed,
+            None => vec![[0i32; D]; compressed_len],
+        };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
         let mut compressed = vec![[0i32; D]; compressed_len];
         compressed
             .par_chunks_mut(position_chunk * num_chunks)
@@ -1068,9 +1138,6 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
             dense_rotations = rotations.is_dense(),
         )
         .entered();
-        let compressed_len = num_positions.checked_mul(num_chunks).ok_or_else(|| {
-            AkitaError::InvalidInput("chunked decompose fold size overflow".to_string())
-        })?;
         let mut compressed = vec![[0i32; D]; compressed_len];
         visit_segment_ring_range::<D>(source, 0, segment_rings, |ring, contributions| {
             for &(column, coefficient) in contributions {
@@ -1099,31 +1166,12 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
         num_digits,
     )
     .entered();
-    let expanded = if num_chunks == 1 && num_digits == 1 {
-        vec![compressed]
-    } else {
-        let mut expanded = (0..num_chunks)
-            .map(|_| Vec::with_capacity(num_positions.saturating_mul(num_digits)))
-            .collect::<Vec<_>>();
-        for position in compressed.chunks_exact(num_chunks) {
-            for (expanded, &coeffs) in expanded.iter_mut().zip(position) {
-                expanded.push(coeffs);
-                expanded.extend((1..num_digits).map(|_| [0i32; D]));
-            }
-        }
-        expanded
-    };
-    drop(_expand_span);
-    let _witness_span = tracing::info_span!(
-        "trace_onehot_decompose_build_witness",
+    Ok(finish_compressed_output(
+        compressed,
         num_positions,
+        num_chunks,
         num_digits,
-    )
-    .entered();
-    Ok(expanded
-        .into_iter()
-        .map(DecomposeFoldWitness::from_centered_rows::<D>)
-        .collect())
+    ))
 }
 
 #[cfg(test)]

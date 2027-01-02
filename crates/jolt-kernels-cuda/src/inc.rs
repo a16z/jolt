@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use jolt_cuda::{Context, CudaError, Grid, Lane};
 use jolt_field::Zero;
-use jolt_kernels::__device::{cycle_prefix_vars, CycleScanner, OptimizedIncClaimReduction};
+use jolt_kernels::__device::{
+    cycle_prefix_vars, CycleScanner, Decline, OptimizedIncClaimReduction,
+};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage6b::inc_claim_reduction::IncClaimReduction;
@@ -12,7 +14,7 @@ use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, upload, Buffer};
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct Inc;

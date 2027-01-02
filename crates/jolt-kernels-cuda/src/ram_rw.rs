@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, CudaError, Violation};
-use jolt_kernels::__device::{DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner};
+use jolt_kernels::__device::{Decline, DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner};
 use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{split_eq_vars, GruenSplitEqPolynomial};
 use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking;
@@ -13,7 +13,7 @@ use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
     combine_endpoints, split_endpoints, LastRound, RoundPlan, RoundScratch, TERMS, THREADS,
 };
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 mod worker;

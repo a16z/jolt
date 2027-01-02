@@ -19,9 +19,11 @@ pub use backend::{ChunkedExecutionBackend, ExecutionBackend, ExecutionSummary};
 pub use error::TraceError;
 #[cfg(feature = "field-inline")]
 pub use trace::FieldEvent;
+#[cfg(feature = "page-aligned-trace")]
+pub use trace::TRACE_ROW_PAGE_BYTES;
 pub use trace::{
     ExecutionDimensions, JoltProgram, MemoryImage, RamAddressBounds, TraceData, TraceInputs,
-    TraceOutput,
+    TraceOutput, TraceRowBuffer,
 };
 
 #[cfg(feature = "image")]

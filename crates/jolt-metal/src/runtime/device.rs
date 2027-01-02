@@ -1,5 +1,13 @@
+#[cfg(feature = "test-utils")]
+use std::cell::Cell;
+
 use crate::error::{CapacityLimit, MetalError};
 use crate::runtime::sys::RawDevice;
+
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static TEST_ALLOCATION_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+}
 
 /// Device limits read once when the [`Device`] is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +64,24 @@ impl Device {
         self.limits
     }
 
+    /// Caps the size of allocations on the calling thread for the duration of the test.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_test_allocation_limit<T>(available: usize, test: impl FnOnce() -> T) -> T {
+        struct Restore<'a>(&'a Cell<Option<usize>>, Option<usize>);
+
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+
+        TEST_ALLOCATION_LIMIT.with(|limit| {
+            let _restore = Restore(limit, limit.replace(Some(available)));
+            test()
+        })
+    }
+
     /// Refuses an allocation of `bytes` that exceeds a device limit.
     pub(crate) fn admit_allocation(&self, bytes: usize) -> Result<(), MetalError> {
         let exceeded = |limit, requested: usize, available| MetalError::CapacityExceeded {
@@ -68,6 +94,17 @@ impl Device {
                 CapacityLimit::MaxBufferLength,
                 bytes,
                 self.limits.max_buffer_length as u128,
+            ));
+        }
+        #[cfg(feature = "test-utils")]
+        if let Some(available) = TEST_ALLOCATION_LIMIT
+            .get()
+            .filter(|&available| bytes > available)
+        {
+            return Err(exceeded(
+                CapacityLimit::WorkingSet,
+                bytes,
+                available as u128,
             ));
         }
         let budget = self.limits.recommended_max_working_set_size as u128;

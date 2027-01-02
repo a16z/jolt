@@ -40,6 +40,8 @@ use crate::{
 pub(crate) mod address;
 mod address_first;
 use address::{OperandEq, RegisterAddressState};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod packed;
 mod rows;
 pub(crate) mod sparse;
 mod streaming;
@@ -50,6 +52,11 @@ pub(crate) mod test_support;
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) use packed::{
+    AlignedPackedRegisterRows, AlignedPackedRegisterRowsError, BoundRegisterCycleRoot,
+    PACKED_REGISTER_ROWS_ALIGNMENT,
+};
 pub(crate) use rows::{RegisterCycleRow, SharedRdIndices};
 pub use streaming::StreamingRegistersReadWrite;
 
@@ -144,6 +151,88 @@ impl OptimizedRegistersReadWrite {
             },
             &inputs,
         )))
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl OptimizedRegistersReadWrite {
+    /// The cycle-first kernel resumed at its first address round, for a
+    /// device that ran the `log_t` cycle rounds over `cycle_challenges` and
+    /// returned the bound register columns `roots` (sorted, unique) and the
+    /// bound `rd` increment. `operand_rows` feeds the CPU walk of the `rs1`
+    /// and `rs2` openings; without it the caller overwrites those two output
+    /// claims.
+    pub(crate) fn resume_after_cycle_phase<F: JoltField>(
+        dimensions: ReadWriteDimensions,
+        r_cycle: &[F],
+        cycle_challenges: &[F],
+        roots: Vec<BoundRegisterCycleRoot<F>>,
+        increment: F,
+        operand_rows: Option<&AlignedPackedRegisterRows>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersReadWriteChecking<F>>>, KernelError<F>>
+    {
+        let log_t = dimensions.log_t();
+        let k = 1usize << dimensions.log_k();
+        if r_cycle.len() != log_t
+            || cycle_challenges.len() != log_t
+            || operand_rows.is_some_and(|rows| rows.len() > 1usize << log_t)
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "registers read-write cycle continuation has the wrong domain",
+            });
+        }
+        if roots.iter().any(|root| root.column as usize >= k)
+            || !roots.windows(2).all(|pair| pair[0].column < pair[1].column)
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "registers read-write cycle roots are not sorted unique columns",
+            });
+        }
+        let mut gruen = GruenSplitEqPolynomial::new(r_cycle, BindingOrder::LowToHigh);
+        let mut rounds = RoundOrder::with_challenges(dimensions.read_write_rounds());
+        for (round, &challenge) in cycle_challenges.iter().enumerate() {
+            gruen
+                .round_mut()
+                .ok_or_else(|| eq_round_error(round))?
+                .bind(challenge);
+            rounds.push(challenge);
+        }
+        let mut address = RegisterAddressState {
+            ra: vec![F::zero(); k],
+            wa: vec![F::zero(); k],
+            val: vec![F::zero(); k],
+            eq_scalar: gruen.current_scalar(),
+            inc_scalar: increment,
+        };
+        for root in roots {
+            let column = root.column as usize;
+            address.ra[column] = root.ra;
+            address.wa[column] = root.wa;
+            address.val[column] = root.value;
+        }
+        let (rs1_indices, rs2_indices) = operand_rows.map_or_else(
+            || (Vec::new(), Vec::new()),
+            AlignedPackedRegisterRows::extract_rs_indices,
+        );
+        Ok(Box::new(ReadWriteKernel::<F> {
+            dimensions,
+            cycle: CycleSource::Offloaded {
+                rs1_indices,
+                rs2_indices,
+            },
+            gruen,
+            address,
+            rounds,
+        }))
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn offloaded_cycle_round<F: JoltField>() -> SumcheckKernelError<F> {
+    SumcheckKernelError::ComputeBackend {
+        backend: "metal",
+        message: "registers read-write cycle round requested after the device ran the cycle phase"
+            .to_owned(),
     }
 }
 
@@ -298,6 +387,14 @@ enum CycleSource<F: JoltField, S> {
         state: StreamedCycleState<F>,
         rows: StreamedRows,
     },
+    /// The cycle rounds ran on a device, which handed back the dense address
+    /// state. The index columns are empty when the device also evaluates the
+    /// operand openings.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Offloaded {
+        rs1_indices: Vec<Option<u8>>,
+        rs2_indices: Vec<Option<u8>>,
+    },
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -387,6 +484,8 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
                 state.quadratic(e_in, e_out)
             }
             CycleSource::Streamed { state, rows } => state.quadratic(rows, e_in, e_out, r)?,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            CycleSource::Offloaded { .. } => return Err(offloaded_cycle_round()),
         };
         // A failed streamed `q(1)` pass is held and returned, so its
         // placeholder zero never reaches a round message.
@@ -412,6 +511,11 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
                                 failure = Some(error.into());
                                 F::zero()
                             }),
+                        #[cfg(all(feature = "metal", target_os = "macos"))]
+                        CycleSource::Offloaded { .. } => {
+                            failure = Some(offloaded_cycle_round());
+                            F::zero()
+                        }
                     },
                 );
         match failure {
@@ -434,6 +538,8 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
                     state.bind(r)
                 }
                 CycleSource::Streamed { state, .. } => state.bind(r),
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                CycleSource::Offloaded { .. } => return Err(offloaded_cycle_round()),
             };
         } else {
             self.address.bind(r);
@@ -455,6 +561,8 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
                     state.take_dense(k)
                 }
                 CycleSource::Streamed { state, .. } => state.take_dense(k)?,
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                CycleSource::Offloaded { .. } => return Err(offloaded_cycle_round()),
             };
             self.address.eq_scalar = self.gruen.current_scalar();
         }
@@ -484,6 +592,11 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
                 rs1_indices,
                 rs2_indices,
                 ..
+            } => (rs1_indices, rs2_indices),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            CycleSource::Offloaded {
+                rs1_indices,
+                rs2_indices,
             } => (rs1_indices, rs2_indices),
             CycleSource::Streamed { rows, .. } => {
                 return streaming::operand_claims(rows, r_address, r_cycle);

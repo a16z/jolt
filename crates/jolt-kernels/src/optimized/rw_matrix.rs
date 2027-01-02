@@ -23,7 +23,7 @@
 //! round-0 bind uses exactly sized destination allocations ([`exact_task_fill`]);
 //! later cycle binds work in place.
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
 use std::ops::Range;
 
 use jolt_field::JoltField;
@@ -1310,7 +1310,7 @@ impl<F: JoltField> SparseCycleColumn<F> {
     /// over `range`, avoiding a transient full-trace `Vec<RamEvent>` when the
     /// caller does not share a [`RamEventLog`]. Returns `None` when `range`
     /// has neither nonzero increments nor remapped RAM accesses.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
     pub fn value_check_columns_from_range(
         columns: &RamAccessColumns,
         range: Range<usize>,

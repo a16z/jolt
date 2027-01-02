@@ -47,6 +47,8 @@ where
     // exclusive), so the mode context carries nothing; the shared stage
     // recipes still thread it to mint their clear recorders.
     let mode = ProofMode::<VC>::new(None)?;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    backend.begin_metal_head_starts();
     let mut stage0 = prove_stage0::<F, PCS, VC, T>(
         &mut backend,
         preprocessing,
@@ -68,28 +70,31 @@ where
         stage6b,
         stage7,
     } = stages;
-    let (joint_opening_proof, stage8_pow_nonce) = prove_stage8::<F, PCS, VC, T>(
-        &stage0.checked,
-        config,
-        preprocessing,
-        &stage0.commitment,
-        stage0.hint,
-        &stage0.fused_inc,
-        stage0.untrusted_advice.as_ref(),
-        trusted_advice,
-        #[cfg(feature = "field-inline")]
-        &stage0.field_inc,
-        preprocessing
-            .committed_program
-            .as_ref()
-            .map(|data| &data.direct_program),
-        &stage4.clear_output,
-        &stage6b.clear_output,
-        &stage7.clear_output,
-        &mut stage0.transcript,
-    )?;
-    finish_stage("stage8", log_t, backend.session(), &());
-    backend.finish();
+    let (joint_opening_proof, stage8_pow_nonce) =
+        backend.open_and_finish(|session| -> Result<_, ProverError<F>> {
+            let proof = prove_stage8::<F, PCS, VC, T>(
+                &stage0.checked,
+                config,
+                preprocessing,
+                &stage0.commitment,
+                stage0.hint,
+                &stage0.fused_inc,
+                stage0.untrusted_advice.as_ref(),
+                trusted_advice,
+                #[cfg(feature = "field-inline")]
+                &stage0.field_inc,
+                preprocessing
+                    .committed_program
+                    .as_ref()
+                    .map(|data| &data.direct_program),
+                &stage4.clear_output,
+                &stage6b.clear_output,
+                &stage7.clear_output,
+                &mut stage0.transcript,
+            )?;
+            finish_stage("stage8", log_t, session, &());
+            Ok(proof)
+        })?;
 
     pow_nonces.set(PowSite::Stage8, stage8_pow_nonce);
 

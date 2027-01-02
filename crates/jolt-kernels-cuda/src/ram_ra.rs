@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Violation};
 use jolt_field::Zero;
-use jolt_kernels::__device::{cycle_prefix_vars, CycleScanner, StreamingRamRaClaimReduction};
+use jolt_kernels::__device::{
+    cycle_prefix_vars, CycleScanner, Decline, StreamingRamRaClaimReduction,
+};
 use jolt_kernels::{
     KernelError, OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError,
 };
@@ -17,7 +19,7 @@ use crate::ram::{address_eq_fields, address_eq_weights};
 use crate::ram_rw::RamWorker;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, upload, Buffer};
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RamRa;

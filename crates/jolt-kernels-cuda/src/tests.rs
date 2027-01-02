@@ -6,6 +6,7 @@ use jolt_claims::protocols::jolt::geometry::dimensions::{TraceDimensions, REGIST
 use jolt_claims::protocols::jolt::{JoltOneHotConfig, ReadWriteDimensions};
 use jolt_cuda::AbiType;
 use jolt_field::Ring;
+use jolt_kernels::__device::Decline;
 use jolt_kernels::ProverInputs;
 use jolt_program::execution::{JoltProgram, TraceData, TraceOutput};
 use jolt_program::preprocess::{BytecodePreprocessing, JoltProgramPreprocessing};
@@ -28,7 +29,7 @@ use jolt_verifier::stages::stage4::registers_read_write_checking::{
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBackend};
 
 use crate::rounds::RoundScratch;
-use crate::slot::{Decline, DeviceKernel, PlanContext};
+use crate::slot::{DeviceKernel, PlanContext};
 use crate::{CudaBackend, CudaConfig, CudaError, Input, RamRw, RegRw, Registers, Scalar};
 
 const RAM_K: usize = 64;

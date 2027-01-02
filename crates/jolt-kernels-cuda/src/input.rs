@@ -4,7 +4,7 @@ use std::sync::Arc;
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::{
-    InstructionInputScan, InstructionInputScanner, InstructionInputTables,
+    Decline, InstructionInputScan, InstructionInputScanner, InstructionInputTables,
     StreamingInstructionInput,
 };
 use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
@@ -22,7 +22,7 @@ use crate::rounds::{
     BindPrefix, Buffer, LastRound, RoundPlan, RoundScratch, REDUCE_THREADS, THREADS,
 };
 use crate::shift::Shift;
-use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input.fatbin"));

@@ -5,7 +5,7 @@ use jolt_claims::protocols::jolt::geometry::instruction::CANONICAL_INSTRUCTION_A
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::{One, Zero};
 use jolt_kernels::__device::{
-    ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
+    Decline, ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_lookup_tables::tables::Suffixes;
@@ -23,7 +23,7 @@ use crate::rounds::{
     dense_rows, download, reduction_chunks, state_error, upload, BindPrefix, Buffer, LastRound,
     RoundPlan, RoundScratch, BUCKET_SLOTS, REDUCE_THREADS, THREADS,
 };
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Relation = InstructionReadRaf<Scalar>;

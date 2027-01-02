@@ -182,3 +182,63 @@ fn streamed_ring_switch_reaches_every_backend_and_survives_a_larger_domain() {
     assert_eq!(limit(&full_width.backend), 0);
     assert!(Arc::ptr_eq(&matrix, &full_width.expanded));
 }
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn growing_setup_domain_clears_verified_matrix_generation() {
+    let original = setup();
+    assert!(original.verified_matrix_generation.set(99).is_ok());
+    let old_len = original
+        .one_hot_backend()
+        .expect("backend")
+        .0
+        .expanded
+        .descriptor()
+        .num_field_elements;
+    let grown = original
+        .clone()
+        .with_setup_domain(old_len * 2)
+        .expect("larger domain");
+    assert_eq!(original.verified_matrix_generation.get(), Some(&99));
+    assert!(grown.verified_matrix_generation.get().is_none());
+}
+
+#[test]
+fn predict_bounded_object_profile_matches_commit_and_checks_bounds() {
+    use jolt_openings::TransparentObjectSetup;
+    let prover_setup = setup();
+    AkitaScheme::predict_bounded_object_profile(&prover_setup, 14);
+    let predicted = prover_setup
+        .bounded_object_profile
+        .get()
+        .copied()
+        .expect("predicted");
+    let (_, hint) = <AkitaScheme as TransparentObjectSetup>::commit_bounded_object(
+        &prover_setup,
+        14,
+        vec![AkitaField::default()],
+        [0; 32],
+    )
+    .expect("commit");
+    assert_eq!(predicted, *hint.backend.as_ref().expect("hint").0.profile());
+    let out = setup();
+    let max_vars = out
+        .one_hot_backend()
+        .expect("backend")
+        .0
+        .expanded
+        .descriptor()
+        .max_num_vars;
+    AkitaScheme::predict_bounded_object_profile(&out, max_vars + 1);
+    assert!(out.bounded_object_profile.get().is_none());
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn with_prover_backend_pool_stays_on_beside_pool() {
+    let cur = || std::thread::current().name().unwrap_or("").to_owned();
+    let (beside, prover, backend) =
+        with_beside_pool(|| (cur(), with_prover_backend_pool(cur), with_backend_pool(cur)));
+    assert!(beside.starts_with("jolt-akita-beside") && prover == beside);
+    assert!(backend.starts_with("jolt-akita-") && !backend.starts_with("jolt-akita-beside"));
+}

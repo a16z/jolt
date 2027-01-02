@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Keeps Metal out of the verifier (specs/jolt-metal-field.md, invariant 3).
 #
-# `jolt-metal` and its `objc2*` bindings must not appear in the normal or
+# `metal`, `jolt-metal`, and the `objc2*` bindings must not appear in the normal or
 # build dependency graph of `jolt-verifier`, `jolt-algebra` or `jolt-field`,
 # under any feature combination, on any target. Features are additive, so
 # `--all-features` covers every combination, and `--target all` includes
@@ -11,7 +11,7 @@ set -euo pipefail
 # verifier tests may build a prover.
 export CARGO_TERM_COLOR=never
 
-forbidden='^(jolt-metal|objc2[a-z0-9-]*) '
+forbidden='^(metal|jolt-metal|objc2[a-z0-9-]*) '
 
 packages() {
   cargo tree --locked -p "$1" --all-features --target all -e normal,build \
@@ -23,6 +23,11 @@ packages() {
 graph=$(packages jolt-metal)
 if ! grep -Eq '^objc2-metal ' <<<"$graph"; then
   echo "error: self-test failed: objc2-metal not found in jolt-metal's own graph" >&2
+  exit 1
+fi
+graph=$(packages jolt-kernels)
+if ! matched=$(grep -E "$forbidden" <<<"$graph") || ! grep -Eq '^metal ' <<<"$matched"; then
+  echo "error: self-test failed: forbidden pattern missed metal in jolt-kernels' graph" >&2
   exit 1
 fi
 

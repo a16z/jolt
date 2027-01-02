@@ -3,6 +3,7 @@
 use std::any::Any;
 #[cfg(any(test, feature = "parallel"))]
 use std::io::Result as IoResult;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "parallel")]
 use std::sync::Condvar;
 use std::sync::{Mutex, PoisonError};
@@ -153,9 +154,19 @@ fn pump_large_cache() {
 
 const PURGE_MIN_LOG_T: usize = 22;
 
-/// Purge after a large allocation generation dies.
+static PURGE_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Makes [`purge_retained_memory`] a no-op for the rest of the process, for a
+/// process whose global allocator retains freed pages by design: the purge
+/// reaches only the system allocator.
+pub fn disable_retained_memory_purge() {
+    PURGE_DISABLED.store(true, Ordering::Relaxed);
+}
+
+/// Purge after a large allocation generation dies, unless
+/// [`disable_retained_memory_purge`] was called.
 pub fn purge_retained_memory(log_t: usize) {
-    if log_t >= PURGE_MIN_LOG_T {
+    if log_t >= PURGE_MIN_LOG_T && !PURGE_DISABLED.load(Ordering::Relaxed) {
         let _ = release_retained_memory();
     }
 }

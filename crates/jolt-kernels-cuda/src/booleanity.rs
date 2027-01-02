@@ -8,8 +8,8 @@ use jolt_claims::protocols::jolt::{JoltCommittedPolynomial, JoltPolynomialId};
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::{
-    BooleanityCycleScan, BooleanityCycleScanner, OneHotScanner, OptimizedBooleanityAddress,
-    OptimizedBooleanityCycle, OptimizedHammingWeightClaimReduction,
+    BooleanityCycleScan, BooleanityCycleScanner, Decline, OneHotScanner,
+    OptimizedBooleanityAddress, OptimizedBooleanityCycle, OptimizedHammingWeightClaimReduction,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{split_eq_vars, TensorEqTable};
@@ -30,7 +30,7 @@ use crate::rounds::{
     combine_endpoints, download, endpoint_terms, upload, Buffer, RoundPlan, RoundScratch,
     BUCKET_SLOTS, THREADS,
 };
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct BooleanityAddress;

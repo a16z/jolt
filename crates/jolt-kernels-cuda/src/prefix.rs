@@ -1,8 +1,9 @@
 use jolt_cuda::{AbiType, CudaError, Violation};
+use jolt_kernels::__device::Decline;
 
 use crate::claim_reduction::Reduction;
 use crate::rounds::LastRound;
-use crate::slot::{Decline, Plan, PlanContext};
+use crate::slot::{Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) const MIN_CYCLES: usize = 512;

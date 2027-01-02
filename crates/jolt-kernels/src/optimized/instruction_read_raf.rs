@@ -39,9 +39,15 @@
 use crate::optimized::support::eq_round_error;
 mod cycle_groups;
 pub(crate) mod device;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) use metal::MetalAddressPhaseSums;
 mod streaming;
 
 use cycle_groups::CyclePairGroups;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use pooled_rows::POOLED_INSTRUCTION_ROWS_MIN_CYCLES;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Weak};
 use std::thread::{Builder, JoinHandle};
@@ -167,6 +173,24 @@ impl InstructionCycleRow {
         u128::from(self.lookup_index_lo) | (u128::from(self.lookup_index_hi) << 64)
     }
 
+    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
+    #[inline(always)]
+    pub(crate) fn lookup_index_lo(&self) -> u64 {
+        self.lookup_index_lo
+    }
+
+    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
+    #[inline(always)]
+    pub(crate) fn lookup_index_hi(&self) -> u64 {
+        self.lookup_index_hi
+    }
+
+    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
+    #[inline(always)]
+    pub(crate) fn ram_address_plus_one(&self) -> u64 {
+        self.ram_address_plus_one
+    }
+
     #[inline]
     pub(crate) fn table_index(&self) -> Option<usize> {
         let table_plus_one =
@@ -189,6 +213,15 @@ impl InstructionCycleRow {
         self.packed_pc_and_flags & (1 << PACKED_RAF_SHIFT) != 0
     }
 
+    /// [`Self::fused_inc`] as `(magnitude, is_negative)`.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn fused_inc_parts(&self) -> (u64, bool) {
+        (
+            self.fused_inc_magnitude,
+            self.packed_pc_and_flags & (1 << PACKED_INC_SIGN_SHIFT) != 0,
+        )
+    }
+
     #[cfg(feature = "akita")]
     #[inline]
     pub(crate) fn fused_inc<F: JoltField>(&self) -> F {
@@ -198,6 +231,36 @@ impl InstructionCycleRow {
         } else {
             magnitude
         }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos", feature = "akita"))]
+    pub(crate) const AKITA_STRIDE_U64: usize = 5;
+    #[cfg(all(feature = "metal", target_os = "macos", feature = "akita"))]
+    pub(crate) const AKITA_LOOKUP_LO_OFF: usize = 0;
+    #[cfg(all(feature = "metal", target_os = "macos", feature = "akita"))]
+    pub(crate) const AKITA_LOOKUP_HI_OFF: usize = 1;
+    #[cfg(all(feature = "metal", target_os = "macos", feature = "akita"))]
+    pub(crate) const AKITA_RAM_PLUS_ONE_OFF: usize = 2;
+    #[cfg(all(feature = "metal", target_os = "macos", feature = "akita"))]
+    pub(crate) const AKITA_BYTECODE_OFF: usize = 4;
+    #[cfg(all(feature = "metal", target_os = "macos", feature = "akita"))]
+    pub(crate) const AKITA_BYTECODE_MASK: u64 = PACKED_PC_MASK;
+
+    #[cfg(all(feature = "metal", target_os = "macos", feature = "akita"))]
+    pub(crate) fn as_u64_words_slice(rows: &[Self]) -> &[u64] {
+        use std::mem::offset_of;
+        const _: () = {
+            assert!(size_of::<InstructionCycleRow>() == 5 * size_of::<u64>());
+            assert!(align_of::<InstructionCycleRow>() == align_of::<u64>());
+            assert!(offset_of!(InstructionCycleRow, lookup_index_lo) == 0);
+            assert!(offset_of!(InstructionCycleRow, lookup_index_hi) == 8);
+            assert!(offset_of!(InstructionCycleRow, ram_address_plus_one) == 16);
+            assert!(offset_of!(InstructionCycleRow, fused_inc_magnitude) == 24);
+            assert!(offset_of!(InstructionCycleRow, packed_pc_and_flags) == 32);
+        };
+        // SAFETY: `InstructionCycleRow` is `#[repr(C)]` consisting exclusively of 5 initialized
+        // `u64` fields with no padding and `u64` alignment (asserted above).
+        unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u64>(), rows.len() * 5) }
     }
 }
 
@@ -239,6 +302,83 @@ impl StreamConsumer for PackRows {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod pooled_rows {
+    use std::sync::Mutex;
+
+    use jolt_akita::release_pooled_cycle_rows_pin;
+    use jolt_witness::{RandomAccessRows, WitnessError};
+
+    use super::{ConstantSuffix, InstructionCycleRow, WideInstructionRow};
+    use crate::optimized::support::collect_par_map_into;
+
+    /// Pooling large row buffers avoids faulting their pages again during trace collection.
+    pub(super) const POOLED_INSTRUCTION_ROWS_MIN_CYCLES: usize = 1 << 16;
+
+    static SPARE_INSTRUCTION_ROWS: Mutex<Option<Vec<InstructionCycleRow>>> = Mutex::new(None);
+
+    fn drop_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
+        release_pooled_cycle_rows_pin(rows.as_ptr() as usize);
+        drop(rows);
+    }
+
+    fn return_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
+        release_pooled_cycle_rows_pin(rows.as_ptr() as usize);
+        let evicted = if let Ok(mut slot) = SPARE_INSTRUCTION_ROWS.lock() {
+            let replace = slot
+                .as_ref()
+                .is_none_or(|existing| rows.capacity() > existing.capacity());
+            if replace {
+                slot.replace(rows)
+            } else {
+                Some(rows)
+            }
+        } else {
+            Some(rows)
+        };
+        if let Some(evicted) = evicted {
+            drop_instruction_cycle_rows(evicted);
+        }
+    }
+
+    struct PooledRowsGuard(Vec<InstructionCycleRow>);
+
+    impl Drop for PooledRowsGuard {
+        fn drop(&mut self) {
+            if self.0.capacity() > 0 {
+                drop_instruction_cycle_rows(std::mem::take(&mut self.0));
+            }
+        }
+    }
+
+    pub(super) fn collect(
+        access: &RandomAccessRows,
+        retained: usize,
+        cycles: usize,
+        pack: impl Fn(WideInstructionRow) -> InstructionCycleRow + Send + Sync,
+    ) -> Result<ConstantSuffix<InstructionCycleRow>, WitnessError> {
+        let taken = SPARE_INSTRUCTION_ROWS
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let rows = match taken {
+            Some(vec) if vec.capacity() >= retained => vec,
+            Some(too_small) => {
+                drop_instruction_cycle_rows(too_small);
+                Vec::with_capacity(cycles)
+            }
+            None => Vec::with_capacity(cycles),
+        };
+        let mut guard = PooledRowsGuard(rows);
+        collect_par_map_into(access, retained, &mut guard.0, pack)?;
+        Ok(ConstantSuffix::new_pooled(
+            std::mem::take(&mut guard.0),
+            cycles,
+            return_instruction_cycle_rows,
+        ))
+    }
+}
+
 impl InstructionCycleRow {
     pub(crate) fn collect<F: JoltField>(
         witness: &dyn JoltWitnessPlane<F>,
@@ -265,7 +405,7 @@ impl InstructionCycleRow {
             .constant_suffix_start(cycles)?
             .saturating_add(1)
             .min(cycles);
-        let rows = collect_par_map(access, retained, |row: WideInstructionRow| {
+        let pack = |row: WideInstructionRow| {
             Self::new(
                 row.lookup_index.0,
                 row.table_index.0,
@@ -275,9 +415,22 @@ impl InstructionCycleRow {
                 #[cfg(feature = "akita")]
                 row.fused_inc,
             )
-        })?;
+        };
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if cycles >= POOLED_INSTRUCTION_ROWS_MIN_CYCLES {
+            return Ok(pooled_rows::collect(access, retained, cycles, pack)?);
+        }
+        let rows = collect_par_map(access, retained, pack)?;
         Ok(ConstantSuffix::new(rows, cycles))
     }
+}
+
+/// The stage-2 instruction claim-reduction point, parked by the prover so a
+/// backend can begin stage 5's read-RAF preparation while stages 3 and 4
+/// run. Purely a head start: stage 5 reuses it only for an equal point.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub struct InstructionReadRafSeed<F: JoltField> {
+    pub reduction_point: Vec<F>,
 }
 
 /// The collected stage-5 rows, parked in the [`ProofSession`] for the
@@ -1157,7 +1310,21 @@ impl<F: JoltField> TableScan<F> {
     }
 }
 
-impl<F: JoltField> PhaseScan<'_, F> {
+impl<'a, F: JoltField> PhaseScan<'a, F> {
+    fn new(condense: Option<(usize, &'a [F])>, suffix_len: usize, address_bits: usize) -> Self {
+        Self {
+            condense,
+            suffix_len,
+            suffix_mask: if suffix_len == 128 {
+                u128::MAX
+            } else {
+                (1u128 << suffix_len) - 1
+            },
+            upper_suffix_bits: suffix_len.saturating_sub(address_bits / 2),
+            tables: LookupTableKind::<RISCV_XLEN>::iter().collect(),
+        }
+    }
+
     /// Scans the trace in parallel tasks of consecutive blocks, condensing
     /// `u_evals` in place.
     fn run(
@@ -1431,6 +1598,12 @@ pub struct OptimizedInstructionReadRafKernel<F: JoltField> {
     #[cfg_attr(feature = "allocative", allocative(skip))]
     early_flag_masses: Option<JoinHandle<Vec<F>>>,
     rounds: RoundOrder,
+    /// The backend installs the address-phase sums through `metal_install_address_phase`.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    external_address_phases: bool,
+    /// With `external_address_phases`: the first phase's sums are still owed.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    initial_phase_pending: bool,
 }
 
 impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
@@ -1439,6 +1612,69 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         r_reduction: &[F],
         rows: Arc<ConstantSuffix<InstructionCycleRow>>,
         gamma: F,
+    ) -> Result<Self, KernelError<F>> {
+        Self::build(dimensions, r_reduction, rows, gamma, None, None)
+    }
+
+    /// The kernel for a backend that supplies every address phase's sums
+    /// itself ([`Self::metal_install_address_phase`]), the first included.
+    /// The host keeps scan state for the first `host_rows` scanned rows only
+    /// (clamped below the constant suffix's row), which the backend adds to
+    /// its own sums over the rest ([`Self::metal_host_phase_scan`]); the
+    /// rows' weights are `PrefixCycleWeights` over the reduction point and
+    /// the rows' prefix.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn new_with_external_address_phases(
+        dimensions: InstructionReadRafDimensions,
+        r_reduction: &[F],
+        rows: Arc<ConstantSuffix<InstructionCycleRow>>,
+        gamma: F,
+        host_rows: usize,
+        present_tables: Option<u64>,
+    ) -> Result<Self, KernelError<F>> {
+        Self::build(
+            dimensions,
+            r_reduction,
+            rows,
+            gamma,
+            Some(host_rows),
+            present_tables,
+        )
+    }
+
+    /// The lookup tables the rows of `rows` select, as bits by
+    /// `LookupTableKind::index()`.
+    fn present_tables(scan_rows: &[InstructionCycleRow]) -> Result<u64, KernelError<F>> {
+        let num_tables = LookupTableKind::<RISCV_XLEN>::COUNT;
+        map_reduce_chunks(
+            scan_rows.len(),
+            scan_chunk_size(scan_rows.len()),
+            |range| {
+                let mut present = 0u64;
+                for row in &scan_rows[range] {
+                    if let Some(table) = row.table_index() {
+                        if table >= num_tables {
+                            return Err(KernelError::InvariantViolation {
+                                reason: UNKNOWN_TABLE,
+                            });
+                        }
+                        present |= 1 << table;
+                    }
+                }
+                Ok(present)
+            },
+            |a, b| Ok(a? | b?),
+            || Ok(0),
+        )
+    }
+
+    fn build(
+        dimensions: InstructionReadRafDimensions,
+        r_reduction: &[F],
+        rows: Arc<ConstantSuffix<InstructionCycleRow>>,
+        gamma: F,
+        external_host_rows: Option<usize>,
+        known_present_tables: Option<u64>,
     ) -> Result<Self, KernelError<F>> {
         Self::check_geometry(dimensions)?;
         let log_t = dimensions.log_t();
@@ -1458,9 +1694,19 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         }
 
         let weights = PrefixCycleWeights::new(r_reduction, rows.prefix_len());
-        let mut u_evals = weights.to_dense();
+        let mut u_evals = match external_host_rows {
+            None => weights.to_dense(),
+            Some(host_rows) => map_indices(host_rows.min(weights.rows() - 1), |row| {
+                weights.evaluate(row)
+            }),
+        };
         let scan_rows = &rows.representatives()[..weights.rows()];
-        let present_tables = Self::present_tables(scan_rows)?;
+        let present_tables = match known_present_tables {
+            Some(present_tables) => present_tables,
+            None => Self::present_tables(scan_rows)?,
+        };
+
+        let scan_rows = &scan_rows[..u_evals.len()];
         let blocks = if ScanBlock::should_coalesce(scan_rows) {
             #[cfg(feature = "parallel")]
             let chunks = u_evals.par_chunks_mut(SCAN_BLOCK);
@@ -1504,34 +1750,16 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             Arc::new(Vec::new().into()),
             present_tables,
         )?;
-        kernel.init_phase(0)?;
+        if external_host_rows.is_none() {
+            kernel.init_phase(0)?;
+        } else {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            {
+                kernel.external_address_phases = true;
+                kernel.initial_phase_pending = true;
+            }
+        }
         Ok(kernel)
-    }
-
-    /// The lookup tables the rows of `rows` select, as bits by
-    /// `LookupTableKind::index()`.
-    fn present_tables(scan_rows: &[InstructionCycleRow]) -> Result<u64, KernelError<F>> {
-        let num_tables = LookupTableKind::<RISCV_XLEN>::COUNT;
-        map_reduce_chunks(
-            scan_rows.len(),
-            scan_chunk_size(scan_rows.len()),
-            |range| {
-                let mut present = 0u64;
-                for row in &scan_rows[range] {
-                    if let Some(table) = row.table_index() {
-                        if table >= num_tables {
-                            return Err(KernelError::InvariantViolation {
-                                reason: UNKNOWN_TABLE,
-                            });
-                        }
-                        present |= 1 << table;
-                    }
-                }
-                Ok(present)
-            },
-            |a, b| Ok(a? | b?),
-            || Ok(0),
-        )
     }
 
     fn check_geometry(dimensions: InstructionReadRafDimensions) -> Result<(), KernelError<F>> {
@@ -1628,6 +1856,10 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             claim_columns,
             early_flag_masses: None,
             rounds: RoundOrder::new(dimensions.sumcheck_rounds()),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            external_address_phases: false,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            initial_phase_pending: false,
         })
     }
 
@@ -1718,6 +1950,10 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     }
 
     fn init_phase(&mut self, phase: usize) -> Result<(), WitnessError> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.external_address_phases {
+            return Ok(());
+        }
         let sums = self.scan_phase(phase)?;
         self.install_phase(phase, sums);
         Ok(())
@@ -1730,17 +1966,11 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         let previous = phase
             .checked_sub(1)
             .map(|previous| (previous, self.suffix_len(previous)));
-        let scan = PhaseScan {
-            condense: previous.map(|(previous, shift)| (shift, self.v_tables[previous].as_slice())),
+        let scan = PhaseScan::new(
+            previous.map(|(previous, shift)| (shift, self.v_tables[previous].as_slice())),
             suffix_len,
-            suffix_mask: if suffix_len == 128 {
-                u128::MAX
-            } else {
-                (1u128 << suffix_len) - 1
-            },
-            upper_suffix_bits: suffix_len.saturating_sub(self.address_bits() / 2),
-            tables: LookupTableKind::<RISCV_XLEN>::iter().collect(),
-        };
+            self.address_bits(),
+        );
         Ok(match &self.rows {
             ScanRows::Collected { rows, blocks } => scan.run(
                 blocks,

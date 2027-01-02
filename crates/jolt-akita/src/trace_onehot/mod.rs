@@ -23,15 +23,23 @@ mod commit;
 mod decomposition;
 mod digit_windows;
 mod kernels;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) mod metal;
 mod ntt_commit;
 mod one_hot_ntt;
 mod source;
 mod traversal;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
-pub use source::{no_selected_row, TraceOneHotColumn, TraceOneHotRows};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use metal::commit::enable_metal_pcs;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use source::PooledCycleRows;
+pub use source::{
+    no_selected_row, PackedCycleRowsView, PackedK16Layout, TraceOneHotColumn, TraceOneHotRows,
+};
 
 #[cfg(test)]
 use decomposition::{decompose_fold_columns_with_mode, DecomposeRotationMode};

@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
 use jolt_kernels::__device::{
-    OptimizedInstructionRaVirtualizationKernel, RaScanner, RaStep, RamRaVirtualizationKernel,
+    Decline, OptimizedInstructionRaVirtualizationKernel, RaScanner, RaStep,
+    RamRaVirtualizationKernel,
 };
 use jolt_kernels::{KernelError, MaybeAllocative, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::GruenSplitEqPolynomial;
@@ -20,7 +21,7 @@ use crate::one_hot::{
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{RoundPlan, RoundScratch, THREADS};
-use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Instruction = InstructionRaVirtualization<Scalar>;

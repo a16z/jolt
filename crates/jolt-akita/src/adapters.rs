@@ -1,17 +1,23 @@
-use std::{collections::BTreeMap, sync::Arc};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::{collections::BTreeMap, sync::Arc, sync::OnceLock};
 
-use crate::configs::JoltDenseFull;
+#[cfg(feature = "parallel")]
+use std::cell::Cell;
+
+use crate::configs::{JoltDenseBounded, JoltDenseFull};
 use crate::deferred::InheritedSetupClaims;
 use crate::AkitaScheduleArtifacts;
 use akita_config::{CommitmentConfig, SetupRequirements};
-use akita_params::SetupMatrixCapacity;
+use akita_params::{GroupCommitPhaseParams, SetupMatrixCapacity};
 use akita_pcs::{
     new_prover_setup, AkitaCommitmentScheme, AkitaError, AkitaProverSetup as BackendProverSetup,
     CommitmentHandle, CpuBackend, DensePoly, OneHotPoly,
 };
 use akita_prover::backend::SetupBatchBackend;
 use akita_types::setup_claims::{SetupBatchMemory, SetupPolynomialId, SetupQuery};
-use akita_types::{derive_public_matrix_prefix, AkitaExpandedSetup};
+use akita_types::{derive_public_matrix_prefix, AkitaExpandedSetup, NttTransformDomain};
 use jolt_akita_verifier::one_hot_family::with_one_hot_family;
 use jolt_field::Zero;
 use jolt_openings::{GroupSetupMetadata, OpeningsError};
@@ -23,7 +29,11 @@ pub(crate) use jolt_akita_verifier::adapters::{
     AkitaBatchProof, AkitaCommitment, AkitaConfig, AkitaField, AkitaLayoutDigest, AkitaSetupFlavor,
     AkitaSetupParams, AkitaVerifierSetup,
 };
+#[cfg(feature = "parallel")]
+use jolt_akita_verifier::pool::build_backend_pool;
 pub(crate) use jolt_akita_verifier::pool::with_backend_pool;
+#[cfg(feature = "parallel")]
+use rayon::ThreadPool;
 
 /// Smallest A dimension accepted by the delegated adaptive policy. Source
 /// objects use this only for dimension-independent flat storage metadata;
@@ -44,6 +54,72 @@ pub(crate) type AkitaBackendOneHotPoly = OneHotPoly<AkitaField, u8>;
 pub(crate) type AkitaBackend = CpuBackend<AkitaField, AkitaBackendExtField>;
 pub(crate) type AkitaBackendProverSetup = BackendProverSetup<AkitaField>;
 
+#[cfg(feature = "parallel")]
+const BESIDE_POOL_THREADS: usize = 6;
+
+#[cfg(feature = "parallel")]
+fn beside_pool() -> Option<&'static ThreadPool> {
+    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| build_backend_pool("jolt-akita-beside", Some(BESIDE_POOL_THREADS)))
+        .as_ref()
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn warm_backend_pools() {
+    #[cfg(feature = "parallel")]
+    {
+        let _ = jolt_akita_verifier::pool::backend_pool();
+        let _ = beside_pool();
+    }
+}
+
+#[cfg(feature = "parallel")]
+thread_local! {
+    static ON_BESIDE_POOL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` and its backend calls on a dedicated pool so work concurrent with
+/// another backend call does not stall behind or steal from the shared pool.
+pub(crate) fn with_beside_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    #[cfg(feature = "parallel")]
+    if let Some(pool) = beside_pool() {
+        return pool.install(|| {
+            ON_BESIDE_POOL.with(|on| on.set(true));
+            let result = f();
+            ON_BESIDE_POOL.with(|on| on.set(false));
+            result
+        });
+    }
+    f()
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn install_small_work_scopes() {
+    use akita_prover::protocol::execution::RECURSIVE_FOLD_SCOPE;
+    fn pool() -> Option<&'static ThreadPool> {
+        static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+        POOL.get_or_init(|| build_backend_pool("jolt-akita-small-fold", Some(6)))
+            .as_ref()
+    }
+    fn fold_scope(index: usize, fold: &mut (dyn FnMut() + Send)) {
+        if index >= 2 {
+            if let Some(pool) = pool() {
+                return pool.install(fold);
+            }
+        }
+        fold();
+    }
+    if pool().is_some() && RECURSIVE_FOLD_SCOPE.set(fold_scope).is_err() {}
+}
+
+pub(crate) fn with_prover_backend_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    #[cfg(feature = "parallel")]
+    if ON_BESIDE_POOL.with(Cell::get) {
+        return f();
+    }
+    with_backend_pool(f)
+}
+
 #[derive(Debug)]
 pub(crate) struct FullWidthBackendSetup {
     pub(crate) scheme: AkitaCommitmentScheme<JoltDenseFull>,
@@ -54,6 +130,10 @@ pub(crate) struct FullWidthBackendSetup {
 
 #[derive(Clone, Debug)]
 pub struct AkitaProverSetup {
+    pub(crate) bounded_object_profile: OnceLock<GroupCommitPhaseParams>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) verified_matrix_generation: OnceLock<u64>,
+    pub(crate) bounded_dense_scheme: OnceLock<Arc<AkitaCommitmentScheme<JoltDenseBounded>>>,
     pub(crate) inherited_setup: Option<Arc<InheritedSetupClaims>>,
     pub(crate) full_width: BTreeMap<usize, Arc<FullWidthBackendSetup>>,
     pub(crate) backend_prover_setup: Option<Arc<AkitaBackendProverSetup>>,
@@ -62,9 +142,89 @@ pub struct AkitaProverSetup {
     pub(crate) one_hot_cpu_backend: Option<Arc<AkitaBackend>>,
     pub(crate) schedule_artifacts: Arc<AkitaScheduleArtifacts>,
     pub(crate) verifier: AkitaVerifierSetup,
+    pub(crate) resident_ntt_caches: bool,
 }
 
+const WARM_NTT_RING_DIMENSIONS: [usize; 3] = [64, 128, 512];
+const WARM_NTT_64_ELEMENTS: usize = 1 << 16;
+const WARM_NTT_1024_ELEMENTS: usize = 1 << 11;
+const WITNESS_COMMIT_DEVICE_PREFIXES: [(usize, usize); 2] = [(64, 1 << 16), (512, 1 << 13)];
+
+/// A backend over the one-hot public matrix that only holds its built
+/// transforms across proofs; it never proves.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+struct RetainedPublicMatrix {
+    generation: u64,
+    holder: AkitaBackend,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static NEXT_MATRIX_GENERATION: AtomicU64 = AtomicU64::new(1);
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static LAST_PUBLIC_MATRIX: Mutex<Option<RetainedPublicMatrix>> = Mutex::new(None);
+
+const MAX_PROVER_BOUNDED_DENSE_SCHEMES: usize = 4;
+
+struct CachedProverBoundedDenseScheme {
+    artifacts: Arc<AkitaScheduleArtifacts>,
+    scheme: Arc<AkitaCommitmentScheme<JoltDenseBounded>>,
+}
+
+static PROVER_BOUNDED_DENSE_SCHEME_CACHE: Mutex<Vec<CachedProverBoundedDenseScheme>> =
+    Mutex::new(Vec::new());
+
 impl AkitaProverSetup {
+    pub(crate) fn prover_bounded_dense_scheme(
+        &self,
+    ) -> Result<Arc<AkitaCommitmentScheme<JoltDenseBounded>>, OpeningsError> {
+        if let Some(scheme) = self.bounded_dense_scheme.get() {
+            return Ok(Arc::clone(scheme));
+        }
+        let find = |cache: &[CachedProverBoundedDenseScheme]| {
+            cache
+                .iter()
+                .find(|e| {
+                    Arc::ptr_eq(&e.artifacts, &self.schedule_artifacts)
+                        || e.artifacts == self.schedule_artifacts
+                })
+                .map(|e| Arc::clone(&e.scheme))
+        };
+        let cached = find(
+            &PROVER_BOUNDED_DENSE_SCHEME_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let scheme = if let Some(scheme) = cached {
+            scheme
+        } else {
+            let parsed = Arc::new(
+                self.schedule_artifacts
+                    .bounded_dense_catalog()
+                    .map(AkitaCommitmentScheme::new)
+                    .map_err(invalid_setup)?,
+            );
+            let mut cache = PROVER_BOUNDED_DENSE_SCHEME_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = find(&cache) {
+                existing
+            } else {
+                if cache.len() >= MAX_PROVER_BOUNDED_DENSE_SCHEMES {
+                    let _ = cache.remove(0);
+                }
+                cache.push(CachedProverBoundedDenseScheme {
+                    artifacts: Arc::clone(&self.schedule_artifacts),
+                    scheme: Arc::clone(&parsed),
+                });
+                parsed
+            }
+        };
+        let _ = self
+            .bounded_dense_scheme
+            .get_or_init(|| Arc::clone(&scheme));
+        Ok(scheme)
+    }
+
     /// Provision a power-of-two public prefix before making commitments.
     /// Reuse prepared state when it already covers the requested domain.
     pub fn with_setup_domain(mut self, field_len: usize) -> Result<Self, OpeningsError> {
@@ -94,6 +254,10 @@ impl AkitaProverSetup {
         self.verifier.clear_one_hot_backend();
         self.one_hot_cpu_backend = Some(Arc::new(backend));
         self.one_hot_backend_prover_setup = Some(Arc::new(prover));
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            self.verified_matrix_generation = OnceLock::new();
+        }
         self.verifier.prime_backend_cache(None, Some(public))?;
         Ok(self)
     }
@@ -186,10 +350,161 @@ impl AkitaProverSetup {
         self.verifier.one_hot_k
     }
 
-    /// Releases transformed setup slots after the trace commitment. Later
-    /// opening work rebuilds the slots on first use.
+    /// Builds the shared-matrix transforms and Metal digit mat-vec device
+    /// prefixes ahead of proving. Commitments and openings with this setup,
+    /// or a clone of it, keep them instead of trimming them.
+    pub fn with_resident_ntt_caches(mut self) -> Self {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let retained = self.one_hot_cpu_backend.as_deref().and_then(|backend| {
+            let previous = LAST_PUBLIC_MATRIX
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()?;
+            match backend.adopt_shared_transforms(&previous.holder) {
+                Ok(matched) => matched.then_some(previous),
+                Err(error) => {
+                    tracing::debug!(%error, "resident matrix reuse skipped");
+                    None
+                }
+            }
+        });
+        let backends: Vec<&AkitaBackend> = self.cpu_backends().collect();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let (skip_overlap, adopted) = (
+            retained.is_some(),
+            retained.as_ref().and(self.one_hot_cpu_backend.as_deref()),
+        );
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let (skip_overlap, adopted) = (true, None::<&AkitaBackend>);
+        let prewarm_cpu = || {
+            for &backend in &backends {
+                for ring_d in WARM_NTT_RING_DIMENSIONS {
+                    let (max_ring_elements, sequential) = if ring_d == 64 {
+                        (WARM_NTT_64_ELEMENTS, skip_overlap)
+                    } else {
+                        // An adopted backend already holds these slots, so a second
+                        // thread would only spawn to find them cached.
+                        (
+                            usize::MAX,
+                            adopted.is_some_and(|adopted| std::ptr::eq(adopted, backend)),
+                        )
+                    };
+                    let pre = |d| backend.prewarm_shared_ntt_prefix(ring_d, d, max_ring_elements);
+                    let result = if sequential {
+                        pre(NttTransformDomain::Negacyclic)
+                            .and_then(|()| pre(NttTransformDomain::Cyclic))
+                    } else {
+                        std::thread::scope(|s| {
+                            let cyc = s.spawn(|| pre(NttTransformDomain::Cyclic));
+                            let neg = pre(NttTransformDomain::Negacyclic);
+                            let cyc_res = cyc
+                                .join()
+                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                            neg.and(cyc_res)
+                        })
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(ring_d, %error, "shared NTT prewarm skipped");
+                    }
+                }
+                for domain in [NttTransformDomain::Negacyclic, NttTransformDomain::Cyclic] {
+                    if let Err(error) =
+                        backend.prewarm_shared_ntt_prefix(1024, domain, WARM_NTT_1024_ELEMENTS)
+                    {
+                        tracing::debug!(%error, "shared NTT prefix prewarm skipped");
+                    }
+                }
+            }
+        };
+        let prewarm_device = || {
+            for &backend in &backends {
+                for (ring_d, elements) in WITNESS_COMMIT_DEVICE_PREFIXES {
+                    if let Err(error) = backend.prewarm_digit_mat_vec_device(ring_d, elements) {
+                        tracing::debug!(ring_d, %error, "digit mat-vec device prewarm skipped");
+                    }
+                }
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some(backend) = self.one_hot_cpu_backend.as_deref() {
+                // Stage-0 outer SIS matrix (D_B = 128) on the one-hot backend only.
+                if let Err(error) = backend.prewarm_digit_mat_vec_device(128, 1 << 17) {
+                    tracing::debug!(ring_d = 128, %error, "trace outer digit mat-vec prewarm skipped");
+                }
+            }
+        };
+        if skip_overlap {
+            prewarm_cpu();
+            prewarm_device();
+        } else {
+            std::thread::scope(|scope| {
+                let device_job = scope.spawn(prewarm_device);
+                prewarm_cpu();
+                device_job
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            });
+        }
+        // A match keeps the previous holder, so this window frees no matrix.
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Ok((setup, backend)) = self.one_hot_backend() {
+            let retained = match retained {
+                Some(previous) => Ok(previous),
+                None => AkitaBackend::new(Arc::clone(&setup.expanded)).and_then(|holder| {
+                    let _ = holder.adopt_shared_transforms(backend)?;
+                    Ok(RetainedPublicMatrix {
+                        generation: NEXT_MATRIX_GENERATION.fetch_add(1, Ordering::Relaxed),
+                        holder,
+                    })
+                }),
+            };
+            match retained {
+                Ok(retained) => {
+                    let generation = retained.generation;
+                    *LAST_PUBLIC_MATRIX
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(retained);
+                    if self.verified_matrix_generation.set(generation).is_err() {}
+                }
+                Err(error) => tracing::debug!(%error, "resident matrix holder skipped"),
+            }
+        }
+        self.resident_ntt_caches = true;
+        self
+    }
+
+    /// Hands the transforms the one-hot backend built while proving, such as
+    /// the tiled commit matrix, to the resident holder, so the next proof over
+    /// the same matrix adopts them instead of rebuilding them in its window.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn retain_proving_transforms(&self) {
+        let Ok((_, backend)) = self.one_hot_backend() else {
+            return;
+        };
+        let resident = LAST_PUBLIC_MATRIX
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(retained) = resident.as_ref() {
+            if let Err(error) = retained.holder.adopt_shared_transforms(backend) {
+                tracing::debug!(%error, "resident matrix refresh skipped");
+            }
+        }
+    }
+
+    /// Releases transformed setup slots after the trace commitment, unless
+    /// [`Self::with_resident_ntt_caches`] prepared this setup to keep them.
+    /// Later opening work rebuilds released slots on first use.
     pub fn release_post_commit_ntt_residency(&self) -> Result<(), OpeningsError> {
-        for backend in [
+        if self.resident_ntt_caches {
+            return Ok(());
+        }
+        for backend in self.cpu_backends() {
+            let _ = backend.trim_caches().map_err(invalid_setup)?;
+        }
+        Ok(())
+    }
+
+    fn cpu_backends(&self) -> impl Iterator<Item = &AkitaBackend> {
+        [
             self.cpu_backend.as_deref(),
             self.one_hot_cpu_backend.as_deref(),
         ]
@@ -205,10 +520,7 @@ impl AkitaProverSetup {
                         .is_some_and(|owner| Arc::ptr_eq(owner, &setup.backend))
                 })
                 .map(|setup| setup.backend.as_ref()),
-        ) {
-            let _ = backend.trim_caches().map_err(invalid_setup)?;
-        }
-        Ok(())
+        )
     }
 
     pub(crate) fn dense_backend(

@@ -48,7 +48,7 @@ pub mod bytecode_read_raf;
 pub(crate) mod claim_reduction;
 #[cfg(not(feature = "akita"))]
 pub mod commitment;
-mod constant_suffix;
+pub(crate) mod constant_suffix;
 pub(crate) mod cycle_reduction;
 mod eq_prefix;
 #[cfg(feature = "field-inline")]
@@ -78,7 +78,7 @@ pub mod ram_ra_claim_reduction;
 pub mod ram_ra_virtualization;
 pub mod ram_raf_evaluation;
 pub mod ram_read_write;
-mod ram_trace;
+pub(crate) mod ram_trace;
 pub mod ram_val_check;
 mod read_write;
 pub mod registers_claim_reduction;
@@ -93,7 +93,9 @@ mod streaming;
 pub(crate) mod support;
 pub(crate) mod value_scan;
 
-pub use bytecode_read_raf::{OptimizedBytecodeReadRafAddress, OptimizedBytecodeReadRafCycle};
+pub use bytecode_read_raf::{
+    BytecodePushforwardSeed, OptimizedBytecodeReadRafAddress, OptimizedBytecodeReadRafCycle,
+};
 pub use hamming_weight_claim_reduction::OptimizedHammingWeightClaimReduction;
 pub use inc_claim_reduction::OptimizedIncClaimReduction;
 pub use precommitted_reduction::{OptimizedPrecommittedAddress, OptimizedPrecommittedCycle};

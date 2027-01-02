@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::JoltChallengeId;
 use jolt_claims::SymbolicSumcheck;
+use jolt_kernels::__device::Decline;
 use jolt_kernels::uniskip::UniskipKernel;
 use jolt_kernels::{KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs};
 use jolt_poly::UnivariatePoly;
@@ -11,7 +12,7 @@ use jolt_witness::{JoltWitnessPlane, RandomAccessRows};
 use tracing::Span;
 
 use crate::resident::{ResidentTrace, Runtime};
-use crate::slot::{Decline, Fallback, Kernel, Plan, PlanContext, TracePlan};
+use crate::slot::{Fallback, Kernel, Plan, PlanContext, TracePlan};
 use crate::{CudaBackend, CudaConfig, Scalar};
 
 #[derive(Clone, Copy)]
