@@ -2,14 +2,17 @@
 
 use common::{constants::RAM_START_ADDRESS, jolt_device::MemoryConfig};
 use jolt_host::Program;
+use jolt_program::image::decode_elf;
+use jolt_riscv::{RV64I, RV64IMAC_JOLT};
 use memory_copy::CopyRuntime;
+use std::collections::BTreeMap;
 use std::io::Result;
 use tracer::emulator::Emulator;
 
 #[path = "guest_runtime/memory_copy.rs"]
 mod memory_copy;
 
-/// sp, gp, tp, and s0-s11, which the copy routines must preserve.
+/// sp, gp, tp, and s0-s11, which the memory routines must preserve.
 const PRESERVED_REGISTERS: [u8; 15] = [2, 3, 4, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
 
 // Repeated and partial unmaps must not corrupt ZeroOS's kernel heap.
@@ -81,6 +84,65 @@ fn memory_copy_symbolic_no_std() {
 #[test]
 fn memory_copy_symbolic_std() {
     check_memory_copy_symbolic(true);
+}
+
+// std and no_std guests include the same assembly; this one links memset.
+#[test]
+#[expect(clippy::expect_used, reason = "runtime fixtures fail loudly")]
+fn memory_set_abi_std() {
+    let (elf, program_size, mut emulator) = copy_runtime_guest(true);
+    let kinds: BTreeMap<_, _> = decode_elf(&elf, RV64IMAC_JOLT)
+        .expect("guest ELF decodes")
+        .instructions
+        .into_iter()
+        .map(|instruction| (instruction.row().address as u64, instruction.kind()))
+        .collect();
+    let entry = emulator
+        .get_address_of_symbol(&"__wrap_memset".to_string())
+        .expect("guest links the fill runtime");
+    let return_pc = emulator.get_cpu().read_pc();
+    let base = (RAM_START_ADDRESS + program_size + 4095) & !4095;
+    let initial: Vec<u8> = (0..1200).map(|i| (i * 197 + i / 7) as u8).collect();
+    for len in (0..=208).chain([255, 256, 257, 1023, 1024, 1025]) {
+        for dst in 64..72 {
+            // memset converts its int argument to unsigned char.
+            for value in [0, 0x1234_56aa, -1] {
+                let mut expected = initial.clone();
+                expected[dst..dst + len].fill(value as u8);
+                let cpu = emulator.get_mut_cpu();
+                for (i, byte) in initial.iter().enumerate() {
+                    cpu.mmu.store_raw(base + i as u64, *byte);
+                }
+                for register in 1..32 {
+                    cpu.write_register(register, 0x1122_3300 + register as i64);
+                }
+                cpu.write_register(1, return_pc as i64);
+                cpu.write_register(10, (base + dst as u64) as i64);
+                cpu.write_register(11, value);
+                cpu.write_register(12, len as i64);
+                let saved = PRESERVED_REGISTERS.map(|r| cpu.read_register(r));
+                cpu.update_pc(entry);
+                let mut ticks = 0;
+                while emulator.get_cpu().read_pc() != return_pc {
+                    let kind = kinds[&emulator.get_cpu().read_pc()];
+                    assert!(RV64I.supports_source(kind), "executes {kind:?}");
+                    emulator.tick(None);
+                    ticks += 1;
+                    assert!(ticks < 100 + len, "__wrap_memset did not return");
+                }
+                let cpu = emulator.get_mut_cpu();
+                assert_eq!(cpu.read_register(10) as u64, base + dst as u64);
+                assert_eq!(PRESERVED_REGISTERS.map(|r| cpu.read_register(r)), saved);
+                let actual: Vec<_> = (0..initial.len())
+                    .map(|i| cpu.mmu.load_raw(base + i as u64))
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "length {len}, dst {dst}, value {value:#x}"
+                );
+            }
+        }
+    }
 }
 
 #[expect(clippy::expect_used, reason = "runtime fixtures fail loudly")]

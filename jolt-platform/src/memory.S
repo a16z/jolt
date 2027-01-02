@@ -750,3 +750,70 @@ __jolt_copy_misaligned:
 .option pop
 .size __jolt_copy_misaligned, .-__jolt_copy_misaligned
 .popsection
+
+// Splats the fill byte with explicit shifts and ORs. compiler_builtins' memset
+// does the same in source, but LLVM lowers that splat on riscv64imac to a mulhu
+// by 0x1_0101_0100, so a guest without multiplications still executes RV64M.
+.pushsection .text.__wrap_memset,"ax",@progbits
+.globl __wrap_memset
+.hidden __wrap_memset
+.type __wrap_memset,@function
+__wrap_memset:
+.option push
+.option norelax
+    mv t0, a0
+    li t1, 8
+    bltu a2, t1, .Lmemset_tail
+    andi a1, a1, 255
+    slli t2, a1, 8
+    or a1, a1, t2
+    slli t2, a1, 16
+    or a1, a1, t2
+    slli t2, a1, 32
+    or a1, a1, t2
+    neg t2, a0
+    andi t2, t2, 7
+    beqz t2, .Lmemset_aligned
+// At least 8 bytes remain, so alignment cannot exhaust the length.
+    sub a2, a2, t2
+    add t2, t0, t2
+.Lmemset_head:
+    sb a1, 0(t0)
+    addi t0, t0, 1
+    bne t0, t2, .Lmemset_head
+.Lmemset_aligned:
+    li t2, 64
+    bltu a2, t2, .Lmemset_words
+.Lmemset_blocks:
+    sd a1, 0(t0)
+    sd a1, 8(t0)
+    sd a1, 16(t0)
+    sd a1, 24(t0)
+    sd a1, 32(t0)
+    sd a1, 40(t0)
+    sd a1, 48(t0)
+    sd a1, 56(t0)
+    addi t0, t0, 64
+    addi a2, a2, -64
+    bgeu a2, t2, .Lmemset_blocks
+.Lmemset_words:
+    andi t2, a2, -8
+    beqz t2, .Lmemset_tail
+    andi a2, a2, 7
+    add t2, t0, t2
+.Lmemset_word:
+    sd a1, 0(t0)
+    addi t0, t0, 8
+    bne t0, t2, .Lmemset_word
+.Lmemset_tail:
+    beqz a2, .Lmemset_return
+    add a2, t0, a2
+.Lmemset_byte:
+    sb a1, 0(t0)
+    addi t0, t0, 1
+    bne t0, a2, .Lmemset_byte
+.Lmemset_return:
+    ret
+.option pop
+.size __wrap_memset, .-__wrap_memset
+.popsection
