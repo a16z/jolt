@@ -80,35 +80,51 @@ impl<F: Field> UnivariatePoly<F> {
         assert!(!points.is_empty(), "cannot interpolate zero points");
 
         let n = points.len();
-        let mut result = vec![F::zero(); n];
+        if n == 1 {
+            return Self {
+                coefficients: vec![points[0].1],
+            };
+        }
 
-        for j in 0..n {
-            let mut basis = vec![F::zero(); n];
-            basis[0] = F::one();
+        let mut vanishing = Vec::with_capacity(n + 1);
+        vanishing.push(F::one());
+        for &(x, _) in points {
+            let len = vanishing.len();
+            vanishing.push(vanishing[len - 1]);
+            for k in (1..len).rev() {
+                vanishing[k] = vanishing[k - 1] - x * vanishing[k];
+            }
+            vanishing[0] = -x * vanishing[0];
+        }
 
-            let mut basis_len = 1;
-            for m in 0..n {
-                if m == j {
-                    continue;
-                }
-                let denom = (points[j].0 - points[m].0)
-                    .inverse()
-                    .expect("interpolation points must be distinct");
-                let neg_xm = -points[m].0;
-
-                for k in (1..=basis_len).rev() {
-                    basis[k] = basis[k - 1] + basis[k] * neg_xm;
-                }
-                basis[0] *= neg_xm;
-                basis_len += 1;
-
-                for coeff in basis.iter_mut().take(basis_len) {
-                    *coeff *= denom;
+        let mut denoms = Vec::with_capacity(n);
+        let mut prefix = Vec::with_capacity(n);
+        let mut prod = F::one();
+        for (j, &(xj, _)) in points.iter().enumerate() {
+            let mut d = F::one();
+            for (m, &(xm, _)) in points.iter().enumerate() {
+                if m != j {
+                    d *= xj - xm;
                 }
             }
+            denoms.push(d);
+            prefix.push(prod);
+            prod *= d;
+        }
 
-            for k in 0..n {
-                result[k] += points[j].1 * basis[k];
+        let mut inv_prod = prod
+            .inverse()
+            .expect("interpolation points must be distinct");
+        let mut result = vec![F::zero(); n];
+        for j in (0..n).rev() {
+            let inv_d = inv_prod * prefix[j];
+            inv_prod *= denoms[j];
+            let (xj, yj) = points[j];
+            let scale = yj * inv_d;
+            let mut q = F::zero();
+            for k in (0..n).rev() {
+                q = vanishing[k + 1] + xj * q;
+                result[k] += scale * q;
             }
         }
 
