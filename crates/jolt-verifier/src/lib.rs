@@ -1,4 +1,12 @@
 //! Canonical verifier crate for Jolt proofs.
+//!
+//! # Untrusted input
+//!
+//! Decode untrusted proofs from an in-memory slice
+//! (`bincode::serde::decode_from_slice` or `postcard::from_bytes`): a
+//! reader-backed bincode decoder allocates a byte payload's announced length
+//! before reading the bytes (unless bounded by a `with_limit` cap within the
+//! caller's memory budget).
 
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).
