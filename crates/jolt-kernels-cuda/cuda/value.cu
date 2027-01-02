@@ -1,4 +1,5 @@
 #include "value.cuh"
+#include "jolt/increments.cuh"
 #include "jolt/ram.cuh"
 #include "jolt/rounds.cuh"
 
@@ -11,11 +12,6 @@ struct Row {
         return {inc + r * (b.inc - inc), ra + r * (b.ra - ra)};
     }
 };
-
-template<class F>
-__device__ F increment(uint64_t before, uint64_t after) {
-    return before <= after ? F::from_u64(after-before) : -F::from_u64(before-after);
-}
 
 template<class F>
 struct RamTrace {
@@ -36,7 +32,7 @@ struct RamTrace {
         if (access.mapped)
             row.ra = jolt::RoundEq<F>{address, address + (1u << log_width), log_width}(access.word);
         // RamInc is defined on stores even when their address is unmapped.
-        if (raw.store()) row.inc = increment<F>(raw.ram_read_value(), raw.ram_write_value());
+        if (raw.store()) row.inc = jolt::ram_increment(raw).field<F>();
         return row;
     }
 };
@@ -59,7 +55,7 @@ struct RegisterTrace {
             invalid = true;
             return {};
         }
-        return {increment<F>(raw.rd_pre_value(), raw.rd_write_value()), address[id]};
+        return {jolt::rd_increment(raw).field<F>(), address[id]};
     }
 };
 

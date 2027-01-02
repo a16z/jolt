@@ -1,7 +1,6 @@
 #include "reg_rw.cuh"
+#include "jolt/increments.cuh"
 #include "jolt/rounds.cuh"
-#include "jolt/trace_row.cuh"
-#include <jolt/field/accum.cuh>
 
 namespace reg {
 using Row = jolt::TraceRow;
@@ -35,17 +34,10 @@ __device__ void tile_masks(jolt::TraceRows rows, unsigned live, unsigned t, unsi
 }
 
 template<class F>
-__device__ F scaled(F a, uint64_t x) {
-    jolt::SmallScalarAccumulator<F> sum{};
-    sum.add_product(a, x);
-    return sum.reduce();
-}
-
-template<class F>
 __device__ F delta(F scale, const Row &row) {
-    uint64_t a = row.rd_pre_value(), b = row.rd_write_value();
-    F value = scaled(scale, b >= a ? b - a : a - b);
-    return b >= a ? value : F{} - value;
+    jolt::SmallScalarAccumulator<F> sum{};
+    jolt::rd_increment(row).accumulate(sum, scale);
+    return sum.reduce();
 }
 
 template<class F>
