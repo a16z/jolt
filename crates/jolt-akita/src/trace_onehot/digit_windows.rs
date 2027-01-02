@@ -108,10 +108,12 @@ impl<const D: usize> DigitWindows<D> {
             // Each digit is non-negative, so every intermediate sum lies between
             // the original destination and the bounded final accumulator.
             let mut sums: [[i32; 8]; TILE] = std::array::from_fn(|i| out[i].0);
+            // With LTO off, nested zips can spill this tile on every view.
             for view in views {
-                for (sum, digits) in sums.iter_mut().zip(&view[tile * TILE..][..TILE]) {
-                    for (sum, &digit) in sum.iter_mut().zip(digits) {
-                        *sum += i32::from(digit);
+                let digits = &view.as_chunks::<TILE>().0[tile];
+                for i in 0..TILE {
+                    for lane in 0..8 {
+                        sums[i][lane] += i32::from(digits[i][lane]);
                     }
                 }
             }
