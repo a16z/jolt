@@ -1,4 +1,5 @@
 #include "ram_rw.cuh"
+#include "jolt/increments.cuh"
 #include "jolt/ram.cuh"
 #include "jolt/rounds.cuh"
 
@@ -55,7 +56,7 @@ __device__ F increment(jolt::TraceRows rows, unsigned live, unsigned width,
     for (unsigned j = 0; j < width; ++j) {
         const unsigned t = row*width + j;
         if (t >= live || !rows[t].store()) continue;
-        F change = F::from_u64(rows[t].ram_write_value()) - F::from_u64(rows[t].ram_read_value());
+        const F change = jolt::ram_increment(rows[t]).field<F>();
         value = value + change * weights[j];
     }
     return value;

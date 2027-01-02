@@ -43,7 +43,11 @@ fn bytecode_phases_match_reference_with_padding_and_committed_values(
     .unwrap();
     let slot = backend.slot(BytecodeAddress, Box::new(ReferenceBackend));
     for (live, gamma) in [(2057, 3), (517, 0)] {
-        let witness = fixture_with_addresses(log_t, live, |i| 0x1000 + (i % 64) as u64 * 8);
+        // Address zero gives the first load and store a 0 -> u64::MAX increment.
+        let witness = fixture_with_addresses(log_t, live, |i| match i {
+            0 | 1 => 0,
+            _ => 0x1000 + (i % 64) as u64 * 8,
+        });
         let bytecode = &witness.program_preprocessing().bytecode.bytecode;
         let log_k = bytecode.len().ilog2() as usize;
         let dimensions = BytecodeReadRafDimensions::new(log_t, log_k, 1);

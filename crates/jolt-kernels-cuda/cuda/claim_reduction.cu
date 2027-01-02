@@ -1,4 +1,5 @@
 #include "claim_reduction.cuh"
+#include "jolt/increments.cuh"
 #include "jolt/instruction.cuh"
 #include "jolt/ram.cuh"
 #include "jolt/rounds.cuh"
@@ -67,22 +68,15 @@ __device__ void fold(jolt::TraceRows rows, uint64_t live, const F *eq,
 }
 
 template <class F>
-__device__ void add_delta(jolt::SmallScalarAccumulator<F> &sum, F weight,
-                          uint64_t before, uint64_t after) {
-    if (after >= before) sum.add_product(weight, after - before);
-    else sum.add_product(-weight, before - after);
-}
-
-template <class F>
 struct IncrementSums {
     jolt::SmallScalarAccumulator<F> ram{}, rd{};
 
     __device__ void add_weighted(const jolt::TraceRow &row, const F &ram_weight,
                                  const F &rd_weight) {
         if (row.store())
-            add_delta(ram, ram_weight, row.ram_read_value(), row.ram_write_value());
+            jolt::ram_increment(row).accumulate(ram, ram_weight);
         if (row.rd_index() != UINT32_MAX)
-            add_delta(rd, rd_weight, row.rd_pre_value(), row.rd_write_value());
+            jolt::rd_increment(row).accumulate(rd, rd_weight);
     }
 
     __device__ void add(const jolt::TraceRow &row, F weight, F) {

@@ -1,28 +1,10 @@
 #include "bytecode.cuh"
-#include <jolt/field/accum.cuh>
+#include "jolt/increments.cuh"
 #include "jolt/buckets.cuh"
 #include "jolt/one_hot.cuh"
 #include "jolt/rounds.cuh"
-#include "jolt/trace_row.cuh"
 
 namespace bytecode {
-struct Update {
-    uint64_t pre, post;
-};
-
-__device__ Update update(const jolt::TraceRow &row) {
-    if (row.store()) return {row.ram_read_value(), row.ram_write_value()};
-    if (row.rd_index() != UINT32_MAX) return {row.rd_pre_value(), row.rd_write_value()};
-    return {};
-}
-
-template<class F>
-__device__ F increment(Update change) {
-    const auto [pre, post] = change;
-    if (pre == post) return {};
-    return F::from_u64(post) - F::from_u64(pre);
-}
-
 template<class F>
 __device__ void push(jolt::TraceRows rows, const uint32_t *pc, unsigned live,
                      unsigned words, unsigned stages, unsigned first, unsigned end,
@@ -31,7 +13,7 @@ __device__ void push(jolt::TraceRows rows, const uint32_t *pc, unsigned live,
     if (j >= live) return;
     const unsigned k = pc[j];
     const unsigned width = 1u << log_width;
-    const F delta = first == end ? F{} : increment<F>(update(rows[j]));
+    const F delta = first == end ? F{} : jolt::fused_increment(rows[j]).field<F>();
     for (unsigned s = 0; s < stages; ++s) {
         const auto *w = eq + uint64_t(s) * (width + height);
         F value = jolt::RoundEq<F>{w, w + width, log_width}(j);
@@ -180,13 +162,11 @@ struct Factored {
             return coefficient(point, j, log_width, height, fused);
         } else {
             if (previous) return bind(previous + 2ull*j, r);
-            if (span == 1) return j < live ? increment<F>(update(rows[j])) : F{};
+            if (span == 1) return j < live ? jolt::fused_increment(rows[j]).field<F>() : F{};
             const unsigned start = j * span;
             jolt::SmallScalarAccumulator<F> sum{};
             for (unsigned k = 0; k < span && start + k < live; ++k) {
-                const auto [pre, post] = update(rows[start+k]);
-                if (post > pre) sum.add_product(weights[k], post - pre);
-                else if (pre > post) sum.add_product(-weights[k], pre - post);
+                jolt::fused_increment(rows[start+k]).accumulate(sum, weights[k]);
             }
             return sum.reduce();
         }
