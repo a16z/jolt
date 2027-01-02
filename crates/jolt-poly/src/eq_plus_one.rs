@@ -31,25 +31,21 @@ impl<F: PolyField> EqPlusOnePolynomial<F> {
     /// - Bit `k` flips: `x[k] = 0`, `y[k] = 1`.
     /// - All higher bits match.
     pub fn evaluate(&self, y: &[F]) -> F {
-        let l = self.point.len();
         let x = &self.point;
-        assert_eq!(y.len(), l, "point length mismatch");
+        assert_eq!(y.len(), x.len(), "point length mismatch");
         let one = F::one();
+        let mut successor = F::zero();
+        let mut carry = one;
 
-        (0..l)
-            .map(|k| {
-                let lower_bits: F = (0..k)
-                    .map(|i| x[l - 1 - i] * (one - y[l - 1 - i]))
-                    .product();
-                let flip = (one - x[l - 1 - k]) * y[l - 1 - k];
-                let higher_bits: F = ((k + 1)..l)
-                    .map(|i| {
-                        x[l - 1 - i] * y[l - 1 - i] + (one - x[l - 1 - i]) * (one - y[l - 1 - i])
-                    })
-                    .product();
-                lower_bits * flip * higher_bits
-            })
-            .sum()
+        // Walk LSB to MSB: carry tracks prod_{i < k} x_i*(1 - y_i),
+        // and successor accumulates the flip at bit k times equal higher bits.
+        for (&xk, &yk) in x.iter().rev().zip(y.iter().rev()) {
+            let xy = xk * yk;
+            let equal = one - xk - yk + xy + xy;
+            successor = successor * equal + carry * (yk - xy);
+            carry *= xk - xy;
+        }
+        successor
     }
 
     /// Computes full evaluation tables `(eq_evals, eq_plus_one_evals)` over the
