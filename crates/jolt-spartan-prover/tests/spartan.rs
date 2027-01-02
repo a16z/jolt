@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 type Fp = Prime128Offset6A23801F;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct MockPcs<const TAG: u8>;
+struct MockPcs;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct MockCommitment {
@@ -44,11 +44,11 @@ struct MockProof {
     binding: Fp,
 }
 
-impl<const TAG: u8> Commitment for MockPcs<TAG> {
+impl Commitment for MockPcs {
     type Output = MockCommitment;
 }
 
-impl<const TAG: u8> VerifierCommitmentScheme for MockPcs<TAG> {
+impl VerifierCommitmentScheme for MockPcs {
     type Field = Fp;
     type Proof = MockProof;
     type VerifierSetup = ();
@@ -64,15 +64,15 @@ impl<const TAG: u8> VerifierCommitmentScheme for MockPcs<TAG> {
         _setup: &Self::VerifierSetup,
         transcript: &mut impl FieldTranscript<Self::Field>,
     ) -> Result<(), OpeningsError> {
+        let num_vars = u32::try_from(point.len()).map_err(|_| OpeningsError::VerificationFailed)?;
         let expected_len = 1usize
-            .checked_shl(point.len() as u32)
+            .checked_shl(num_vars)
             .ok_or(OpeningsError::VerificationFailed)?;
         if commitment.evaluations.len() != expected_len
             || commitment.evaluations != proof.evaluations
         {
             return Err(OpeningsError::VerificationFailed);
         }
-        transcript.append(&u64::from(TAG));
         transcript.append(commitment);
         transcript.append(&eval);
         let binding = transcript.challenge()?;
@@ -87,7 +87,7 @@ impl<const TAG: u8> VerifierCommitmentScheme for MockPcs<TAG> {
     }
 }
 
-impl<const TAG: u8> CommitmentScheme for MockPcs<TAG> {
+impl CommitmentScheme for MockPcs {
     type ProverSetup = ();
     type OpeningHint = MockCommitment;
     type SetupParams = ();
@@ -120,7 +120,6 @@ impl<const TAG: u8> CommitmentScheme for MockPcs<TAG> {
         let commitment = hint.unwrap_or_else(|| MockCommitment {
             evaluations: evaluations.clone(),
         });
-        transcript.append(&u64::from(TAG));
         transcript.append(&commitment);
         transcript.append(&eval);
         let binding = transcript.challenge()?;
@@ -182,7 +181,7 @@ where
 
 #[test]
 fn cube_plus_five_with_non_power_of_two_rows_and_witness() {
-    check_backend::<MockPcs<1>>(&(), &());
+    check_backend::<MockPcs>(&(), &());
     let projected = matrices()
         .project_column_range(
             &[1, 2, 3].map(Fp::from_u64),
@@ -192,11 +191,6 @@ fn cube_plus_five_with_non_power_of_two_rows_and_witness() {
         )
         .unwrap();
     assert_eq!(projected, [11, 9, 16].map(Fp::from_u64));
-}
-
-#[test]
-fn same_relation_works_with_alternate_pcs() {
-    check_backend::<MockPcs<2>>(&(), &());
 }
 
 #[test]
@@ -210,23 +204,23 @@ fn one_row_one_witness_and_no_public_input_are_supported() {
         vec![vec![(0, Fp::from_u64(9))]],
     );
     let key = SpartanKey::new(m, 0, [19; 32]).unwrap();
-    let proof = prove::<MockPcs<1>>(&key, &[], &[Fp::from_u64(3)], &(), &mut transcript()).unwrap();
-    key.verify::<MockPcs<1>>(&[], &proof, &(), &mut transcript())
+    let proof = prove::<MockPcs>(&key, &[], &[Fp::from_u64(3)], &(), &mut transcript()).unwrap();
+    key.verify::<MockPcs>(&[], &proof, &(), &mut transcript())
         .unwrap();
 }
 
 #[test]
 fn bad_inputs_and_malformed_matrices_reject() {
     assert!(matches!(
-        prove::<MockPcs<1>>(&key(), &[], &witness(), &(), &mut transcript()),
+        prove::<MockPcs>(&key(), &[], &witness(), &(), &mut transcript()),
         Err(SpartanError::PublicInputs)
     ));
     assert!(matches!(
-        prove::<MockPcs<1>>(&key(), &public(), &[], &(), &mut transcript()),
+        prove::<MockPcs>(&key(), &public(), &[], &(), &mut transcript()),
         Err(SpartanError::WitnessLength)
     ));
     assert!(matches!(
-        prove::<MockPcs<1>>(&key(), &public(), &[Fp::zero(); 3], &(), &mut transcript()),
+        prove::<MockPcs>(&key(), &public(), &[Fp::zero(); 3], &(), &mut transcript()),
         Err(SpartanError::Unsatisfied(_))
     ));
     let mut m = matrices();
@@ -251,32 +245,32 @@ fn bad_inputs_and_malformed_matrices_reject() {
 
 #[test]
 fn relation_digest_binds_encoding_of_evaluation_equivalent_matrices() {
-    let proof = prove::<MockPcs<1>>(&key(), &public(), &witness(), &(), &mut transcript()).unwrap();
+    let proof = prove::<MockPcs>(&key(), &public(), &witness(), &(), &mut transcript()).unwrap();
     let mut m = matrices();
     m.c[0] = vec![(3, Fp::from_u64(2)), (3, -Fp::one())];
     m.b[0].push((1, Fp::zero()));
     let equivalent = SpartanKey::new(m, 1, [19; 32]).unwrap();
     let equivalent_proof =
-        prove::<MockPcs<1>>(&equivalent, &public(), &witness(), &(), &mut transcript()).unwrap();
+        prove::<MockPcs>(&equivalent, &public(), &witness(), &(), &mut transcript()).unwrap();
     equivalent
-        .verify::<MockPcs<1>>(&public(), &equivalent_proof, &(), &mut transcript())
+        .verify::<MockPcs>(&public(), &equivalent_proof, &(), &mut transcript())
         .unwrap();
     assert!(equivalent
-        .verify::<MockPcs<1>>(&public(), &proof, &(), &mut transcript())
+        .verify::<MockPcs>(&public(), &proof, &(), &mut transcript())
         .is_err());
     let another_policy = SpartanKey::new(matrices(), 1, [20; 32]).unwrap();
     assert!(another_policy
-        .verify::<MockPcs<1>>(&public(), &proof, &(), &mut transcript())
+        .verify::<MockPcs>(&public(), &proof, &(), &mut transcript())
         .is_err());
 }
 
 #[test]
 fn proof_claims_commitment_and_opening_are_bound() {
     let key = key();
-    let proof = prove::<MockPcs<1>>(&key, &public(), &witness(), &(), &mut transcript()).unwrap();
+    let proof = prove::<MockPcs>(&key, &public(), &witness(), &(), &mut transcript()).unwrap();
     let reject = |proof: &_| {
         assert!(key
-            .verify::<MockPcs<1>>(&public(), proof, &(), &mut transcript())
+            .verify::<MockPcs>(&public(), proof, &(), &mut transcript())
             .is_err());
     };
     for index in 0..3 {
@@ -290,12 +284,18 @@ fn proof_claims_commitment_and_opening_are_bound() {
     let mut changed = proof.clone();
     changed.witness_commitment.evaluations[0] += Fp::one();
     reject(&changed);
+    let reject_opening = |proof: &_| {
+        assert!(matches!(
+            key.verify::<MockPcs>(&public(), proof, &(), &mut transcript()),
+            Err(SpartanError::Opening(OpeningsError::VerificationFailed))
+        ));
+    };
     let mut changed = proof.clone();
     changed.opening.evaluations[0] += Fp::one();
-    reject(&changed);
+    reject_opening(&changed);
     let mut changed = proof.clone();
     changed.opening.binding += Fp::one();
-    reject(&changed);
+    reject_opening(&changed);
     for outer in [true, false] {
         let mut changed = proof.clone();
         let round = if outer {
@@ -313,7 +313,7 @@ fn proof_claims_commitment_and_opening_are_bound() {
 #[test]
 fn exact_round_counts_and_degrees_are_enforced() {
     let key = key();
-    let proof = prove::<MockPcs<1>>(&key, &public(), &witness(), &(), &mut transcript()).unwrap();
+    let proof = prove::<MockPcs>(&key, &public(), &witness(), &(), &mut transcript()).unwrap();
     for outer in [true, false] {
         let mut changed = proof.clone();
         let rounds = if outer {
@@ -323,7 +323,7 @@ fn exact_round_counts_and_degrees_are_enforced() {
         };
         rounds[0] = CompressedPoly::new(vec![Fp::zero(); if outer { 4 } else { 3 }]);
         assert!(matches!(
-            key.verify::<MockPcs<1>>(&public(), &changed, &(), &mut transcript()),
+            key.verify::<MockPcs>(&public(), &changed, &(), &mut transcript()),
             Err(SpartanError::Sumcheck(
                 SumcheckError::DegreeBoundExceeded { .. }
             ))
@@ -336,7 +336,7 @@ fn exact_round_counts_and_degrees_are_enforced() {
         };
         let _ = rounds.pop();
         assert!(matches!(
-            key.verify::<MockPcs<1>>(&public(), &changed, &(), &mut transcript()),
+            key.verify::<MockPcs>(&public(), &changed, &(), &mut transcript()),
             Err(SpartanError::Sumcheck(
                 SumcheckError::WrongNumberOfRounds { .. }
             ))
@@ -359,9 +359,9 @@ fn unequal_row_and_witness_padding_accepts() {
         ],
     );
     let key = SpartanKey::new(m, 0, [19; 32]).unwrap();
-    let proof = prove::<MockPcs<1>>(&key, &[], &[Fp::from_u64(3)], &(), &mut transcript()).unwrap();
+    let proof = prove::<MockPcs>(&key, &[], &[Fp::from_u64(3)], &(), &mut transcript()).unwrap();
     assert_eq!(proof.outer.round_polynomials.len(), 2);
     assert_eq!(proof.inner.round_polynomials.len(), 1);
-    key.verify::<MockPcs<1>>(&[], &proof, &(), &mut transcript())
+    key.verify::<MockPcs>(&[], &proof, &(), &mut transcript())
         .unwrap();
 }

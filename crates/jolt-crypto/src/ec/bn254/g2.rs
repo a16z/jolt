@@ -9,8 +9,6 @@ impl_jolt_group_wrapper!(
     G2Affine,
     ArkFr,
     Fr,
-    check_on_curve = false,
-    ark_serialize = false,
     scalar_mul = ark_scalar_mul,
     "BN254 G2 group element (projective coordinates)."
 );

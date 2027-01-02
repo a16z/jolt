@@ -21,6 +21,27 @@
 > `jolt-akita`. CI checks its normal dependency graph with and without default
 > features to keep prover code and entropy out of the verifier crate.
 
+> **Addendum (2027-01-01):** Counted from crate-root attributes, **21 crates** carry the
+> closure's crate-root lints, and **16** of them carry `#![forbid(unsafe_code)]`. Since
+> 2026-10-06, #2279 renamed `jolt-field` to `jolt-algebra`, #2400 split `jolt-claim-expr`
+> out of `jolt-claims`, #2570 split `jolt-akita-verifier` out of `jolt-akita`, and #2677
+> removed `jolt-hyperkzg`. `jolt-field` is now a re-export shim of `jolt-algebra` that
+> carries only `#![forbid(unsafe_code)]` and is not counted. `jolt-utils` (a normal
+> dependency of `jolt-algebra`, `jolt-claims`, `jolt-poly`, and, under `blindfold`,
+> `jolt-zk`) and `jolt-platform` (a normal dependency of `jolt-akita-verifier`) contain
+> unsafe code, carry none of these lints, and are not counted. The recursion guest's
+> features add two more such crates: `jolt-verifier`'s `blake2-inline` adds
+> `jolt-inlines-blake2`, and `jolt-akita-verifier`'s `ntt-inline` adds `jolt-inlines-ntt`
+> through `akita-algebra`. The 21 crates are `common`, `jolt-akita`,
+> `jolt-akita-verifier`, `jolt-algebra`, `jolt-claim-expr`, `jolt-claims`,
+> `jolt-claims-derive`, `jolt-crypto`, `jolt-dory`, `jolt-lookup-tables`, `jolt-openings`,
+> `jolt-poly`, `jolt-program`, `jolt-r1cs`, `jolt-riscv`, `jolt-spartan-verifier`,
+> `jolt-sumcheck`, `jolt-transcript`, `jolt-verifier`, `jolt-verifier-derive`, and
+> `jolt-zk`. The five without `#![forbid(unsafe_code)]` deny `unsafe_op_in_unsafe_fn`:
+> `jolt-algebra`, `jolt-crypto`, `jolt-dory`, `jolt-lookup-tables`, and `jolt-poly`. Like
+> `jolt-claims` and the two proc-macro crates, `jolt-claim-expr` omits
+> `wildcard_enum_match_arm`.
+
 ## Summary
 
 `jolt-verifier` is the protocol-defining crate and consumes untrusted proof bytes; in WASM and embedded deployments a panic is a denial of service. The workspace lints already deny `panic!`/`unwrap`/`expect`/`todo!`/`unimplemented!` and undocumented unsafe, but leave the remaining panic and UB sources unconstrained: slice indexing (`a[i]`), `unreachable!`, silently wrapping release-mode arithmetic, and `unsafe` itself. This spec adds mechanically enforced, per-crate lint discipline over the verifier's runtime crate set, and fixes or explicitly justifies every existing violation. Survey (2026-07-26, clippy 1.95, lib targets only):
