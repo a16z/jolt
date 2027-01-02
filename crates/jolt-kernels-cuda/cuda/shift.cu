@@ -51,17 +51,6 @@ __device__ void build_q(jolt::TraceRows rows, uint64_t live, const F *suffix,
 }
 
 template <class F>
-__device__ void reduce_q(unsigned width, unsigned tiles, F *partials) {
-    const uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t stride = uint64_t(width) * 4;
-    if (index >= stride) return;
-    F sum = partials[index];
-    for (unsigned tile = 1; tile < tiles; ++tile)
-        sum = sum + partials[tile * stride + index];
-    partials[index] = sum;
-}
-
-template <class F>
 __device__ void fold(jolt::TraceRows rows, uint64_t live, const F *eq,
                      unsigned width, F *out) {
     const uint64_t high = blockIdx.x;
@@ -85,10 +74,6 @@ __device__ void fold(jolt::TraceRows rows, uint64_t live, const F *eq,
         F gamma_fourth, F *partials) {                                                   \
         build_q({slots, ids, tails}, live, weights, log_width, tiles, tile_rows,         \
                 gamma, gamma_sq, gamma_cu, gamma_fourth, partials);                      \
-    }                                                                                    \
-    extern "C" __global__ void shift_q_reduce__##suffix(                                  \
-        uint32_t width, uint32_t tiles, F *partials) {                                   \
-        reduce_q(width, tiles, partials);                                                \
     }                                                                                    \
     extern "C" __global__ void shift_fold__##suffix(                                      \
         const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                 \

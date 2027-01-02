@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use bytemuck::Zeroable;
-use jolt_cuda::{AbiType, Context, CudaError, CudaField, DeviceBuffer, Grid, Lane, Module};
+use jolt_cuda::{Context, CudaError, CudaField, Grid, Lane, Module};
 use jolt_field::Zero;
 use jolt_kernels::__device::{OptimizedSpartanShift, ShiftScanner};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
@@ -10,9 +9,10 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage3::spartan_shift::SpartanShift;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::ShiftKernels;
-use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
+use crate::abi::{ClaimReductionKernels, ShiftKernels};
+use crate::prefix::{dimension, fold_rows, suffix_shards, PrefixFold, QLaunch, THREADS};
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
+use crate::rounds::{download, upload, Buffer};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -79,13 +79,11 @@ impl ShiftScanner<Scalar> for CudaShiftScanner {
     ) -> Result<Vec<[Scalar; 4]>, KernelError<Scalar>> {
         let trace = &self.0;
         let width = trace.cycles / suffix_rows.len();
-        let scans = suffix_rows
-            .chunks_exact(suffix_rows.len() / trace.workers())
-            .map(|weights| Scan::Q {
-                weights: weights.to_vec(),
-                width,
-                gamma_powers,
-            });
+        let scans = suffix_shards(suffix_rows, trace.workers()).map(|weights| Scan::Q {
+            weights: weights.to_vec(),
+            width,
+            gamma_powers,
+        });
         let mut q = vec![[Scalar::zero(); 4]; width];
         for partial in trace.shift(scans).map_err(device_error)? {
             for (sum, value) in q.as_flattened_mut().iter_mut().zip(partial) {
@@ -107,12 +105,8 @@ impl ShiftScanner<Scalar> for CudaShiftScanner {
             weights: Arc::clone(&weights),
             high,
         });
-        let mut folds = Vec::with_capacity(high * trace.workers());
         let shards = trace.shift(scans).map_err(round_error)?;
-        for shard in shards {
-            folds.extend_from_slice(shard.as_chunks::<5>().0);
-        }
-        Ok(folds)
+        Ok(fold_rows(shards, high))
     }
 }
 
@@ -131,6 +125,7 @@ impl ShiftKernels<Scalar> {
         &self,
         context: &Context,
         rows: &DeviceRows,
+        reductions: &ClaimReductionKernels<Scalar>,
         scan: Scan,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
@@ -140,20 +135,15 @@ impl ShiftKernels<Scalar> {
         };
         let terms = dimension(terms)?;
         let live = rows.len() as u64;
-        let weights: Vec<_> = weights.iter().copied().map(AbiType::to_device).collect();
-        let mut eq = DeviceBuffer::alloc(stream, weights.len())?;
-        eq.copy_in(stream, 0, &weights)?;
+        let eq = upload(stream, weights)?;
         let (out, outputs) = match scan {
             Scan::Q {
                 width,
                 gamma_powers: [_, gamma, gamma_sq, gamma_cu, gamma_fourth],
                 ..
             } => {
-                let partials = q_partials(width, terms as usize);
-                let tiles = dimension(partials / width)?;
-                let mut out = DeviceBuffer::alloc(stream, 4 * partials)?;
-                let grid = Grid::new(dimension(partials.div_ceil(THREADS as usize))?, THREADS);
-                let columns = dimension(width)?;
+                let q = QLaunch::new(width, terms as usize, 4)?;
+                let mut out = Buffer::alloc(stream, q.partials())?;
                 // SAFETY: tiles divide the high indices. Each thread reads
                 // four weights per index and writes four disjoint partials.
                 // live bounds row reads. The reduction on this stream owns
@@ -161,34 +151,28 @@ impl ShiftKernels<Scalar> {
                 unsafe {
                     self.shift_q.launch(
                         stream,
-                        grid,
+                        q.grid,
                         rows.values(),
                         rows.ids(),
                         rows.tails(),
                         live,
                         &eq,
-                        columns.ilog2(),
-                        tiles,
-                        terms / tiles,
+                        q.log_width,
+                        q.tiles,
+                        q.tile_rows,
                         gamma,
                         gamma_sq,
                         gamma_cu,
                         gamma_fourth,
                         &mut out,
                     )?;
-                    self.shift_q_reduce.launch(
-                        stream,
-                        Grid::new(dimension((4 * width).div_ceil(THREADS as usize))?, THREADS),
-                        columns,
-                        tiles,
-                        &mut out,
-                    )?;
                 }
-                (out, 4 * width)
+                q.reduce(reductions, stream, &mut out)?;
+                (out, q.outputs())
             }
             Scan::Fold { high, .. } => {
                 let grid = Grid::new(dimension(high)?, THREADS);
-                let mut out = DeviceBuffer::alloc(stream, 5 * high)?;
+                let mut out = Buffer::alloc(stream, 5 * high)?;
                 // SAFETY: live bounds the row reads, terms is eq.len(), and
                 // each full-warp block owns five outputs.
                 unsafe {
@@ -207,8 +191,6 @@ impl ShiftKernels<Scalar> {
                 (out, 5 * high)
             }
         };
-        let mut bits = vec![Zeroable::zeroed(); outputs];
-        out.copy_out_bits(stream, 0, &mut bits)?;
-        bits.into_iter().map(Scalar::read).collect()
+        download(stream, &out, outputs)
     }
 }

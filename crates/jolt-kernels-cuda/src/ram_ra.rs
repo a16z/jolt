@@ -12,7 +12,7 @@ use jolt_verifier::stages::stage5::ram_ra_claim_reduction::RamRaClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ClaimReductionKernels;
-use crate::prefix::{dimension, q_partials, MIN_CYCLES, THREADS};
+use crate::prefix::{dimension, q_partials, QLaunch, MIN_CYCLES, THREADS};
 use crate::ram::{address_eq_fields, address_eq_weights};
 use crate::ram_rw::RamWorker;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
@@ -229,10 +229,8 @@ impl RaWorker {
                     Some(map) => map,
                     None => DeviceBuffer::alloc(stream, live)?,
                 };
-                let partials = q_partials(width, high);
-                let tiles = partials / width;
-                let mut out = Buffer::alloc(stream, lanes * partials)?;
-                let columns = dimension(lanes * width)?;
+                let q = QLaunch::new(width, high, lanes)?;
+                let mut out = Buffer::alloc(stream, q.partials())?;
                 // SAFETY: each of the tiles*width threads owns one low index
                 // in one tile. Trace reads and map writes stay below live:
                 // mapped is a fresh live-entry buffer or a cached map whose
@@ -246,7 +244,7 @@ impl RaWorker {
                 unsafe {
                     kernels.ram_ra_q.launch(
                         stream,
-                        Grid::new(dimension(partials)?.div_ceil(THREADS), THREADS),
+                        q.grid,
                         rows.values(),
                         rows.ids(),
                         rows.tails(),
@@ -255,22 +253,16 @@ impl RaWorker {
                         dimension(words)?,
                         log_addr,
                         &weights,
-                        width.ilog2(),
-                        dimension(tiles)?,
-                        dimension(high / tiles)?,
+                        q.log_width,
+                        q.tiles,
+                        q.tile_rows,
                         u32::from(cached),
                         &mut mapped,
                         &mut out,
                     )?;
-                    kernels.claim_q_reduce.launch(
-                        stream,
-                        Grid::new(columns.div_ceil(THREADS), THREADS),
-                        columns,
-                        dimension(tiles)?,
-                        &mut out,
-                    )?;
                 }
-                let values = download(stream, &out, columns as usize)?;
+                q.reduce(kernels, stream, &mut out)?;
+                let values = download(stream, &out, q.outputs())?;
                 drop(out);
                 let _ = self.0.insert(
                     id,

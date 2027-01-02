@@ -1132,6 +1132,55 @@ pub(crate) fn par_sum_pair_groups_reusing<F: JoltField, S: Send>(
     acc
 }
 
+/// Bind into the first half of a chunk, consuming both pairs before either write.
+#[inline]
+pub(super) fn bind_chunk<R: Copy>(
+    rows: &mut [R],
+    bind: impl Fn(R, R) -> R,
+    mut add: impl FnMut(usize, &R, &R),
+) {
+    for i in 0..rows.len() / 4 {
+        let [a, b, c, d] = rows.as_chunks::<4>().0[i];
+        let lo = bind(a, b);
+        let hi = bind(c, d);
+        add(i, &lo, &hi);
+        rows[2 * i] = lo;
+        rows[2 * i + 1] = hi;
+    }
+}
+
+/// Scan power-of-two tables. Pass the first row index to each chunk for
+/// external weights. After a bind the caller truncates the compacted prefix.
+pub(super) fn scan_chunks<R: Copy + Send, S: Send>(
+    rows: &mut [R],
+    chunk_size: usize,
+    parallel: bool,
+    bound: bool,
+    scan: impl Fn(usize, &mut [R]) -> S + Sync,
+    identity: impl Fn() -> S + Send + Sync,
+    merge: impl Fn(S, S) -> S + Send + Sync,
+) -> S {
+    #[cfg(feature = "parallel")]
+    if parallel {
+        debug_assert!(rows.len().is_multiple_of(chunk_size));
+        let sums = rows
+            .par_chunks_exact_mut(chunk_size)
+            .enumerate()
+            .map(|(i, chunk)| scan(i * chunk_size, chunk))
+            .reduce(identity, merge);
+        if bound {
+            // Ascending destinations never overwrite an unread half.
+            for start in (chunk_size..rows.len()).step_by(chunk_size) {
+                rows.copy_within(start..start + chunk_size / 2, start / 2);
+            }
+        }
+        return sums;
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = (chunk_size, parallel, bound, identity, merge);
+    scan(0, rows)
+}
+
 pub(crate) fn map_reduce_chunks<R: Send>(
     len: usize,
     chunk_size: usize,
