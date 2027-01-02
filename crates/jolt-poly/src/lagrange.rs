@@ -38,33 +38,63 @@ fn validate_nodes<F: Field>(nodes: &[F]) -> Result<(), LagrangeNodesError> {
     Ok(())
 }
 
+fn batch_invert_nonzero<F: Field>(values: &mut [F]) {
+    let n = values.len();
+    if n == 0 {
+        return;
+    }
+    let mut prefix = Vec::with_capacity(n);
+    let mut prod = F::one();
+    for &v in values.iter() {
+        prefix.push(prod);
+        prod *= v;
+    }
+    let mut inv_prod = prod.inv_or_zero();
+    for i in (0..n).rev() {
+        let v = values[i];
+        values[i] = inv_prod * prefix[i];
+        inv_prod *= v;
+    }
+}
+
 /// Evaluates the Lagrange basis at `r` over arbitrary distinct `nodes`.
 ///
 /// Returns the node indicator when `r` is a node. Validates the node list
 /// before examining `r`, rejecting emptiness or the first repeated pair.
-/// Uses O(N²) multiplications and N inversions.
+/// Uses O(N²) multiplications and a single field inversion.
 pub fn lagrange_evals_at_nodes<F: Field>(nodes: &[F], r: F) -> Result<Vec<F>, LagrangeNodesError> {
     validate_nodes(nodes)?;
-    Ok(nodes
-        .iter()
-        .enumerate()
-        .map(|(i, &x)| {
-            let mut numerator = F::one();
-            let mut denominator = F::one();
-            for (j, &y) in nodes.iter().enumerate() {
-                if i != j {
-                    numerator *= r - y;
-                    denominator *= x - y;
-                }
+    let n = nodes.len();
+    if let Some(idx) = nodes.iter().position(|&x| x == r) {
+        let mut indicator = vec![F::zero(); n];
+        indicator[idx] = F::one();
+        return Ok(indicator);
+    }
+
+    let mut all_diff_r = F::one();
+    let mut denoms = Vec::with_capacity(n);
+    for (i, &x) in nodes.iter().enumerate() {
+        let diff_r = r - x;
+        all_diff_r *= diff_r;
+        let mut denom = diff_r;
+        for (j, &y) in nodes.iter().enumerate() {
+            if i != j {
+                denom *= x - y;
             }
-            // Distinct nodes make the denominator nonzero.
-            numerator * denominator.inv_or_zero()
-        })
-        .collect())
+        }
+        denoms.push(denom);
+    }
+
+    // Distinct nodes and r not in nodes make every denominator nonzero.
+    batch_invert_nonzero(&mut denoms);
+    for d in &mut denoms {
+        *d *= all_diff_r;
+    }
+    Ok(denoms)
 }
 
 /// Interpolates `values` at arbitrary distinct `nodes`, with O(N²)
-/// multiplications and N inversions.
+/// multiplications and a single field inversion.
 ///
 /// Returns exactly `nodes.len()` monomial coefficients, low degree first,
 /// retaining trailing zeros. Rejects an empty or repeated node list before
@@ -81,8 +111,9 @@ pub fn interpolate_nodes_to_coeffs<F: Field>(
         });
     }
 
+    let n = nodes.len();
     // vanishing = prod_j (X - x_j), low degree first.
-    let mut vanishing = Vec::with_capacity(nodes.len() + 1);
+    let mut vanishing = Vec::with_capacity(n + 1);
     vanishing.push(F::one());
     for &x in nodes {
         vanishing.push(F::zero());
@@ -94,20 +125,27 @@ pub fn interpolate_nodes_to_coeffs<F: Field>(
         }
     }
 
-    // p = sum_i values_i * q_i / q_i(x_i), with q_i = vanishing / (X - x_i).
-    let mut coefficients = vec![F::zero(); nodes.len()];
-    let mut quotient = vec![F::zero(); nodes.len()];
-    for (&x, &value) in nodes.iter().zip(values) {
-        let mut higher = F::zero();
-        for (q, &v) in quotient.iter_mut().rev().zip(vanishing.iter().rev()) {
-            higher = v + x * higher;
-            *q = higher;
+    let mut denoms = Vec::with_capacity(n);
+    for (i, &x) in nodes.iter().enumerate() {
+        let mut denom = F::one();
+        for (j, &y) in nodes.iter().enumerate() {
+            if i != j {
+                denom *= x - y;
+            }
         }
-        let denominator = quotient.iter().rev().fold(F::zero(), |acc, &q| acc * x + q);
-        // Distinct nodes make the denominator nonzero.
-        let scale = value * denominator.inv_or_zero();
-        for (coefficient, &q) in coefficients.iter_mut().zip(&quotient) {
-            *coefficient += scale * q;
+        denoms.push(denom);
+    }
+    // Distinct nodes make every denominator nonzero.
+    batch_invert_nonzero(&mut denoms);
+
+    // p = sum_i values_i * q_i / q_i(x_i), with q_i = vanishing / (X - x_i).
+    let mut coefficients = vec![F::zero(); n];
+    for ((&x, &value), &inv_denom) in nodes.iter().zip(values).zip(&denoms) {
+        let scale = value * inv_denom;
+        let mut higher = F::zero();
+        for k in (0..n).rev() {
+            higher = vanishing[k + 1] + x * higher;
+            coefficients[k] += scale * higher;
         }
     }
     Ok(coefficients)
