@@ -67,7 +67,7 @@ impl TracerBackend {
             &inputs.trusted_advice,
             &inputs.memory_config,
             inputs.advice_tape.map(AdviceTape::from_bytes),
-        );
+        )?;
         let ((data, dimensions), (advice_tape, final_memory, io_gap, device)) =
             if let Some(config) = crate::parallel_config_from_env() {
                 let (chunks, finished) = crate::parallel::run_two_pass_chunks(emulator, &config);
@@ -392,7 +392,7 @@ impl TracerBackend {
             &inputs.trusted_advice,
             &inputs.memory_config,
             inputs.advice_tape.map(AdviceTape::from_bytes),
-        );
+        )?;
         let seed = Arc::new(WorkerSeed {
             device: emulator.get_cpu().mmu.jolt_device.clone(),
             decode: emulator
@@ -871,7 +871,8 @@ mod tests {
             }
 
             let emulator =
-                crate::create_emulator(&elf, None, &[], &[], &[], &inputs.memory_config, None);
+                crate::create_emulator(&elf, None, &[], &[], &[], &inputs.memory_config, None)
+                    .expect("emulator setup");
             let config = TwoPassConfig {
                 workers: 2,
                 chunk_rows: 1,
@@ -900,7 +901,8 @@ mod tests {
                 Err(TraceError::EndedWithoutHalt { pc: 0x8000_0004 })
             ));
             let emulator =
-                crate::create_emulator(&elf, None, &[], &[], &[], &inputs.memory_config, None);
+                crate::create_emulator(&elf, None, &[], &[], &[], &inputs.memory_config, None)
+                    .expect("emulator setup");
             let config = TwoPassConfig {
                 workers: 2,
                 chunk_rows: 1,
@@ -991,7 +993,8 @@ mod tests {
             .flat_map(GeneralizedLazyTraceIter::new)
             .collect();
         assert_eq!(resumed, cycles);
-        let emulator = crate::create_emulator(&elf, None, &[], &[], &[], &memory_config, None);
+        let emulator = crate::create_emulator(&elf, None, &[], &[], &[], &memory_config, None)
+            .expect("emulator setup");
         let config = TwoPassConfig {
             workers: 2,
             chunk_rows: 1,
