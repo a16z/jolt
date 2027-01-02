@@ -8,7 +8,7 @@ use jolt_sumcheck::SumcheckProof;
 use jolt_zk::BlindFoldProof;
 use serde::{
     de::{value::SeqAccessDeserializer, Deserializer, Error as DeError, SeqAccess, Visitor},
-    Deserialize, Serialize,
+    Deserialize, Serialize, Serializer,
 };
 
 use crate::{
@@ -78,30 +78,30 @@ pub struct JoltProof<
     /// absorbed as public messages and are not repeated here; in Akita proofs
     /// the string carries the opening argument. The verifier requires it to be
     /// read to its end.
-    #[serde(deserialize_with = "deserialize_argument")]
+    #[serde(
+        serialize_with = "serialize_argument",
+        deserialize_with = "deserialize_argument"
+    )]
     pub narg: Vec<u8>,
 }
 
-/// The name under which [`JoltProof::narg`] asks a deserializer for its bytes.
-///
-/// The field is written as a plain sequence of bytes and read as a newtype
-/// struct of this name around that sequence. bincode, postcard and serde_json
-/// decode such a newtype as its content, and a deserializer that hands a
-/// newtype struct on as a sequence is accepted too, so they all read the
-/// argument one element at a time, exactly as they read a bare `Vec<u8>`.
-///
-/// A deserializer adapter may recognise the name and pass the argument to the
-/// visitor as one byte string instead, provided the decoder under it borrows
-/// from its input and so checks an announced length against the bytes that
-/// remain before it hands them out. The recursion example's size-limiting
-/// adapter does so, because a verifier running as a guest pays for every
-/// element of the sequence. The name is public because that adapter lives
-/// outside this crate; it is not a Rust identifier, so a derived type can
-/// carry it only through an explicit rename.
-pub const PROOF_ARGUMENT_NEWTYPE: &str = "$jolt_verifier::proof::Argument";
+/// Serializes [`JoltProof::narg`] as a byte string (wire-identical to `Vec<u8>`
+/// in bincode, postcard, and JSON, without element-by-element serde dispatch).
+fn serialize_argument<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
 
+/// Deserializes [`JoltProof::narg`] via `deserialize_bytes` (never
+/// `deserialize_byte_buf`) so binary slice decoders
+/// (`bincode::serde::decode_from_slice`, `postcard::from_bytes`) check the
+/// announced length against remaining bytes before allocating and copy the
+/// argument in one bulk copy.
+///
+/// Decode untrusted proofs from an in-memory slice; a reader-backed bincode
+/// decoder allocates the announced length before reading the bytes unless
+/// bounded by a `with_limit` cap within the caller's memory budget.
 fn deserialize_argument<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-    deserializer.deserialize_newtype_struct(PROOF_ARGUMENT_NEWTYPE, ArgumentVisitor)
+    deserializer.deserialize_bytes(ArgumentVisitor)
 }
 
 struct ArgumentVisitor;
@@ -113,24 +113,16 @@ impl<'de> Visitor<'de> for ArgumentVisitor {
         formatter.write_str("the proof argument bytes")
     }
 
-    // bincode, postcard and serde_json reach this: the argument is decoded as
-    // a `Vec<u8>`.
-    fn visit_newtype_struct<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        Vec::deserialize(deserializer)
-    }
-
-    // A deserializer that forwards a newtype struct to `deserialize_any` or to
-    // a sequence reaches this, and gets the same `Vec<u8>` decoding.
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        Vec::deserialize(SeqAccessDeserializer::new(seq))
-    }
-
-    // An adapter that recognised `PROOF_ARGUMENT_NEWTYPE` reaches this.
     fn visit_bytes<E: DeError>(self, bytes: &[u8]) -> Result<Self::Value, E> {
         Ok(bytes.to_vec())
+    }
+
+    fn visit_byte_buf<E: DeError>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(bytes)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        Vec::deserialize(SeqAccessDeserializer::new(seq))
     }
 }
 
@@ -395,15 +387,47 @@ where
 #[cfg(test)]
 mod tests {
     use super::deserialize_argument;
-    use serde::de::value::{Error as ValueError, SeqDeserializer};
+    use serde::{
+        de::{
+            value::{Error as ValueError, SeqDeserializer},
+            Deserializer, Error as DeError, Visitor,
+        },
+        forward_to_deserialize_any,
+    };
 
-    /// A deserializer that forwards a newtype struct to `deserialize_any`, as
-    /// serde's own value deserializers do, presents the argument as a
-    /// sequence.
+    struct BytesOnlyDeserializer<'a>(&'a [u8]);
+
+    impl<'de> Deserializer<'de> for BytesOnlyDeserializer<'de> {
+        type Error = ValueError;
+
+        fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_borrowed_bytes(self.0)
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+            Err(DeError::custom("expected deserialize_bytes"))
+        }
+
+        forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct
+            map struct enum identifier ignored_any
+        }
+    }
+
     #[test]
-    fn proof_argument_decodes_from_a_forwarded_sequence() {
+    fn proof_argument_requests_borrowed_bytes_not_seq_or_byte_buf() {
         let argument: Vec<u8> = (0..=u8::MAX).collect();
-        let forwarded = SeqDeserializer::<_, ValueError>::new(argument.iter().copied());
-        assert_eq!(deserialize_argument(forwarded), Ok(argument));
+        assert_eq!(
+            deserialize_argument(BytesOnlyDeserializer(&argument)),
+            Ok(argument)
+        );
+    }
+
+    #[test]
+    fn proof_argument_decodes_from_a_sequence_fallback() {
+        let argument: Vec<u8> = (0..=u8::MAX).collect();
+        let seq = SeqDeserializer::<_, ValueError>::new(argument.iter().copied());
+        assert_eq!(deserialize_argument(seq), Ok(argument));
     }
 }
