@@ -110,9 +110,10 @@ impl<const D: usize> DigitWindows<D> {
             let mut sums: [[i32; 8]; TILE] = std::array::from_fn(|i| out[i].0);
             // With LTO off, nested zips can spill this tile on every view.
             for view in views {
+                let digits = &view.as_chunks::<TILE>().0[tile];
                 for i in 0..TILE {
                     for lane in 0..8 {
-                        sums[i][lane] += i32::from(view[tile * TILE + i][lane]);
+                        sums[i][lane] += i32::from(digits[i][lane]);
                     }
                 }
             }
