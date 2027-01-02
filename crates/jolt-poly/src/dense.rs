@@ -480,7 +480,15 @@ impl<F: PolyField> Polynomial<F> {
             self.num_vars,
             "point dimension must match num_vars"
         );
-        let eq_evals = EqPolynomial::new(point.to_vec()).evaluations();
+        if self.num_vars == 0 {
+            return self.evals[0];
+        }
+
+        let hi = self.num_vars / 2;
+        let lo = self.num_vars - hi;
+        let eq_hi = EqPolynomial::<F>::evals(&point[..hi], None);
+        let eq_lo = EqPolynomial::<F>::evals(&point[hi..], None);
+        let num_cols = 1usize << lo;
 
         #[cfg(feature = "parallel")]
         {
@@ -488,17 +496,31 @@ impl<F: PolyField> Polynomial<F> {
                 use rayon::prelude::*;
                 return self
                     .evals
-                    .par_iter()
-                    .zip(eq_evals.par_iter())
-                    .map(|(&f, &e)| f * e)
+                    .par_chunks_exact(num_cols)
+                    .zip(eq_hi.par_iter())
+                    .map(|(row, &e_hi)| {
+                        let row_sum: F = row
+                            .iter()
+                            .zip(eq_lo.iter())
+                            .map(|(&f, &e_lo)| f * e_lo)
+                            .sum();
+                        row_sum * e_hi
+                    })
                     .sum();
             }
         }
 
         self.evals
-            .iter()
-            .zip(eq_evals.iter())
-            .map(|(&f, &e)| f * e)
+            .chunks_exact(num_cols)
+            .zip(eq_hi.iter())
+            .map(|(row, &e_hi)| {
+                let row_sum: F = row
+                    .iter()
+                    .zip(eq_lo.iter())
+                    .map(|(&f, &e_lo)| f * e_lo)
+                    .sum();
+                row_sum * e_hi
+            })
             .sum()
     }
 
