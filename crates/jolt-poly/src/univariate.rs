@@ -219,6 +219,11 @@ impl<F: Field> UnivariatePoly<F> {
         if n == 0 {
             return Self::zero();
         }
+        if n == 1 {
+            return Self {
+                coefficients: vec![evals[0]],
+            };
+        }
 
         let mut table = evals.to_vec();
         let mut differences = Vec::with_capacity(n);
@@ -230,23 +235,27 @@ impl<F: Field> UnivariatePoly<F> {
         }
 
         let mut factorial = F::one();
-        for (k, difference) in differences.iter_mut().enumerate().skip(1) {
+        for k in 1..n {
             factorial *= F::from_u64(k as u64);
-            *difference *= factorial
-                .inverse()
-                .expect("field characteristic too small for interpolation");
+        }
+        let mut inv_factorial = factorial
+            .inverse()
+            .expect("field characteristic too small for interpolation");
+        for k in (1..n).rev() {
+            differences[k] *= inv_factorial;
+            inv_factorial *= F::from_u64(k as u64);
         }
 
-        let mut coefficients = vec![differences[n - 1]];
+        let mut coefficients = Vec::with_capacity(n);
+        coefficients.push(differences[n - 1]);
         for k in (0..n - 1).rev() {
             let shift = F::from_u64(k as u64);
-            let mut expanded = vec![F::zero(); coefficients.len() + 1];
-            expanded[0] = differences[k];
-            for (i, &coefficient) in coefficients.iter().enumerate() {
-                expanded[i] -= shift * coefficient;
-                expanded[i + 1] += coefficient;
+            let len = coefficients.len();
+            coefficients.push(coefficients[len - 1]);
+            for i in (1..len).rev() {
+                coefficients[i] = coefficients[i - 1] - shift * coefficients[i];
             }
-            coefficients = expanded;
+            coefficients[0] = differences[k] - shift * coefficients[0];
         }
         Self { coefficients }
     }
