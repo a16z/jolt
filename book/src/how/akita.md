@@ -2,7 +2,16 @@
 
 Akita is Jolt's lattice-based [polynomial commitment](./appendix/pcs.md) backend. Jolt integrates the [Akita PCS](https://github.com/LayerZero-Labs/akita) through the `jolt-akita` crate. It is an alternative to the elliptic-curve [Dory](./dory.md) backend and uses native trace column batching and grouped openings.
 
-The `akita` Cargo feature selects this protocol at compile time. The current implementation supports clear proofs, including trusted and untrusted advice and committed programs. It does **not** support zero knowledge: `akita` and `zk` are mutually exclusive, and enabling both produces a compile error. [BlindFold](./blindfold.md) currently applies to the Dory backend.
+The VM's `akita` feature supports clear proofs, including trusted and untrusted advice and committed programs. Enabling both `akita` and `zk` on the VM produces a compile error. [BlindFold](./blindfold.md) applies to the Dory backend.
+
+## Standalone masked group openings
+
+With the `zk` feature on `jolt-akita` and `jolt-akita-verifier`, a caller can prove and verify a Whiteout group opening independently of the VM. Each group has one evaluation point. The caller supplies the ordered dense precommitments and the final dense or one-hot group.
+
+1. Load `AkitaZkScheduleArtifacts` on each side with the same configuration and `CompletionMode`. `Direct` scans the public matrix. `Offload` checks two matrix evaluations through a setup-prefix sumcheck. The [schedule policy](../../../crates/jolt-akita/schedules/README.md#akita-zk-mode) lists supported shapes and cuts. For standalone experiments, `AkitaZkSetup::new_on_demand` can instead plan a shape and supply its embedded verifier.
+2. Construct `AkitaZkSetup` and `AkitaZkVerifierSetup` with `from_zk_schedule_artifacts`. Call `prepare_shape` on each with the public group dimensions. Derive the pad layout with `AkitaZkOpening::count_masked` and prepare the verifier tail with `prepare_tail`. After verifier cache eviction, prepare both the shape and its tail again.
+3. Bind the group commitments in order. The prover commits to the pads before sending masked evaluations, proves the masked prefix and sends masked auxiliary values. The verifier calls `receive_pads`, rebuilds the affine claims from the masked evaluations and calls `verify_masked`.
+4. Consume prefix auxiliaries before any caller auxiliaries. Finish the pad session and use `append_prefix_rows` to combine the prefix equations with the caller's equations in one residual relation. The prover calls `prove_tail`. The verifier calls `verify_tail` with the same ordered layout and checks that the outer transcript has no bytes left.
 
 ## Field and witness representation
 

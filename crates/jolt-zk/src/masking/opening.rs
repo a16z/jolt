@@ -88,6 +88,25 @@ pub trait MaskedGroupOpening<F: Field> {
     /// [`ZkError`] if the setup has no masked opening of that shape.
     fn shape(setup: &Self::Setup, groups: &MaskedOpeningShape) -> Result<Self::Shape, ZkError>;
 
+    /// Look up the layout and prefix auxiliary count for a caller's replay.
+    /// Callers must bind every public input affecting their pad allocations
+    /// and operand order in `key`. A miss requires a full counting replay.
+    fn cached_pad_schedule(_shape: &Self::Shape, _key: [u8; 32]) -> Option<(PadLayout, usize)> {
+        None
+    }
+
+    /// Store a completed counting replay, including the caller's trailing
+    /// slots. Record the prefix count before adding those slots. A backend
+    /// may decline to cache the result or evict it at any time.
+    fn cache_pad_schedule(
+        _shape: &Self::Shape,
+        _key: [u8; 32],
+        _layout: &PadLayout,
+        _prefix_auxiliary: usize,
+    ) -> Result<(), ZkError> {
+        Ok(())
+    }
+
     /// Reads the pad commitment of `layout`, at its transcript position
     /// before the first challenge, through
     /// [`CommittedPadsView::receive_payload`].
@@ -111,7 +130,7 @@ pub trait MaskedGroupOpening<F: Field> {
     /// # Errors
     ///
     /// [`ZkError`] if a masked level rejects.
-    fn verify_masked<P>(
+    fn verify_masked<P: Send>(
         shape: &Self::Shape,
         groups: Vec<MaskedGroupClaim<F, Self::GroupCommitment>>,
         pads: &mut CommittedPadsView<P>,
@@ -119,8 +138,9 @@ pub trait MaskedGroupOpening<F: Field> {
     ) -> Result<Self::Prefix, ZkError>;
 
     /// The pad-layout replay of [`Self::verify_masked`], over a counting
-    /// view: it counts the masked messages' pads while reading from a finite
-    /// zero-filled `transcript` buffer, then creates an [`OperandShapeDomain`]
+    /// view. A backend may synthesize messages and challenges internally
+    /// (as Akita does) or read a finite zero-filled `transcript` buffer.
+    /// It counts the masked messages' pads, creates an [`OperandShapeDomain`]
     /// starting at `view.used()`, allocates the masked levels' auxiliary slots
     /// and records their product operands, and returns the populated domain.
     ///
@@ -138,11 +158,11 @@ pub trait MaskedGroupOpening<F: Field> {
     ///
     /// # Errors
     ///
-    /// [`ZkError::TranscriptRejected`] when `transcript` runs out of zero
-    /// bytes or when a public structural check rejects. A short read can leave
-    /// `transcript` poisoned and `view` partly advanced, so callers retrying
-    /// with a larger zero-filled buffer must construct a fresh transcript,
-    /// restore `view` to the original pad offset, and cap the growth so
+    /// [`ZkError::TranscriptRejected`] on public structural rejection or,
+    /// for backends that read `transcript`, exhaustion of its zero bytes.
+    /// A short read can poison `transcript` and partly advance `view`.
+    /// When retrying a reader, construct a fresh transcript with a larger
+    /// zero-filled buffer, restore the original pad offset and cap growth so
     /// deterministic rejections terminate. [`ZkError::InvalidRelation`] if a
     /// product's left factor ([`ProductPair::x`](super::ProductPair::x)) is not
     /// a single masked slot under [`OperandRule::MaskedSlot`](super::OperandRule::MaskedSlot),
